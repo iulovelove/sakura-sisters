@@ -1432,3 +1432,42 @@ html.dark .profile-moments-row,html.dark .profile-poke-row{background:#1c1c1c}
 .profile-msg-row{display:block;width:100%;margin-top:10px;padding:17px 20px;background:#fff;border:0;
   font-size:17px;font-weight:600;color:#576b95;text-align:center;cursor:pointer;min-height:56px}
 html.dark .profile-msg-row{background:#1c1c1c;color:#7d90b8}
+
+/* ---- Sakura 三皮肤：A 微信极简白(默认) / B 樱花粉毛玻璃 / C 深色高级感 ----
+   八页共用变量：聊天详情/资料页/朋友圈/底栏/红包转账/皮肤弹窗/通讯录/开屏 */
+body[data-uiskin="a"]{--bg:#ededed;--bg-grad:#ededed;--glass:#fff;--glass-strong:#fff;
+  --glass-border:#e5e5e5;--border:rgba(0,0,0,.08);--text:#111;--muted:#888;
+  --accent:#576b95;--accent-soft:rgba(87,107,149,.10);--pink:#db2777;
+  --grad:linear-gradient(135deg,#07c160,#06ad56);--bubble-me:#95ec69;--bubble-her:#fff;
+  --shadow:0 1px 4px rgba(0,0,0,.06);--shadow-sm:0 1px 3px rgba(0,0,0,.05);
+  --ring:0 0 0 3px rgba(7,193,96,.18)}
+body[data-uiskin="a"] .glass{backdrop-filter:none;-webkit-backdrop-filter:none}
+body[data-uiskin="a"] .msg.me .bubble{background:#95ec69;color:#111;box-shadow:none}
+body[data-uiskin="a"] .bubble{border-radius:8px;box-shadow:none}
+body[data-uiskin="a"] .avatar{border-radius:8px;box-shadow:none}
+body[data-uiskin="a"] .avatar-img{border-radius:8px}
+body[data-uiskin="b"]{--bg:#fdf2f8;--bg-grad:linear-gradient(160deg,#fdf2f8,#eef2ff 55%,#ecfeff);
+  --glass:rgba(255,255,255,.55);--glass-strong:rgba(255,255,255,.78);
+  --glass-border:rgba(255,255,255,.8);--border:rgba(219,39,119,.10);--text:#33222e;--muted:#9a7b8c;
+  --accent:#db2777;--accent-soft:rgba(219,39,119,.10);--pink:#db2777;
+  --grad:linear-gradient(135deg,#f472b6,#db2777);--bubble-me:linear-gradient(135deg,#f472b6,#db2777);
+  --bubble-her:rgba(255,255,255,.75);--shadow:0 14px 36px rgba(219,39,119,.14);
+  --shadow-sm:0 6px 20px rgba(219,39,119,.10);--ring:0 0 0 3px rgba(219,39,119,.20)}
+body[data-uiskin="b"] .bubble{border-radius:18px}
+body[data-uiskin="c"]{--bg:#101014;--bg-grad:#101014;--glass:#1c1c22;--glass-strong:#1c1c22;
+  --glass-border:#2a2a33;--border:rgba(255,255,255,.08);--text:#f2f2f5;--muted:#9a9aa5;
+  --accent:#f9a8d4;--accent-soft:rgba(249,168,212,.12);--pink:#f9a8d4;
+  --grad:linear-gradient(135deg,#7c3aed,#db2777);--bubble-me:#7c3aed;--bubble-her:#26262f;
+  --shadow:0 14px 36px rgba(0,0,0,.5);--shadow-sm:0 6px 20px rgba(0,0,0,.4);
+  --ring:0 0 0 3px rgba(249,168,212,.25)}
+body[data-uiskin="c"] .glass{backdrop-filter:none;-webkit-backdrop-filter:none}
+body[data-uiskin="c"] .bubble{border-radius:14px}
+body[data-uiskin="c"] .profile-page,body[data-uiskin="c"] .modal:has(.profile-page){background:#101014;color:#f2f2f5}
+body[data-uiskin="c"] .profile-topbar,body[data-uiskin="c"] .profile-page .profile-head,
+body[data-uiskin="c"] .profile-moments-row,body[data-uiskin="c"] .profile-poke-row,
+body[data-uiskin="c"] .profile-msg-row{background:#1c1c22}
+body[data-uiskin="b"] .profile-page,body[data-uiskin="b"] .modal:has(.profile-page){
+  background:linear-gradient(160deg,#fdf2f8,#eef2ff);color:#33222e}
+body[data-uiskin="b"] .profile-topbar,body[data-uiskin="b"] .profile-page .profile-head,
+body[data-uiskin="b"] .profile-moments-row,body[data-uiskin="b"] .profile-poke-row,
+body[data-uiskin="b"] .profile-msg-row{background:rgba(255,255,255,.62)}

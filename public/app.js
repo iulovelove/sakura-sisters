@@ -89,15 +89,16 @@ let pendingQuote = null; // {view, name, text}
 // 列表并集，每台设备只迁一次，已删除的不会被旧缓存复活）。
 const WX_KEY = 'sakura-wechat-v1';
 const wxDefaults = () => ({ profiles: {}, anniversaries: [], stickers: [],
-  groupAnnounce: '', skin: 'auto', chatBg: {}, votes: {} });
+  groupAnnounce: '', skin: 'auto', uiSkin: 'a', chatBg: {}, votes: {} });
 let wxData = (() => {
   try {
     const d = JSON.parse(safeStore.get(WX_KEY) || '{}');
     return { ...wxDefaults(), ...(d && typeof d === 'object' ? d : {}) };
   } catch { return wxDefaults(); }
 })();
+document.body.dataset.uiskin = ['a','b','c'].includes(wxData.uiSkin) ? wxData.uiSkin : 'a';
 const PREF_SECTIONS = ['profiles', 'anniversaries', 'stickers',
-  'groupAnnounce', 'skin', 'chatBg', 'votes', 'statusOverrides'];
+  'groupAnnounce', 'skin', 'uiSkin', 'chatBg', 'votes', 'statusOverrides'];
 const prefsDoc = () => ({ ...wxData, statusOverrides });
 const prefsClone = v => JSON.parse(JSON.stringify(v));
 // 首次拉取完成前的改动以开机快照为基准算 dirty，不拿旧缓存冲服务端。
@@ -137,7 +138,7 @@ function adoptPrefs(prefs, revision) {
   const doc = { ...wxDefaults(), statusOverrides: {}, ...(prefs || {}) };
   wxData = { profiles: doc.profiles, anniversaries: doc.anniversaries,
     stickers: doc.stickers, groupAnnounce: doc.groupAnnounce,
-    skin: doc.skin, chatBg: doc.chatBg, votes: doc.votes };
+    skin: doc.skin, uiSkin: doc.uiSkin || 'a', chatBg: doc.chatBg, votes: doc.votes };
   statusOverrides = doc.statusOverrides || {};
   prefsSynced = prefsClone(doc);
   prefsRevision = revision || 0;
@@ -2250,6 +2251,7 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
   };
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || swReloading) return;
+    if (safeSession.get('sakura-updated-to') === APP_BUILD) return; // 已更新到本版，不再刷
     const tryReload = () => {
       if (swReloading) return;
       const last = Number(safeSession.get('yingli-sw-reloaded') || 0);
@@ -2278,7 +2280,9 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
       const res = await fetch('/sw.js', { cache: 'no-store' });
       const text = res.ok ? await res.text() : '';
       const m = /const BUILD = '([0-9a-f]+)'/.exec(text);
-      if (!m || m[1] === APP_BUILD) return;
+      if (!m || m[1] === APP_BUILD || APP_BUILD === '__BUILD__') return;
+      if (safeSession.get('sakura-updated-to') === m[1]) return;
+      safeSession.set('sakura-updated-to', m[1]);
       try { await reg?.update(); } catch {}
       const keys = await caches?.keys().catch(() => []);
       await Promise.all((keys || []).map(k => caches.delete(k)));
@@ -2294,7 +2298,9 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
   };
   navigator.serviceWorker.addEventListener('message', e => {
     if (e.data?.type === 'sakura-sw-activated' && e.data.build &&
-        e.data.build !== APP_BUILD && hadController && !swReloading) {
+        e.data.build !== APP_BUILD && APP_BUILD !== '__BUILD__' && hadController && !swReloading &&
+        safeSession.get('sakura-updated-to') !== e.data.build) {
+      safeSession.set('sakura-updated-to', e.data.build);
       if (busy) return;
       swReloading = true;
       location.reload();
@@ -4119,6 +4125,7 @@ function currentSkinKey() {
 function applySkin() {
   const key = currentSkinKey();
   document.body.dataset.skin = key;
+  document.body.dataset.uiskin = ['a','b','c'].includes(wxData.uiSkin) ? wxData.uiSkin : 'a';
   const fest = SakuraChat.festivalFor(new Date());
   if (fest && wxData.skin === 'auto' && !safeSession.get('sakura-skin-toast')) {
     safeSession.set('sakura-skin-toast', '1');
@@ -4127,7 +4134,14 @@ function applySkin() {
 }
 function openSkinPicker() {
   const fest = SakuraChat.festivalFor(new Date());
-  openModal(`<h2>🎨 节日皮肤</h2>
+  openModal(`<h2>🎨 皮肤</h2>
+    <div class="sub">默认 A 微信极简白，B 樱花粉毛玻璃、C 深色高级感可换，全站生效。</div>
+    <div class="chip-row">
+      <button class="mini-btn ${wxData.uiSkin === 'a' ? 'on' : ''}" data-uiskin="a">A 微信极简白</button>
+      <button class="mini-btn ${wxData.uiSkin === 'b' ? 'on' : ''}" data-uiskin="b">B 樱花粉毛玻璃</button>
+      <button class="mini-btn ${wxData.uiSkin === 'c' ? 'on' : ''}" data-uiskin="c">C 深色高级感</button>
+    </div>
+    <h2>🎨 节日皮肤</h2>
     <div class="sub">${fest ? `今天是${fest.emoji} ${fest.label}。` : '今天没有节日。'}选「自动」会按节日自己换。</div>
     <div class="chip-row">
       <button class="mini-btn ${wxData.skin === 'auto' ? 'on' : ''}" data-skin="auto">自动（按节日）</button>
@@ -4136,6 +4150,12 @@ function openSkinPicker() {
     </div>
     <div class="modal-actions"><button class="btn btn-ghost" id="skin-close">关闭</button></div>`);
   $('skin-close').onclick = () => closeModal();
+  document.querySelectorAll('[data-uiskin]').forEach(b => b.onclick = () => {
+    wxData.uiSkin = b.dataset.uiskin; wxSave(); applySkin();
+    document.querySelectorAll('[data-uiskin]').forEach(x =>
+      x.classList.toggle('on', x === b));
+    toast('皮肤换好啦 🎨');
+  });
   document.querySelectorAll('[data-skin]').forEach(b => b.onclick = () => {
     wxData.skin = b.dataset.skin; wxSave(); applySkin();
     document.querySelectorAll('[data-skin]').forEach(x =>

@@ -1228,7 +1228,7 @@ function serveStatic(req, res, urlPath, version) {
   } else {
     headers['cache-control'] = 'public, max-age=3600';
   }
-  if (rel === 'index.html' || rel === 'sw.js') {
+  if (rel === 'index.html' || rel === 'sw.js' || rel === 'app.js') {
     const body = fs.readFileSync(file, 'utf8').split('__BUILD__').join(BUILD);
     headers['content-length'] = Buffer.byteLength(body);
     res.writeHead(200, headers);
