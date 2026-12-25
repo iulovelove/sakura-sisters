@@ -8,13 +8,13 @@ const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), '
 const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
 
 assert.ok(html.includes('id="boot-skeleton"'), 'boot skeleton instead of bare gradient');
-assert.ok(html.includes('正在打开小筑'), 'skeleton loading text');
+assert.ok(html.includes('正在打开Sakura'), 'skeleton loading text');
 assert.ok(html.includes('<form id="login-form"'), 'login is a real form (Enter submits)');
 assert.ok(html.includes('<label class="login-label" for="login-password">访问密码</label>'), 'persistent visible label');
 assert.ok(html.includes('autocomplete="current-password"'), 'autocomplete semantics');
 assert.ok(html.includes('aria-pressed="false"'), 'eye aria-pressed');
 assert.ok(html.includes('role="alert"'), 'error area announced');
-assert.ok(html.includes('忘记密码了？请联系小筑主人重置'), 'help text is process-only');
+assert.ok(html.includes('忘记密码了？请联系Sakura主人重置'), 'help text is process-only');
 assert.ok((html.match(/width="26" height="26"/g) || []).length >= 3, 'fixed-size avatar placeholders');
 assert.ok(html.includes('id="mention-hint"'), '@ will-reply hint mount');
 assert.ok(/\.login-chips\{[^}]*flex-wrap:wrap/.test(css), 'login chips wrap for five members');

@@ -87,8 +87,11 @@ has(app, "meta.content = dark ? '#0d0f16'", 'theme-color follows theme');
 
 // ---------- 8. quote / mention ----------
 has(app, 'mediaPlaceholderText(area)', 'pure-media quote/pin/fav');
-has(app, "replace(/@/g, '@\\u200b')", 'quote @ neutralized');
-has(app, "lines.push('> …')", 'quote ellipsis');
+// quote polished into sakura.js quoteText (named, truncated, @ neutralised)
+assert(require('../public/sakura').quoteText({ name: '墨璃', text: '@Takagi ' + '长'.repeat(200) })
+  .includes('@\u200bTakagi'), 'quote @ neutralized');
+assert(require('../public/sakura').quoteText({ name: '墨璃', text: '长'.repeat(200) })
+  .endsWith('…」'), 'quote ellipsis');
 assert.deepStrictEqual(Mention.parseMentions('@TakagiX 你好').targets, ['takagi'],
   'English alias prefix @TakagiX');
 assert.deepStrictEqual(Mention.parseMentions('@moliabc 在吗').targets, ['moli'],
@@ -118,7 +121,8 @@ has(app, '启用后会马上发送，确认启用吗', 'expired once enable conf
 const auditCss = css.slice(css.indexOf('audit-public fixes'));
 assert(auditCss.length > 1000, 'audit CSS block present');
 has(auditCss, '.group-mode-wrap{order:10', 'group head controls second row');
-has(auditCss, '#distill-btn{order:11', 'distill second row');
+assert(!css.includes('#distill-btn'), 'deleted distill-btn: no CSS residue');
+assert(!css.includes('.main-subtitle'), 'deleted main-subtitle: no CSS residue');
 has(auditCss, 'input,textarea,select,.mode-select', '16px rule incl select');
 assert(/@media\(max-width:900px\)\{[^}]*font-size:16px/s.test(auditCss),
   '16px form rule extends to <=900px');
@@ -127,7 +131,7 @@ for (const v of ['--safe-l', '--safe-r', '--safe-t', '--safe-b'])
 has(auditCss, 'padding-left:calc(11px + var(--safe-l))', '769-900 left safe area');
 has(auditCss, '#lightbox-close{top:calc(14px + var(--safe-t))', 'lightbox avoids notch');
 for (const sel of ['.head-icon-btn', '.mini-btn', '.copy-code', '.attach-remove',
-    '.attach-retry', '.mention-hint button', '.mode-select', '#distill-btn',
+    '.attach-retry', '.mention-hint button', '.mode-select',
     '.drawer-btn', '.composer-icon', '.voice-play', '.session-archived-toggle'])
   assert(new RegExp(sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') +
     '\\{[^}]*min-(height|width):44px').test(auditCss),
@@ -166,8 +170,11 @@ for (const [desktop, mobile] of parity) {
   assert(html.includes(mobile), 'mobile counterpart for ' + desktop + ': ' + mobile);
 }
 has(html, 'id="tab-sisters"', 'mobile sister tabs');
-has(html, 'id="head-search"', 'head search entry');
-has(html, 'id="head-export"', 'head export entry');
+// 老公拍板顶部简洁：搜索/导出收进聊天菜单，顶部不再放按钮
+assert(!html.includes('id="head-search"') && !html.includes('id="head-export"'),
+  'head slim: search/export in chat menu');
+has(app, 'id="menu-search"', 'menu search entry');
+has(app, 'id="menu-export"', 'menu export entry');
 
 // ---------- 17/18. service worker ----------
 has(sw, "'/icon-maskable-512.png'", 'maskable in precache');

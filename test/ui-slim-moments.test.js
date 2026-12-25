@@ -22,7 +22,7 @@ for (const id of ['rail-search', 'rail-status', 'rail-favorites', 'rail-schedule
 assert(/\.rail-hidden\{display:none!important\}/.test(css), 'rail-hidden css');
 
 // grouped more sheet: 常用 / 小筑 / 偏好， every feature reachable
-for (const g of ['常用', '小筑', '偏好']) {
+for (const g of ['常用', 'Sakura', '偏好']) {
   assert(html.includes(`<div class="more-group">${g}</div>`), `more group ${g}`);
 }
 for (const m of ['rail-moments', 'rail-search', 'rail-broadcast', 'rail-status',
@@ -45,7 +45,7 @@ for (const cls of ['wx-cover', 'wx-cover-user', 'wx-cover-name', 'wx-post',
   assert(app.includes(cls) && css.includes('.' + cls), `wx moments ${cls}`);
 }
 assert(app.includes("momentAvatar(coverAuthor, 'wx-cover-av')"), 'cover avatar overlaps');
-assert(app.includes('樱璃小筑</span>'), 'time + place line');
+assert(app.includes('Sakura · 樱璃小筑</span>'), 'time + place line');
 assert(!app.includes('moment-comment-author'), 'no identity dropdown in comment bar');
 assert(app.includes("const momentCommentAuthor = 'me'"), 'comment identity defaults to owner');
 assert(/\.wx-name\{color:#576b95/.test(css), 'wechat blue name');
@@ -72,8 +72,9 @@ assert(app.includes("askHouse('删除这条评论？')") && app.includes('dialog
 assert(css.includes('.house-dialog::backdrop') && css.includes('.modal:has(.wx-moments){width:100vw;height:100dvh'));
 
 assert(html.includes('id="chat-menu"'));
-for (const id of ['menu-clear','settings-clear']) {
-  assert(app.includes('id="' + id + '">清除聊天记录'));
+// 三点聊天详情按微信叫「清空聊天记录」，设置里仍叫「清除聊天记录」
+assert(app.includes('id="menu-clear">🗑 清空聊天记录'));
+assert(app.includes('id="settings-clear">清除聊天记录'));
+for (const id of ['menu-clear','settings-clear'])
   assert(app.includes("$('" + id + "').onclick = openClearChat"));
-}
 assert(app.includes('momentPortrait(coverAuthor)') && css.includes('object-fit:contain;object-position:50% 0'));

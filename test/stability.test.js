@@ -5,8 +5,8 @@ const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf
 const srv = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
 // api timeout + GET retry + friendly error
 assert(app.includes('AbortSignal.timeout(timeoutMs)'), 'api timeout');
-assert(app.includes("method === 'GET' ? 3 : 1"), 'GET retry only');
-assert(app.includes('Load failed'), 'friendly Load failed mapping');
+assert(app.includes("method === 'GET' ? 5 : 1"), 'GET retry only, through deploy window');
+assert(app.includes('SakuraChat.friendlyError'), 'friendly error mapping (sakura.js)');
 assert(!app.includes("toast('发送失败：' + e.message)"), 'no raw error toast');
 // sync: parallel, incremental, capped, backoff, hidden pause, settles
 assert(app.includes('Promise.allSettled(jobs)'), 'parallel sisters');

@@ -70,15 +70,116 @@ function applyChatClears(markers) {
   renderedKey = null;
   if (markers.all || markers.group) lastGroupReplies = {};
 }
-$('chat-menu').onclick = () => {
-  openModal('<h2>聊天菜单</h2><button class="btn" id="menu-clear">清除聊天记录</button>');
+// ---- Sakura chat prefs: pin / mute / status / quote / recall (local) ----
+const loadJsonSet = k => { try { return new Set(JSON.parse(safeStore.get(k) || '[]')); } catch { return new Set(); } };
+let pinnedChats = loadJsonSet('sakura-pinned-chats');
+let mutedChats = loadJsonSet('sakura-muted-chats');
+let statusOverrides = (() => { try { return JSON.parse(safeStore.get('sakura-status') || '{}'); } catch { return {}; } })();
+let recalledKeys = loadJsonSet('sakura-recalled');
+let pendingQuote = null; // {view, name, text}
+// ---- 微信式本地资料层（本机保存，手机/网页同一套代码同一份逻辑）----
+const WX_KEY = 'sakura-wechat-v1';
+let wxData = (() => {
+  try {
+    const d = JSON.parse(safeStore.get(WX_KEY) || '{}');
+    return { profiles: {}, anniversaries: [], stickers: [], groupAnnounce: '',
+      skin: 'auto', chatBg: {}, votes: {}, ...d };
+  } catch { return { profiles: {}, anniversaries: [], stickers: [],
+    groupAnnounce: '', skin: 'auto', chatBg: {}, votes: {} }; }
+})();
+function wxSave() { safeStore.set(WX_KEY, JSON.stringify(wxData)); }
+const wxProfile = id => wxData.profiles[id] || {};
+function wxSetProfile(id, patch) {
+  wxData.profiles[id] = { ...wxProfile(id), ...patch }; wxSave();
+  return wxData.profiles[id];
+}
+const pendantOf = id => wxProfile(id).pendant || '';
+const groupNickOf = id => (wxProfile(id).groupNick || '').trim();
+const displayName = (id, inGroup) =>
+  (inGroup && groupNickOf(id)) || sister(id)?.name || id;
+let busyView = null;
+const saveSet = (k, set) => safeStore.set(k, JSON.stringify([...set].slice(-200)));
+function toggleInSet(set, key, storeKey) {
+  if (set.has(key)) set.delete(key); else set.add(key);
+  saveSet(storeKey, set); return set.has(key);
+}
+function presenceFor(id) {
+  const a = accounts[id] || {};
+  return SakuraChat.presenceStatus({ override: statusOverrides[id],
+    ready: isReady(a), busy: busy && (busyView === id || busyView === 'group') });
+}
+function badgeHtml(count, muted) {
+  const b = SakuraChat.badgeFor(count, muted);
+  if (b.label) return `<span class="badge">${b.label}</span>`;
+  if (b.dot) return '<span class="badge badge-muted" aria-label="免打扰未读"></span>';
+  return '';
+}
+function renderMainStatus() {
+  const el = $('main-status'); if (!el) return;
+  if (view === 'group') { el.textContent = ''; el.className = 'status-pill hidden'; return; }
+  const st = presenceFor(view);
+  el.textContent = st.label;
+  el.className = 'status-pill status-' + st.key;
+}
+$('chat-menu').onclick = openChatMenu;
+function openChatMenu() {
+  const isGroup = view === 'group';
+  const title = isGroup ? SakuraChat.BRAND.group : sister(view).name;
+  const pinned = pinnedChats.has(view), muted = mutedChats.has(view);
+  const st = isGroup ? null : presenceFor(view);
+  // 右上角三点 = 聊天详情（照微信：查找/置顶/背景/清空；不做投诉）
+  openModal(`<h2>${escapeHtml(title)} · 聊天详情</h2>
+    <div class="menu-list">
+      ${isGroup
+        ? '<button class="btn menu-item" id="menu-group">👥 群公告 / 群昵称 / 群成员</button>'
+        : `<button class="btn menu-item" id="menu-profile">👤 个人信息 / 她的朋友圈</button>`}
+      <button class="btn menu-item" id="menu-search">⌕ 查找聊天内容</button>
+      <button class="btn menu-item" id="menu-export">⬇ 导出当前对话</button>
+      ${isGroup ? '<button class="btn menu-item" id="menu-distill">✦ 沉淀结论</button>' : ''}
+      <button class="btn menu-item" id="menu-pin">${pinned ? '📌 取消置顶' : '📌 置顶聊天'}</button>
+      <button class="btn menu-item" id="menu-mute">${muted ? '🔔 取消免打扰' : '🔕 免打扰（本机）'}</button>
+      ${isGroup ? '' : `<div class="menu-row"><span>她的状态：${st.label}${st.manual ? '（手动）' : ''}</span>
+        ${['', 'online', 'busy', 'sleep'].map(v =>
+          `<button class="mini-btn ${(statusOverrides[view] || '') === v ? 'on' : ''}" data-status="${v}">${v ? SakuraChat.STATUS_LABEL[v] : '自动'}</button>`).join('')}</div>`}
+      <button class="btn menu-item" id="menu-poke">👉 拍一拍</button>
+      <button class="btn menu-item" id="menu-redpacket">🧧 发红包（假互动）</button>
+      <button class="btn menu-item" id="menu-transfer">💸 转账（假互动）</button>
+      <button class="btn menu-item" id="menu-location">📍 分享位置卡</button>
+      <button class="btn menu-item" id="menu-bg">🖼 设置当前聊天背景</button>
+      <button class="btn menu-item" id="menu-clear">🗑 清空聊天记录</button>
+    </div>`);
+  if ($('menu-profile')) $('menu-profile').onclick = () => openProfile(view);
+  if ($('menu-group')) $('menu-group').onclick = () => openGroupDetail();
+  $('menu-bg').onclick = () => openChatBg();
+  // 查找聊天内容：默认只搜当前聊天（群聊搜全部）
+  $('menu-search').onclick = () => openSearch(isGroup ? 'all' : view);
+  $('menu-export').onclick = () => openExport();
+  if ($('menu-distill')) $('menu-distill').onclick = e => distillGroup(e.currentTarget);
+  $('menu-pin').onclick = () => {
+    const on = toggleInSet(pinnedChats, view, 'sakura-pinned-chats');
+    renderRail(); toast(on ? '已置顶这个聊天' : '已取消置顶'); openChatMenu();
+  };
+  $('menu-mute').onclick = () => {
+    const on = toggleInSet(mutedChats, view, 'sakura-muted-chats');
+    renderRail(); toast(on ? '已免打扰：本机不再红点提醒（服务器推送不受影响）' : '已取消免打扰'); openChatMenu();
+  };
+  document.querySelectorAll('[data-status]').forEach(b => b.onclick = () => {
+    if (b.dataset.status) statusOverrides[view] = b.dataset.status;
+    else delete statusOverrides[view];
+    safeStore.set('sakura-status', JSON.stringify(statusOverrides));
+    renderMainStatus(); renderSide(); openChatMenu();
+  });
+  $('menu-poke').onclick = () => pokeSister();
+  $('menu-redpacket').onclick = () => openMoneyCard('redpacket');
+  $('menu-transfer').onclick = () => openMoneyCard('transfer');
+  $('menu-location').onclick = () => openLocationCard();
   $('menu-clear').onclick = openClearChat;
-};
+}
 $('clear-chat').onclick = openClearChat;
 function openClearChat() {
   const target = view, sessionId = currentSession[target] || (isExternal(target) ? 'default' : null);
-  const label = target === 'group' ? '小筑群聊' : sister(target).name + '的当前对话';
-  openModal(`<h2>清除聊天记录</h2><p>仅清除小筑记录和缓存，保留姐妹账号记忆。</p>
+  const label = target === 'group' ? SakuraChat.BRAND.group : sister(target).name + '的当前对话';
+  openModal(`<h2>清除聊天记录</h2><p>仅清除Sakura记录和缓存，保留姐妹账号记忆。</p>
     <button class="btn btn-danger" data-clear="${target}">清除${escapeHtml(label)}</button>
     <button class="btn" data-clear="all">清除所有单聊和群聊</button>`);
   document.querySelectorAll('[data-clear]').forEach(btn => btn.onclick = async () => {
@@ -149,13 +250,9 @@ let notifyState = { enabled: false, hasKey: false, keySource: null };
 let deferredInstallPrompt = null;
 const MAX_UPLOAD_MB = 100;
 
-function friendlyNetError(e) {
-  const m = String(e?.message || e || '');
-  if (/ENOENT|EACCES|EROFS|ENOSPC/.test(m)) return '小筑暂时无法读写文件，请稍后查看聊天记录';
-  if (/Load failed|Failed to fetch|NetworkError|network|aborted|AbortError|timed out|timeout/i.test(m) || e?.name === 'AbortError')
-    return '网络连接中断（可能是服务器正在更新或信号不好），已自动重试';
-  return m;
-}
+// Raw errors NEVER reach 老公: every surface goes through friendlyError.
+function friendlyError(e, fallback) { return SakuraChat.friendlyError(e, fallback); }
+function friendlyNetError(e) { return SakuraChat.friendlyError(e); }
 const sleepMs = ms => new Promise(r => setTimeout(r, ms));
 let authExpired = false, appBooted = false, preservedDraft = null;
 function resetPasswordField() {
@@ -209,18 +306,19 @@ async function api(path, opts = {}) {
   const method = (fetchOpts.method || 'GET').toUpperCase();
   // Only idempotent reads auto-retry; writes rely on their own idempotency
   // keys (chat/group SSE) or explicit user action.
-  const maxTry = retries ?? (method === 'GET' ? 3 : 1);
+  const maxTry = retries ?? (method === 'GET' ? 5 : 1); // deploy/502 window: keep retrying reads
   let lastErr;
   for (let attempt = 0; attempt < maxTry; attempt++) {
-    if (attempt) await sleepMs(600 * 2 ** (attempt - 1) + Math.random() * 300);
+    if (attempt) await sleepMs(Math.min(6000, 700 * 2 ** (attempt - 1)) + Math.random() * 300);
     try {
       const res = await fetch(path, { headers: { 'content-type': 'application/json' },
         signal: AbortSignal.timeout(timeoutMs), ...fetchOpts });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (res.status === 401 && !skipAuthRedirect) handleUnauthorized();
-        const err = new Error(data.error || ('HTTP ' + res.status));
-        err.status = res.status; err.code = data.code;
+        const err = new Error(SakuraChat.friendlyError(
+          { message: data.error, status: res.status, code: data.code }));
+        err.status = res.status; err.code = data.code; err.rawMessage = data.error;
         if (![502, 503, 504].includes(res.status)) throw err;
         lastErr = err; continue; // deploy restart window: retry reads
       }
@@ -231,7 +329,7 @@ async function api(path, opts = {}) {
       lastErr = e;
     }
   }
-  const err = new Error(friendlyNetError(lastErr));
+  const err = new Error(SakuraChat.friendlyError(lastErr));
   err.status = lastErr?.status; err.code = lastErr?.code; err.cause = lastErr;
   throw err;
 }
@@ -245,11 +343,11 @@ function showBootOffline(message) {
   $('login').classList.add('hidden'); $('app').classList.add('hidden');
   const sk = $('boot-skeleton'); sk?.classList.remove('hidden');
   const text = $('boot-text');
-  if (text) text.textContent = message || '连不上小筑服务器（网络或服务器更新中），不是密码问题';
+  if (text) text.textContent = message || '连不上Sakura服务器（网络或服务器更新中），不是密码问题';
   const retry = $('boot-retry');
   if (retry) { retry.classList.remove('hidden');
     retry.onclick = () => { retry.classList.add('hidden');
-      if (text) text.textContent = '正在打开小筑…';
+      if (text) text.textContent = '正在打开Sakura…';
       boot().catch(() => {}); }; }
 }
 function showApp() { hideBootSkeleton(); $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
@@ -302,7 +400,7 @@ async function login() {
     loginBusy = false;
     btn.disabled = false; btn.removeAttribute('aria-busy');
     btn.querySelector('.login-spinner').classList.add('hidden');
-    $('login-btn-text').textContent = '进入小筑';
+    $('login-btn-text').textContent = '进入Sakura';
   }
 }
 
@@ -317,8 +415,8 @@ async function boot() {
     if (e.status === 401) { handleUnauthorized(); return; }
     if (appBooted) { toast('网络暂时连不上，先看缓存'); return; }
     showBootOffline(e.status >= 500
-      ? '小筑服务器暂时不可用（' + e.status + '），稍后重试，不是密码问题'
-      : '连不上小筑服务器（网络问题），不是密码问题');
+      ? 'Sakura服务正在更新，稍后会自动重试，不是密码问题'
+      : '连不上Sakura服务器（网络问题），不是密码问题');
     return;
   }
   applyChatClears(state.cleared);
@@ -326,6 +424,7 @@ async function boot() {
   accounts = Object.fromEntries(state.accounts.map(a => [a.id, a]));
   if (state.notify) notifyState = state.notify;
   showApp(); renderRail(); selectView(view);
+  applySkin(); refreshMomentsNotify(); checkBirthdayReminders();
   if (preservedDraft) {
     const { view: dv, text } = preservedDraft; preservedDraft = null;
     safeStore.set(draftKey(dv), text);
@@ -345,17 +444,22 @@ async function boot() {
       .then(a => { accounts[s.id] = { ...accounts[s.id], ...a }; renderRail(); renderSide(); }).catch(() => {});
 }
 
+function chatBadge(id) {
+  const count = (unread[id] || 0) + (approvalCounts[id] || 0);
+  return badgeHtml(count, mutedChats.has(id));
+}
 function renderRail() {
-  $('rail-sisters').innerHTML = SISTERS.map(s => {
-    const a = accounts[s.id] || {};
-    const badge = (unread[s.id] || 0) + (approvalCounts[s.id] || 0);
-    const dot = badge ? `<span class="badge">${badge > 9 ? '9+' : badge}</span>`
-      : ((a.hasCookie || s.external) && a.status && !isReady(a) ? '<span class="dot"></span>' : '');
-    return `<button class="rail-btn ${view === s.id ? 'active' : ''}" data-sister="${s.id}" title="${s.name}">
-      ${avatarHtml(s, dot)}<span class="rail-label">${s.name}</span></button>`;
+  $('rail-sisters').innerHTML = SakuraChat.sortChats(SISTERS, pinnedChats).map(s => {
+    const st = presenceFor(s.id);
+    const dot = chatBadge(s.id) ||
+      `<span class="presence-dot presence-${st.key}" title="${st.label}"></span>`;
+    const marks = (pinnedChats.has(s.id) ? '📌' : '') + (mutedChats.has(s.id) ? '🔕' : '');
+    return `<button class="rail-btn ${view === s.id ? 'active' : ''}" data-sister="${s.id}" title="${s.name} · ${st.label}">
+      ${avatarHtml(s, dot)}<span class="rail-label">${marks}${s.name}</span></button>`;
   }).join('');
   document.querySelectorAll('[data-sister]').forEach(b => b.onclick = () => selectView(b.dataset.sister));
   $('rail-group').classList.toggle('active', view === 'group');
+  const gb = $('rail-group-badge'); if (gb) gb.innerHTML = chatBadge('group');
   renderTabbar();
 }
 
@@ -363,18 +467,17 @@ function renderRail() {
 function renderTabbar() {
   const el = $('tab-sisters');
   if (!el) return;
-  el.innerHTML = SISTERS.map(s => {
-    const a = accounts[s.id] || {};
-    const badge = (unread[s.id] || 0) + (approvalCounts[s.id] || 0);
-    const dot = badge ? `<span class="badge">${badge > 9 ? '9+' : badge}</span>`
-      : ((a.hasCookie || s.external) && a.status && !isReady(a) ? '<span class="dot"></span>' : '');
-    return `<button class="tab-btn ${view === s.id ? 'active' : ''}" data-tab-sister="${s.id}" title="${s.name}">
-      <span class="tab-av-wrap">${avatarHtml(s, dot)}</span><span class="tab-label">${s.name}</span></button>`;
+  el.innerHTML = SakuraChat.sortChats(SISTERS, pinnedChats).map(s => {
+    const st = presenceFor(s.id);
+    const dot = chatBadge(s.id) ||
+      `<span class="presence-dot presence-${st.key}" title="${st.label}"></span>`;
+    const marks = (pinnedChats.has(s.id) ? '📌' : '') + (mutedChats.has(s.id) ? '🔕' : '');
+    return `<button class="tab-btn ${view === s.id ? 'active' : ''}" data-tab-sister="${s.id}" title="${s.name} · ${st.label}">
+      <span class="tab-av-wrap">${avatarHtml(s, dot)}</span><span class="tab-label">${marks}${s.name}</span></button>`;
   }).join('');
   el.querySelectorAll('[data-tab-sister]').forEach(b => b.onclick = () => { closeOverlays(); selectView(b.dataset.tabSister); });
   $('tab-group').classList.toggle('active', view === 'group');
-  const gBadge = unread.group || 0;
-  $('tab-group-badge').innerHTML = gBadge ? `<span class="badge">${gBadge > 9 ? '9+' : gBadge}</span>` : '';
+  $('tab-group-badge').innerHTML = chatBadge('group');
 }
 const isMobile = () => window.matchMedia('(max-width:768px)').matches;
 let overlayHistoryPushed = false, suppressPopClose = false, pendingHistoryConsume = null;
@@ -459,10 +562,11 @@ function avatarHtml(s, extra = '') {
   // (external members may have no live avatar endpoint yet); if both
   // fail, the initial letter on the av-* gradient still shows.
   const bg = s.img ? `url('${src}'),url('${s.img}')` : `url('${src}')`;
-  return `<span class="avatar ${s.av}">${s.initial}<span class="avatar-img avatar-face" role="img" aria-label="${s.name}" style="background-image:${bg}"></span>${extra}</span>`;
+  const pendant = pendantOf(s.id);
+  return `<span class="avatar ${s.av}">${s.initial}<span class="avatar-img avatar-face" role="img" aria-label="${s.name}" style="background-image:${bg}"></span>${pendant ? `<span class="avatar-pendant" aria-hidden="true">${escapeHtml(pendant)}</span>` : ''}${extra}</span>`;
 }
 function groupAvatarHtml(extra = '') {
-  return `<span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="小筑群聊" loading="lazy" onerror="this.remove()">${extra}</span>`;
+  return `<span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" loading="lazy" onerror="this.remove()">${extra}</span>`;
 }
 
 
@@ -482,16 +586,16 @@ async function selectView(v) {
   view = v; unread[v] = 0; chatCache.setView(v);
   renderAttachTray();
   const seq = ++renderSeq;
-  renderRail(); renderSide();
-  $('distill-btn').classList.toggle('hidden', v !== 'group');
+  renderRail(); renderSide(); renderMainStatus(); renderQuoteBar();
+  applyChatBg(); renderGroupAnnounce();
   $('group-mode-wrap').classList.toggle('hidden', v !== 'group');
   updateGroupModeUi();
   restoreDraft(v);
   updateMentionHint();
   renderApprovals();
   if (v === 'group') {
-    $('main-title').textContent = '小筑群聊';
-    $('main-subtitle').textContent = GROUP_MODE_LABEL[groupMode] + ' · 输入 @ 可点名';
+    $('main-title').textContent = SakuraChat.BRAND.group;
+    renderMainStatus();
     $('composer').placeholder = isMobile() ? '跟姐妹们说点什么…（@点名）' : `跟 ${SISTERS.map(x => x.name).join('、')} 说点什么…（@点名只让她回，@所有人一起回）`;
     const cachedGroup = chatCache.getGroup();
     lastGroupReplies = {};
@@ -509,10 +613,7 @@ async function selectView(v) {
   }
   const s = sister(v), a = accounts[v] || {};
   $('main-title').textContent = s.name;
-  $('main-subtitle').textContent = s.external
-    ? (isReady(a) ? '已连接 · ' + providerLabel(v, a)
-      : statusText(a, v) + ' · 可以先发消息')
-    : a.hasCookie ? (isReady(a) ? '已连接' : '状态：' + statusText(a, v)) : '尚未导入 Cookie，去设置里导入';
+  renderMainStatus(); // status pill only — no intro/desc in header
   $('composer').placeholder = isMobile() ? `给 ${s.name} 发消息…` : `给 ${s.name} 发消息…（Enter 发送，Shift+Enter 换行）`;
   // Instant render from cache (if any) — no blank/loading flash on switch.
   const cachedHistory = currentSession[v] ? chatCache.getHistory(v, currentSession[v]) : null;
@@ -597,10 +698,10 @@ function statusText(a, id) {
 function renderSide() {
   const id = view === 'group' ? 'takagi' : view;
   const s = sister(id), a = accounts[id] || {};
-  $('side-name').textContent = view === 'group' ? '小筑群聊' : s.name;
+  $('side-name').textContent = view === 'group' ? SakuraChat.BRAND.group : s.name;
   $('side-avatar').innerHTML = view === 'group' ? groupAvatarHtml() : avatarHtml(s);
   $('main-avatar').innerHTML = view === 'group' ? groupAvatarHtml() : avatarHtml(s);
-  $('side-desc').textContent = view === 'group' ? '群聊 · 一键群发' : s.desc;
+  $('side-desc').textContent = view === 'group' ? '' : presenceFor(id).label;
   $('side-status').className = 'status-dot ' + (a.status || '');
   const q = a.quota;
   $('quota-label').textContent = q?.planLabel || (s.external ? providerLabel(id, a) : '额度');
@@ -624,9 +725,8 @@ function renderSessionList() {
   const list = $('session-list');
   if (view === 'group') {
     const section = $('side-section'); if (section) section.textContent = '姐妹';
-    list.innerHTML = SISTERS.map(s => {
-      const a = accounts[s.id] || {};
-      return `<div class="session-item session-sister">${avatarHtml(s)}<span>${s.name} · ${accountLabel(s, a)}</span></div>`;
+    list.innerHTML = SakuraChat.sortChats(SISTERS, pinnedChats).map(s => {
+      return `<div class="session-item session-sister">${avatarHtml(s)}<span>${pinnedChats.has(s.id) ? '📌 ' : ''}${mutedChats.has(s.id) ? '🔕 ' : ''}${s.name} · ${presenceFor(s.id).label}</span></div>`;
     }).join('');
     return;
   }
@@ -690,7 +790,7 @@ async function loadSessions(id, seq, { quiet = false, markRead = false } = {}) {
       renderRail();
       if (!quiet) toast(`${sister(id).name} 的登录已过期，显示缓存记录；重新登录后用扩展重新导入即可（不要退出账号）`);
     } else if (!quiet && (seq === undefined || seq === renderSeq)) {
-      toast('刷新对话列表失败，先看缓存：' + e.message);
+      toast('刷新对话列表没成功，先看缓存，稍后自动重试');
     }
   }
   if (view === id) renderSessionList();
@@ -737,7 +837,7 @@ async function healGroupMedia(force = false) {
 const historyRetryTimers = {};
 function scheduleHistoryRetry(id, sessionId, attempt) {
   // Deploy restart window: proxy 502s for a few seconds. Retry quietly
-  // with backoff instead of toasting 刷新历史失败 HTTP 502 （老公 23:12).
+  // with backoff instead of toasting 刷新历史失败原始报错 （老公 23:12).
   const delays = [3000, 8000, 20000, 45000];
   if (attempt >= delays.length) return false;
   clearTimeout(historyRetryTimers[id]);
@@ -798,10 +898,10 @@ async function loadHistory(id, seq, { quiet = false, attempt = 0 } = {}) {
     if (hadCache) {
       if (!quiet || attempt > 0) toast(e.code === 'account_auth'
         ? `${sister(id).name} 登录已过期，显示缓存记录；重新导入 Cookie 即可`
-        : '刷新历史失败，先看缓存：' + e.message);
+        : '刷新历史没成功，先看缓存，稍后自动重试');
     } else if (!quiet || attempt > 0) {
       $('messages').innerHTML = '';
-      addSys('拉取历史失败：' + e.message);
+      addSys('历史记录暂时拉不到（' + friendlyError(e) + '），稍后会自动重试');
     }
     return false;
   }
@@ -887,7 +987,7 @@ $('new-chat').onclick = async () => {
     renderSessionList();
     $('messages').innerHTML = ''; followBottom = true; hideNewMsgPill();
     addSys('新对话已创建');
-  } catch (e) { addSys('创建失败：' + e.message); }
+  } catch (e) { addSys('创建失败：' + friendlyError(e)); }
 };
 
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -903,6 +1003,7 @@ function fmtTime(ts) {
 }
 function setBubble(bubble, text) {
   bubble.dataset.raw = text || '';
+  if (text && paintCard(bubble, text)) return;
   bubble.innerHTML = text ? SistersMarkdown.renderMarkdown(text) : '';
   bubble.querySelectorAll('.copy-code').forEach(btn => btn.onclick = () => {
     navigator.clipboard?.writeText(btn.closest('.code-block').querySelector('code').textContent);
@@ -980,6 +1081,7 @@ const ACT_ICONS = {
   copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>',
   fav: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.5 5.2 5.7.7-4.2 4 1.1 5.6L12 16.4l-5.1 2.7L8 13.5l-4.2-4 5.7-.7z"/></svg>',
   pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 7 3 3H7l3-3z"/><path d="M12 14v7"/></svg>',
+  recall: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>',
   quote: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6L4 11l5 5"/><path d="M4 11h9a7 7 0 0 1 0 14h-3" transform="translate(0,-4)"/></svg>',
 };
 const actBtn = (cls, label) =>
@@ -993,11 +1095,87 @@ function slimIdentity(c) {
     source: (m.source?.type === 'data' || m.source?.type === 'local')
       ? { type: m.source.type, url: '' } : m.source })) };
 }
+function recallKey(text, opts = {}) {
+  return String(opts.clientMsgId || opts.id || ((opts.ts || '') + ':' + String(text || '').slice(0, 80)));
+}
+function sysNode(text) {
+  const d = document.createElement('div'); d.className = 'sys'; d.textContent = text;
+  return d;
+}
+function renderQuoteBar() {
+  const bar = $('quote-bar'); if (!bar) return;
+  const show = pendingQuote && pendingQuote.view === view;
+  bar.classList.toggle('hidden', !show);
+  if (show) $('quote-text').textContent =
+    SakuraChat.quoteText({ name: pendingQuote.name, text: pendingQuote.text });
+}
+$('quote-cancel').onclick = () => { pendingQuote = null; renderQuoteBar(); $('composer').focus(); };
+// Fake-interaction card inside a bubble (poke/redpacket/transfer/location).
+function paintCard(bubble, text) {
+  const card = SakuraChat.parseCard(text);
+  if (!card) return false;
+  const icons = { poke: '👉', redpacket: '🧧', transfer: '💸', location: '📍',
+    sticker: card.emoji || '🌸', chain: '🔗', vote: '🗳' };
+  const titles = { poke: '拍了拍' + card.target, redpacket: '红包 ¥' + card.amount,
+    transfer: '转账 ¥' + card.amount + (card.target ? ' 给' + card.target : ''),
+    location: card.place, sticker: card.label || '表情包',
+    chain: '接龙：' + card.title, vote: '投票：' + card.question };
+  const subs = { poke: '拍一拍', redpacket: (card.note || '恭喜发财') + ' · 假红包，点开看看',
+    transfer: (card.note || '假转账') + ' · 不涉及真实支付',
+    location: card.lat != null ? card.lat.toFixed(4) + ', ' + card.lng.toFixed(4) : '位置卡',
+    sticker: '表情包，点开可收藏', chain: '点开参与接龙',
+    vote: (card.options || []).join(' / ') + ' · 点开投票' };
+  bubble.innerHTML = `<button type="button" class="chat-card chat-card-${card.kind}">
+    <span class="chat-card-icon">${icons[card.kind]}</span>
+    <span class="chat-card-main"><b>${escapeHtml(titles[card.kind])}</b>
+    <small>${escapeHtml(subs[card.kind])}</small></span></button>`;
+  bubble.querySelector('.chat-card').onclick = () => openCardModal(card);
+  return true;
+}
+function openCardModal(card) {
+  if (card.kind === 'redpacket') {
+    openModal(`<div class="redpacket-open"><div class="rp-icon">🧧</div>
+      <h2>¥${escapeHtml(card.amount)}</h2><p>${escapeHtml(card.note || '恭喜发财')}</p>
+      <p class="meta">假红包互动，不涉及真实支付。姐妹们抢到的是好心情💕</p>
+      <button class="btn btn-primary" onclick="closeModal()">收下好心情</button></div>`);
+  } else if (card.kind === 'transfer') {
+    openModal(`<h2>💸 转账 ¥${escapeHtml(card.amount)}</h2>
+      <p>${card.target ? '给' + escapeHtml(card.target) + ' · ' : ''}${escapeHtml(card.note || '')}</p>
+      <p class="meta">假转账互动，不涉及真实支付。</p>
+      <button class="btn btn-primary" onclick="closeModal()">知道了</button>`);
+  } else if (card.kind === 'location') {
+    openModal(`<h2>📍 ${escapeHtml(card.place)}</h2>
+      <p class="meta">${card.lat != null ? '坐标 ' + card.lat.toFixed(4) + ', ' + card.lng.toFixed(4) : '位置卡（未读取真实定位）'}</p>
+      <button class="btn btn-primary" onclick="closeModal()">知道了</button>`);
+  } else if (card.kind === 'sticker') {
+    openModal(`<div class="sticker-open"><div class="sticker-big">${escapeHtml(card.emoji)}</div>
+      <h2>${escapeHtml(card.label || '表情包')}</h2>
+      <div class="modal-actions wrap">
+        <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+        <button class="btn btn-primary" id="sticker-collect">☆ 收藏这个表情</button>
+      </div></div>`);
+    $('sticker-collect').onclick = () => {
+      collectSticker(card.emoji, card.label); closeModal();
+    };
+  } else if (card.kind === 'chain') {
+    openChainJoin(card);
+  } else if (card.kind === 'vote') {
+    openVoteCast(card);
+  } else {
+    toast('拍了拍' + card.target + ' 👉');
+  }
+}
 function addMsg(who, text, opts = {}) {
   // Already rendered? Update that bubble in place — never pop a second
   // copy. Identity spans live/history/cache shapes: turnId vs server
   // id/seq vs media identity (same image + caption), so an image
   // message delivered three ways still renders once.
+  if (who === 'me' && text && recalledKeys.has(recallKey(text, opts))) {
+    const ghost = document.createElement('div');
+    ghost.className = 'bubble hidden'; ghost.dataset.raw = text;
+    ghost._wrap = null; ghost._mediaArea = document.createElement('div');
+    return ghost;
+  }
   const candidate = { who, role: who === 'me' ? 'user' : 'assistant', text: text || '',
     media: opts.media || [], ts: opts.ts, clientMsgId: opts.clientMsgId,
     id: opts.id, turnId: opts.turnId, stage: opts.stage, seq: opts.seq,
@@ -1071,6 +1249,7 @@ function addMsg(who, text, opts = {}) {
   }
   const wrap = document.createElement('div');
   wrap.dataset.who = who;
+  if (SakuraChat.isDispatchProgress(text)) wrap.dataset.dispatchProgress = '1';
   wrap.dataset.identity = JSON.stringify(slimIdentity(candidate));
   if (msgKey) wrap.dataset.msgKey = msgKey;
   if (opts.turnId) wrap.dataset.turnId = opts.turnId;
@@ -1080,11 +1259,11 @@ function addMsg(who, text, opts = {}) {
   if (who === 'me') {
     wrap.className = 'msg me';
     wrap.innerHTML = `<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
-      <div class="msg-actions">${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}</div></div>`;
+      <div class="msg-actions">${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}${actBtn('act-recall', '撤回')}</div></div>`;
   } else {
     const s = sender;
-    wrap.className = 'msg';
-    wrap.innerHTML = `${avatarHtml(s)}<div class="msg-body"><div class="msg-name">${s.name}${suffix} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
+    wrap.className = 'msg' + (wrap.dataset.dispatchProgress ? ' dispatch-progress' : '');
+    wrap.innerHTML = `${avatarHtml(s)}<div class="msg-body"><div class="msg-name">${escapeHtml(displayName(who, view === 'group'))}${suffix} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
       <div class="msg-actions">${actBtn('act-copy', '复制')}${actBtn('act-fav', '收藏')}${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}</div></div>`;
   }
   const bubble = wrap.querySelector('.bubble');
@@ -1121,7 +1300,7 @@ function addMsg(who, text, opts = {}) {
         sisterId: who, name, text, sessionId: currentSession[who] || null, mediaTypes,
         sessionTitle: (sessionsCache[who] || []).find(x => x.id === currentSession[who])?.title || '' }) });
       favBtn.classList.add('on'); favBtn.setAttribute('aria-label', '已收藏'); toast('收藏好啦，在「更多 → 收藏消息」里看');
-    } catch (err) { toast('收藏失败：' + err.message); }
+    } catch (err) { toast('收藏失败：' + friendlyError(err)); }
   });
   wrap.querySelector('.act-pin')?.addEventListener('click', e => {
     const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim() ||
@@ -1133,15 +1312,26 @@ function addMsg(who, text, opts = {}) {
     const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim() ||
       mediaPlaceholderText(area);
     if (!text) { toast('这条还没有内容，引用不了'); return; }
-    const allLines = text.split('\n');
-    const lines = allLines.slice(0, 6).map(l =>
-      // Neutralize @ inside the quote so it can't trigger mention routing.
-      '> ' + (l.length > 200 ? l.slice(0, 200) + '…' : l).replace(/@/g, '@\u200b'));
-    if (allLines.length > 6) lines.push('> …');
-    const box = $('composer');
-    box.value = lines.join('\n') + '\n\n' + box.value;
-    autoGrow(); saveDraft(); updateSendState(); updateMentionHint(); box.focus();
+    pendingQuote = { view, name, text };
+    renderQuoteBar(); $('composer').focus();
   });
+  wrap.querySelector('.act-recall')?.addEventListener('click', async () => {
+    const ts = Number(wrap.dataset.ts) || opts.ts || 0;
+    if (busy) { toast('正在发送中，等这轮结束再撤回'); return; }
+    if (!SakuraChat.canRecall(ts)) { toast('超过2分钟啦，撤回不了'); return; }
+    if (!await askHouse('撤回这条消息？仅本机隐藏，姐姐可能已经看到了。')) return;
+    recalledKeys.add(recallKey(bubble.dataset.raw || text, {
+      clientMsgId: wrap.dataset.clientMsgId, id: wrap.dataset.messageId, ts }));
+    saveSet('sakura-recalled', recalledKeys);
+    wrap.replaceWith(sysNode('你撤回了一条消息'));
+    toast('已撤回（本机隐藏）');
+  });
+  // 点头像看个人信息（微信式），资料页里可进朋友圈/发消息/拍一拍
+  if (who !== 'me') {
+    const av = wrap.querySelector(':scope > .avatar');
+    if (av) { av.title = '看' + name + '的资料'; av.style.cursor = 'pointer';
+      av.addEventListener('click', () => openProfile(who)); }
+  }
   $('messages').appendChild(wrap);
   if (!opts.noScroll) { if (who === 'me') scrollBottom({ force: true }); else scheduleFollow(); }
   bubble._mediaArea = area; bubble._wrap = wrap;
@@ -1265,7 +1455,8 @@ async function sse(path, body, handlers, opts = {}) {
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
-        const err = new Error(d.error || 'HTTP ' + res.status); err.status = res.status; err.code = d.code;
+        const err = new Error(SakuraChat.friendlyError({ message: d.error, status: res.status, code: d.code }));
+        err.status = res.status; err.code = d.code;
         if (res.status === 401) handleUnauthorized();
         if (![502, 503, 504].includes(res.status)) throw err;
         lastErr = err; continue;
@@ -1371,7 +1562,7 @@ function addRetryButton(bubble, sisterId, stage, turnId) {
       }
     } catch (e) {
       btn.disabled = false; btn.textContent = '单独重试（不重复发送）';
-      toast('重试失败：' + e.message);
+      toast('重试失败：' + friendlyError(e));
     }
     scrollBottom();
   };
@@ -1434,7 +1625,10 @@ async function send(opts = {}) {
     ? opts.targetSession : currentSession[sentView];
   const consumeDraft = opts.consumeDraft !== false && sentView === view;
   const draftSnapshot = consumeDraft ? $('composer').value : '';
-  const text = (opts.overrideText !== undefined ? opts.overrideText : draftSnapshot).trim();
+  let text = (opts.overrideText !== undefined ? opts.overrideText : draftSnapshot).trim();
+  const quote = (opts.overrideText === undefined && pendingQuote &&
+    pendingQuote.view === sentView && text) ? pendingQuote : null;
+  if (quote) text = SakuraChat.quoteText(quote) + '\n' + text;
   const attsSnapshot = opts._atts ? [...opts._atts]
     : consumeDraft ? [...pendingAttachments] : [];
   let atts = consumeDraft ? pendingAttachments.filter(a => a.id && !a.error)
@@ -1457,7 +1651,8 @@ async function send(opts = {}) {
       toast('附件上传失败，点 ✕ 删掉后重新选择');
     return false;
   }
-  busy = true; updateSendState();
+  busy = true; busyView = sentView; updateSendState(); renderMainStatus(); renderRail();
+  if (quote) { pendingQuote = null; renderQuoteBar(); }
   opts.onAccepted?.();
   if (atts.length) {
     const checked = await ensureAttachments(atts);
@@ -1467,7 +1662,7 @@ async function send(opts = {}) {
       attachmentsByView[sentView] = (attachmentsByView[sentView] || []).filter(keep);
       if (view === sentView) { pendingAttachments = attachmentsByView[sentView]; renderAttachTray(); }
       if (!text && !atts.length) {
-        busy = false; updateSendState();
+        busy = false; busyView = null; updateSendState(); renderMainStatus();
         toast('附件已过期且无法恢复，请重新选择文件');
         return false;
       }
@@ -1581,7 +1776,7 @@ async function send(opts = {}) {
           }
           b.classList.remove('hidden', 'thinking', 'typing');
           setBubble(b, timeout ? finalText || '已送达，正在查历史补全…'
-            : d.error ? '（' + d.error + '）' : finalText);
+            : d.error ? '（' + friendlyError({ message: d.error, code: d.code }) + '）' : finalText);
           if (timeout && b._wrap) {
             b._wrap.dataset.pendingReply = turnId;
             b._wrap.dataset.pendingSince = String(Date.now());
@@ -1719,7 +1914,7 @@ async function send(opts = {}) {
       }
     }
   }
-  busy = false; updateSendState();
+  busy = false; busyView = null; updateSendState(); renderMainStatus(); renderRail();
   if (sentView === 'group') healGroupMedia(true);
   if (stillHere()) $('composer').focus();
   return true;
@@ -1899,7 +2094,7 @@ window.addEventListener('beforeinstallprompt', e => {
   deferredInstallPrompt = e;
 });
 
-// ---- Web Push: 小筑自己的 App 通知 ----
+// ---- Web Push: Sakura自己的 App 通知 ----
 const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches ||
@@ -1929,16 +2124,16 @@ async function refreshPushUi() {
     unsub.classList.toggle('hidden', !showUnsub);
   };
   if (isIOS && !isStandalone()) {
-    set('iPhone 要先把小筑添加到主屏幕：在 Safari 里点分享 →「添加到主屏幕」，' +
-      '然后从主屏幕图标打开小筑，再来这里开启（iOS 16.4+）。', { toggleLabel: '开启 App 通知' });
+    set('iPhone 要先把Sakura添加到主屏幕：在 Safari 里点分享 →「添加到主屏幕」，' +
+      '然后从主屏幕图标打开Sakura，再来这里开启（iOS 16.4+）。', { toggleLabel: '开启 App 通知' });
     return;
   }
   if (!pushSupported()) {
-    set('这个浏览器不支持 App 通知，换 Safari / Chrome 打开小筑试试。', { toggleLabel: '开启 App 通知' });
+    set('这个浏览器不支持 App 通知，换 Safari / Chrome 打开Sakura试试。', { toggleLabel: '开启 App 通知' });
     return;
   }
   if (Notification.permission === 'denied') {
-    set('通知权限被拒绝了：去系统设置里找到樱璃小筑，允许通知后再回来开启。',
+    set('通知权限被拒绝了：去系统设置里找到Sakura，允许通知后再回来开启。',
       { toggleLabel: '开启 App 通知' });
     return;
   }
@@ -1955,7 +2150,7 @@ async function refreshPushUi() {
     set('这台设备已订阅，但服务器开关关着，点开启就能恢复。',
       { toggle: true, toggleLabel: '开启 App 通知', showUnsub: true });
   } else {
-    set('还没开启。点下面按钮，允许通知后，姐妹主动发消息就会以「樱璃小筑」的名字提醒老公。',
+    set('还没开启。点下面按钮，允许通知后，姐妹主动发消息就会以「Sakura」的名字提醒老公。',
       { toggle: true, toggleLabel: '开启 App 通知' });
   }
 }
@@ -2134,7 +2329,7 @@ const MOMENT_AUTHORS = [
 ];
 const momentAuthor = id => MOMENT_AUTHORS.find(a => a.id === id) || MOMENT_AUTHORS[0];
 const profiles = {
-  me: ['#a15468', '把小筑的每一天收藏起来。'],
+  me: ['#a15468', '把Sakura的每一天收藏起来。'],
   takagi: ['#65788c', '今天也有值得期待的小事。'],
   moli: ['#8c602a', '灯下有书，窗外有月。'],
   xiaolin: ['#365485', '把风和好心情都带回来。'],
@@ -2162,7 +2357,12 @@ function momentPortrait(a) {
 function momentAvatar(a, cls = '') {
   return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${momentPortrait(a)}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
 }
-const momentCommentAuthor = 'me';
+const momentCommentAuthor = 'me'; // viewer
+// 代发身份：在谁的主页就默认以谁发（凌霜主页帮她发=凌霜），可在发表区改选。
+// 之前身份固定老公，在姐姐主页发的帖被主页过滤掉，看起来像没发出去。
+let momentIdentity = 'me';
+let momentReply = {}; // postId -> {commentId, authorName} 楼中楼回复目标
+const momentIdentityName = () => momentAuthor(momentIdentity).name;
 function profileLink(a, body = escapeHtml(a.name), cls = '') {
   return `<button class="wx-profile ${cls}" data-profile="${a.id}">${body}</button>`;
 }
@@ -2170,7 +2370,7 @@ function momentCard(p) {
   const a = momentAuthor(p.author);
   const images = (p.media || []).filter(m => m.kind === 'image');
   const audio = (p.media || []).find(m => m.kind === 'audio');
-  const liked = (p.likes || []).includes(momentCommentAuthor);
+  const liked = (p.likes || []).includes(momentIdentity);
   const likeNames = (p.likes || []).map(id => profileLink(momentAuthor(id))).join('，');
   const comments = p.comments || [];
   return `<article class="wx-post" data-post="${p.id}">
@@ -2182,7 +2382,7 @@ function momentCard(p) {
         `<img src="/api/moments/media/${m.id}" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`).join('')}</div>` : ''}
       ${audio ? `<audio class="wx-audio" controls preload="metadata" src="/api/moments/media/${audio.id}"></audio>` : ''}
       <div class="wx-meta"><span class="wx-time">${momentTime(p.createdAt)}</span>
-        <span class="wx-place">樱璃小筑</span>
+        <span class="wx-place">Sakura · 樱璃小筑</span>
         <span class="wx-ops-wrap">
           <span class="wx-ops hidden" data-ops="${p.id}">
             <button data-like="${p.id}">${liked ? '♥ 取消' : '♡ 赞'}</button>
@@ -2194,8 +2394,9 @@ function momentCard(p) {
       </div>
       ${(likeNames || comments.length) ? `<div class="wx-social">
         ${likeNames ? `<div class="wx-likes">♡ ${likeNames}</div>` : ''}
-        ${comments.map(c => `<div class="wx-comment"><span class="wx-cname">${profileLink(momentAuthor(c.author))}</span>：${escapeHtml(c.text)}<button class="wx-cdel" data-del-comment="${p.id}:${c.id}" aria-label="删除评论">✕</button></div>`).join('')}
+        ${comments.map(c => `<div class="wx-comment" data-reply="${p.id}:${c.id}" title="点这条回复她"><span class="wx-cname">${profileLink(momentAuthor(c.author))}</span>${c.replyToAuthor ? `<span class="wx-reply-to"> 回复 </span><span class="wx-cname">${profileLink(momentAuthor(c.replyToAuthor))}</span>` : ''}：${escapeHtml(c.text)}<button class="wx-cdel" data-del-comment="${p.id}:${c.id}" aria-label="删除评论">✕</button></div>`).join('')}
       </div>` : ''}
+      <div class="wx-reply-hint hidden" data-reply-hint="${p.id}"></div>
       <div class="wx-comment-bar hidden" data-comment-bar="${p.id}">
         <input class="wx-comment-input" placeholder="评论" maxlength="500" aria-label="写评论">
         <button class="wx-comment-send" data-comment="${p.id}">发送</button>
@@ -2203,17 +2404,54 @@ function momentCard(p) {
     </div>
   </article>`;
 }
-async function loadMoments() {
-  const request = ++momentsRequest;
-  const q = '?viewer=' + momentCommentAuthor + (momentsFilter ? '&author=' + momentsFilter : '');
-  const { posts } = await api('/api/moments' + q);
-  if (request !== momentsRequest) return;
-  momentsPosts = posts || [];
-  const list = $('moments-list');
-  if (list) list.innerHTML = momentsPosts.length
+function momentsCacheKey() { return 'sakura-moments-' + (momentsFilter || 'all'); }
+function paintMoments() {
+  const list = $('moments-list'); if (!list) return;
+  list.innerHTML = momentsPosts.length
     ? momentsPosts.map(momentCard).join('')
     : '<div class="session-empty">还没有动态，发第一条吧 🌸</div>';
   bindMomentCards();
+}
+let momentsRetryTimer = null;
+async function loadMoments(attempt = 0) {
+  const request = ++momentsRequest;
+  // Cache first: reopening / deploy window never shows a blank or raw error.
+  if (!momentsPosts.length) {
+    try {
+      const cached = JSON.parse(safeStore.get(momentsCacheKey()) || '[]');
+      if (Array.isArray(cached) && cached.length) { momentsPosts = cached; paintMoments(); }
+    } catch {}
+  }
+  const q = '?viewer=' + momentCommentAuthor + (momentsFilter ? '&author=' + momentsFilter : '');
+  try {
+    const { posts } = await api('/api/moments' + q);
+    if (request !== momentsRequest) return;
+    momentsPosts = posts || [];
+    safeStore.set(momentsCacheKey(), JSON.stringify(momentsPosts.slice(0, 50)));
+    paintMoments();
+  } catch (e) {
+    if (request !== momentsRequest) return;
+    // 502/deploy restart: keep cache, retry quietly with backoff.
+    const delays = [3000, 8000, 20000, 45000];
+    if (attempt < delays.length && $('moments-list')) {
+      clearTimeout(momentsRetryTimer);
+      momentsRetryTimer = setTimeout(() => {
+        if ($('moments-list')) loadMoments(attempt + 1);
+      }, delays[attempt]);
+      if (momentsPosts.length) { paintMoments(); return; }
+      const list = $('moments-list');
+      if (list) list.innerHTML =
+        '<div class="session-empty">动态加载中，服务可能正在更新，已自动重试…</div>';
+      return;
+    }
+    if (momentsPosts.length) { paintMoments(); toast('动态刷新没成功，先看缓存'); return; }
+    const list = $('moments-list');
+    if (list) {
+      list.innerHTML = '<div class="session-empty">动态暂时加载不出来，稍后再试。' +
+        '<br><button class="btn btn-ghost" id="moments-retry">重新加载</button></div>';
+      const b = $('moments-retry'); if (b) b.onclick = () => loadMoments();
+    }
+  }
 }
 function bindMomentCards() {
   const rerender = () => { $('moments-list').innerHTML = momentsPosts.map(momentCard).join(''); bindMomentCards(); };
@@ -2230,41 +2468,74 @@ function bindMomentCards() {
   });
   document.querySelectorAll('[data-like]').forEach(b => b.onclick = async () => {
     try {
+      const cur = momentsPosts.find(p => p.id === b.dataset.like);
+      const liked = !(cur?.likes || []).includes(momentIdentity);
       const { post } = await api(`/api/moments/${b.dataset.like}/like`,
-        { method: 'POST', body: JSON.stringify({ author: momentCommentAuthor }) });
+        { method: 'POST', retries: 3,
+          body: JSON.stringify({ author: momentIdentity, liked }) });
       const i = momentsPosts.findIndex(p => p.id === post.id);
       if (i >= 0) momentsPosts[i] = post;
-      rerender();
-    } catch (e) { toast('点赞失败：' + e.message); }
+      rerender(); refreshMomentsNotify();
+    } catch (e) { toast('点赞失败：' + friendlyError(e)); }
   });
   document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
     if (!await askHouse('删除这条动态？')) return;
     try {
-      await api(`/api/moments/${b.dataset.del}`, { method: 'DELETE' });
+      await api(`/api/moments/${b.dataset.del}`, { method: 'DELETE', retries: 3 });
       momentsPosts = momentsPosts.filter(post => post.id !== b.dataset.del);
       b.closest('.wx-post')?.remove();
       toast('动态已删除');
-      loadMoments().catch(e => toast('刷新失败：' + e.message));
-    } catch (e) { toast('删除失败：' + e.message); }
+      loadMoments().catch(e => toast('刷新失败：' + friendlyError(e)));
+    } catch (e) { toast('删除失败：' + friendlyError(e)); }
   });
   document.querySelectorAll('[data-del-comment]').forEach(b => b.onclick = async () => {
     if (!await askHouse('删除这条评论？')) return;
     const [pid, cid] = b.dataset.delComment.split(':');
     try {
-      await api(`/api/moments/${pid}/comments/${cid}`, { method: 'DELETE' });
+      await api(`/api/moments/${pid}/comments/${cid}`, { method: 'DELETE', retries: 3 });
       loadMoments();
-    } catch (e) { toast('删除评论失败：' + e.message); }
+    } catch (e) { toast('删除评论失败：' + friendlyError(e)); }
+  });
+  document.querySelectorAll('[data-reply]').forEach(el => el.onclick = e => {
+    if (e.target.closest('[data-del-comment],[data-profile]')) return;
+    const [pid, cid] = el.dataset.reply.split(':');
+    const post = momentsPosts.find(p => p.id === pid);
+    const target = post?.comments?.find(c => c.id === cid);
+    if (!target) return;
+    momentReply[pid] = { commentId: cid, authorName: momentAuthor(target.author).name };
+    const bar = document.querySelector(`[data-comment-bar="${pid}"]`);
+    const hint = document.querySelector(`[data-reply-hint="${pid}"]`);
+    bar?.classList.remove('hidden');
+    if (hint) {
+      hint.classList.remove('hidden');
+      hint.innerHTML = `回复 ${escapeHtml(momentReply[pid].authorName)} ` +
+        `<button class="wx-reply-cancel" data-reply-cancel="${pid}">取消回复</button>`;
+      hint.querySelector('[data-reply-cancel]').onclick = () => {
+        delete momentReply[pid]; hint.classList.add('hidden');
+        const inp = bar?.querySelector('.wx-comment-input');
+        if (inp) inp.placeholder = '评论';
+      };
+    }
+    const inp = bar?.querySelector('.wx-comment-input');
+    if (inp) { inp.placeholder = '回复' + momentReply[pid].authorName; inp.focus(); }
   });
   document.querySelectorAll('[data-comment]').forEach(b => b.onclick = async () => {
     const card = b.closest('.wx-post');
     const input = card.querySelector('.wx-comment-input');
     const text = input.value.trim();
     if (!text) { toast('先写点评论内容'); return; }
+    const reply = momentReply[b.dataset.comment];
     try {
       await api(`/api/moments/${b.dataset.comment}/comments`,
-        { method: 'POST', body: JSON.stringify({ author: momentCommentAuthor, text }) });
-      loadMoments();
-    } catch (e) { toast('评论失败：' + e.message); }
+        { method: 'POST', retries: 3, body: JSON.stringify({
+          author: momentIdentity, text,
+          ...(reply ? { replyToId: reply.commentId } : {}),
+          clientKey: b.dataset.commentKey || (b.dataset.commentKey = crypto.randomUUID()) }) });
+      delete b.dataset.commentKey;
+      delete momentReply[b.dataset.comment];
+      toast(reply ? `已回复${reply.authorName}` : '评论好啦');
+      loadMoments(); refreshMomentsNotify();
+    } catch (e) { toast('评论失败：' + friendlyError(e)); }
   });
   document.querySelectorAll('.wx-comment-input').forEach(inp => {
     inp.onkeydown = e => {
@@ -2293,10 +2564,10 @@ function updateMomentCover() {
     try {
       paint(await api(endpoint, { method: 'PUT', body,
         headers: { 'content-type': body.type || 'application/json' } }));
-    } catch (e) { toast(e.message); }
+    } catch (e) { toast(friendlyError(e)); }
   }
   paint({});
-  const pending = api(url).then(paint).catch(e => toast(e.message));
+  const pending = api(url).then(paint).catch(e => toast(friendlyError(e)));
   sign.onclick = async () => {
     await pending;
     if (!current()) return;
@@ -2323,21 +2594,24 @@ function updateMomentCover() {
 }
 function refreshMoments() {
   updateMomentCover();
-  $('moments-list').replaceChildren();
-  return loadMoments().catch(e => {
-    const list = $('moments-list');
-    if (list) list.textContent = '加载动态失败：' + e.message;
-  });
+  if (!momentsPosts.length) $('moments-list').innerHTML =
+    '<div class="session-empty">加载动态…</div>';
+  return loadMoments();
 }
 async function openMoments(personId = '') {
   momentsFilter = personId || '';
   momentsHome = momentsFilter;
+  momentIdentity = momentsFilter || 'me'; // 主页代发默认身份
+  momentsPosts = [];
   const coverAuthor = momentAuthor(momentsFilter || momentCommentAuthor);
   openModal(`<div class="moments wx-moments">
     <div class="wx-cover">
       <img class="wx-portrait" alt="">
       <div class="wx-cover-bar"><button class="wx-cover-back" aria-label="返回" id="moment-back">‹ 返回</button>
-        <button class="wx-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button></div>
+        <span class="wx-cover-actions">
+          <button class="wx-cover-cam wx-bell" id="moment-notify" aria-label="朋友圈提醒" title="提醒：点赞/评论/新动态">🔔<span class="wx-dot hidden" id="moment-notify-dot"></span></button>
+          <button class="wx-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button>
+        </span></div>
       <button class="wx-change">换背景</button>
       <button class="wx-cover-user">
         <span class="wx-cover-name">${escapeHtml(coverAuthor.name)}</span>
@@ -2346,6 +2620,9 @@ async function openMoments(personId = '') {
     </div>
     <button class="wx-sign" aria-label="编辑签名"></button>
     <div class="wx-compose hidden" id="moments-compose">
+      <div class="wx-identity-row"><span>以谁的身份发：</span>
+        ${MOMENT_AUTHORS.map(a => `<button type="button" class="mini-btn wx-identity ${a.id === momentIdentity ? 'on' : ''}" data-identity="${a.id}">${a.name}</button>`).join('')}
+      </div>
       <textarea id="moment-text" rows="3" maxlength="2000" placeholder="分享这一刻，好友可见…"></textarea>
       <div class="wx-compose-row">
         <label class="wx-pick">🖼 图片/语音
@@ -2363,50 +2640,138 @@ async function openMoments(personId = '') {
     const b = e.target.closest('[data-profile]');
     if (!b) return;
     momentsFilter = b.dataset.profile || '';
+    momentIdentity = momentsFilter || 'me';
+    document.querySelectorAll('[data-identity]').forEach(x =>
+      x.classList.toggle('on', x.dataset.identity === momentIdentity));
+    momentsPosts = [];
     refreshMoments();
     $('modal-box').scrollTop = 0;
   };
   $('moment-back').onclick = () => {
     if (momentsFilter === momentsHome) return closeModal();
     momentsFilter = momentsHome;
+    momentIdentity = momentsFilter || 'me';
+    momentsPosts = [];
     refreshMoments();
   };
+  document.querySelectorAll('[data-identity]').forEach(b => b.onclick = () => {
+    momentIdentity = b.dataset.identity;
+    document.querySelectorAll('[data-identity]').forEach(x =>
+      x.classList.toggle('on', x === b));
+    toast('将以' + momentIdentityName() + '的身份发动态/点赞/评论');
+  });
   $('moment-files').onchange = e => {
     const files = [...e.target.files].slice(0, 10);
     $('moment-file-names').textContent = files.length
       ? `已选 ${files.length} 个：${files.map(f => f.name).join('、').slice(0, 60)}` : '';
   };
   $('moment-send').onclick = async e => {
-    const author = momentCommentAuthor;
+    const author = momentIdentity;
+    const authorName = momentIdentityName();
     const text = $('moment-text').value.trim();
     const files = [...$('moment-files').files].slice(0, 10);
     if (!text && !files.length) { toast('先写点内容或选图片'); return; }
     e.currentTarget.disabled = true;
+    const idempotencyKey = crypto.randomUUID();
     try {
       const uploadIds = [];
       for (const f of files) {
-        const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}&type=${encodeURIComponent(f.type || '')}`,
-          { method: 'POST', body: f });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
-        uploadIds.push(d.id);
+        let lastErr;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}&type=${encodeURIComponent(f.type || '')}`,
+              { method: 'POST', body: f });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) throw Object.assign(
+              new Error(SakuraChat.friendlyError({ message: d.error, status: r.status })),
+              { status: r.status });
+            uploadIds.push(d.id); lastErr = null; break;
+          } catch (err) {
+            lastErr = err;
+            if (err.status && ![502, 503, 504].includes(err.status)) throw err;
+            await sleepMs(800 * (attempt + 1));
+          }
+        }
+        if (lastErr) throw lastErr;
       }
-      await api('/api/moments', { method: 'POST',
-        body: JSON.stringify({ author, text, uploadIds }) });
-      toast('动态发好啦 🌸');
+      const { post } = await api('/api/moments', { method: 'POST', retries: 3,
+        body: JSON.stringify({ author, text, uploadIds, idempotencyKey }) });
+      // 回执可见：切到作者主页、帖子置顶高亮，再报身份。
       $('moment-text').value = ''; $('moment-files').value = '';
       $('moment-file-names').textContent = '';
-      momentsFilter = momentsHome;
       $('moments-compose').classList.add('hidden');
-      await refreshMoments();
-    } catch (err) { toast('发动态失败：' + err.message); }
+      momentsFilter = author;
+      momentsPosts = [post, ...momentsPosts.filter(p => p.id !== post.id && p.author === author)];
+      paintMoments(); updateMomentCover();
+      document.querySelector(`[data-post="${post.id}"]`)?.classList.add('wx-flash');
+      toast(`已以${authorName}的身份发到朋友圈 🌸`);
+      loadMoments();
+    } catch (err) { toast('发动态失败：' + friendlyError(err) + '（内容已保留，可重试）'); }
     finally { const b = $('moment-send'); if (b) b.disabled = false; }
   };
   const focusCompose = () => { $('moments-compose')?.classList.remove('hidden'); $('moment-text')?.focus(); };
   $('moment-cam').onclick = focusCompose;
-  refreshMoments();
+  $('moment-notify').onclick = () => openMomentsNotify();
+  refreshMoments(); refreshMomentsNotify();
 }
+// ---- 朋友圈提醒入口红点：新动态/点赞/评论/回复（微信式）----
+let momentsNotifyCount = 0;
+const momentsSeenTs = () => Number(safeStore.get('sakura-moments-seen') || 0);
+function paintMomentsDots() {
+  for (const id of ['moment-notify-dot', 'rail-moments-dot', 'head-moments-dot']) {
+    const el = $(id); if (!el) continue;
+    el.classList.toggle('hidden', !momentsNotifyCount);
+    el.textContent = momentsNotifyCount > 9 ? '9+' : String(momentsNotifyCount || '');
+  }
+  const more = $('more-moments-dot');
+  if (more) { more.classList.toggle('hidden', !momentsNotifyCount);
+    more.textContent = momentsNotifyCount ? String(Math.min(momentsNotifyCount, 99)) : ''; }
+}
+async function fetchMomentsNotify(since) {
+  const { notifications } = await api(
+    '/api/moments/notifications?viewer=me&since=' + encodeURIComponent(since || 0));
+  return notifications || [];
+}
+async function refreshMomentsNotify() {
+  try {
+    const list = await fetchMomentsNotify(momentsSeenTs());
+    momentsNotifyCount = list.length;
+  } catch { /* 提醒拉不到不打扰：红点保持上次状态，原始报错不外抛 */ }
+  paintMomentsDots();
+}
+async function openMomentsNotify() {
+  let list = [];
+  try { list = await fetchMomentsNotify(0); }
+  catch (e) { toast('提醒加载失败：' + friendlyError(e)); return; }
+  const seen = momentsSeenTs();
+  openModal(`<h2>🔔 朋友圈提醒</h2>
+    <div class="sub">点赞、评论、回复和姐妹的新动态都在这里；打开即算看过，红点会消失。</div>
+    <div class="notify-list">${list.length ? list.map((n, i) => {
+      const a = momentAuthor(n.author);
+      const icon = { like: '♡', comment: '💬', reply: '↩', post: '❀' }[n.type] || '❀';
+      return `<button class="notify-row ${n.ts > seen ? 'unread' : ''}" data-notify="${i}">
+        ${momentAvatar(a)}<span class="grow"><b>${escapeHtml(a.name)}</b> ${icon} ${escapeHtml(n.text)}
+        <span class="meta">${momentTime(new Date(n.ts).toISOString())}</span></span>
+        ${n.ts > seen ? '<span class="wx-dot"></span>' : ''}</button>`;
+    }).join('') : '<div class="session-empty">还没有提醒，姐妹发动态/点赞/评论会出现在这里</div>'}
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  safeStore.set('sakura-moments-seen', String(Date.now()));
+  momentsNotifyCount = 0; paintMomentsDots();
+  document.querySelectorAll('[data-notify]').forEach(b => b.onclick = () => {
+    const n = list[Number(b.dataset.notify)];
+    openMoments(n.type === 'post' ? n.author : '');
+  });
+}
+setInterval(() => { if (appBooted) refreshMomentsNotify(); }, 60000);
 $('rail-moments').onclick = () => openMoments('');
+$('rail-contacts').onclick = () => openContacts();
+$('tab-contacts').onclick = () => { closeOverlays(); openContacts(); };
+$('more-contacts').onclick = () => { closeOverlays({ keepHistory: true }); openContacts(); };
+$('more-album').onclick = () => { closeOverlays({ keepHistory: true }); openAlbum(''); };
+$('more-anniv').onclick = () => { closeOverlays({ keepHistory: true }); openAnniversaries(); };
+$('more-skin').onclick = () => { closeOverlays({ keepHistory: true }); openSkinPicker(); };
+$('group-announce').onclick = () => openGroupDetail();
 const openCurrentMoments = () => openMoments(view === 'group' ? 'me' : view);
 $('head-moments').onclick = openCurrentMoments;
 $('side-moments').onclick = openCurrentMoments;
@@ -2495,10 +2860,10 @@ $('rail-settings').onclick = async () => {
       <a class="btn btn-primary" href="/yingli-extension.zip" download>下载扩展</a></div>
     ${rows}
     </section><section hidden aria-label="通知">
-    <div class="account-row"><div class="grow"><div class="name">🌸 小筑 App 通知（推荐）</div>
-      <div class="meta">姐妹主动发消息时，以「樱璃小筑」的名字直接推到这台设备，点开直达小筑，不用经过 Bark。
-      老公正在小筑里看时不推，自己发的消息回复也不推。<br>
-      iPhone：先在 Safari 分享 →「添加到主屏幕」，从主屏幕图标打开小筑（iOS 16.4+），再点开启并允许通知。</div>
+    <div class="account-row"><div class="grow"><div class="name">🌸 Sakura App 通知（推荐）</div>
+      <div class="meta">姐妹主动发消息时，以「Sakura」的名字直接推到这台设备，点开直达Sakura，不用经过 Bark。
+      老公正在Sakura里看时不推，自己发的消息回复也不推。<br>
+      iPhone：先在 Safari 分享 →「添加到主屏幕」，从主屏幕图标打开Sakura（iOS 16.4+），再点开启并允许通知。</div>
       <div class="meta" id="push-status">正在检查这台设备的通知状态…</div>
       <div class="notify-key-row">
         <button class="btn btn-primary" id="push-toggle">开启 App 通知</button>
@@ -2506,8 +2871,8 @@ $('rail-settings').onclick = async () => {
         <button class="btn btn-ghost hidden" id="push-unsubscribe">关闭这台设备</button>
       </div></div></div>
     <div class="account-row"><div class="grow"><div class="name">🔔 新消息 Bark 通知（备选）</div>
-      <div class="meta">姐妹主动发消息（比如心跳找老公）时，推一条 Bark 到手机，点开直达小筑。
-      老公正在小筑里看时不推，自己发的消息回复也不推。${notifyState.hasKey
+      <div class="meta">姐妹主动发消息（比如心跳找老公）时，推一条 Bark 到手机，点开直达Sakura。
+      老公正在Sakura里看时不推，自己发的消息回复也不推。${notifyState.hasKey
         ? (notifyState.keySource === 'env' ? '已自动接上服务器上现有的 Bark Key。' : '已保存 Bark Key。')
         : '还没配置 Bark Key：在 Bark App 里复制 Key 粘到下面保存。'}</div>
       <label class="check-row"><input type="checkbox" id="notify-enabled" ${notifyState.enabled ? 'checked' : ''}>
@@ -2539,14 +2904,14 @@ $('rail-settings').onclick = async () => {
     <div class="account-row"><div class="grow"><div class="name">📱 安装到手机 / 电脑（PWA）</div>
       <div class="meta">iPhone：Safari 打开本站 → 分享 → 「添加到主屏幕」，之后像 App 一样全屏打开。
       Android / Chrome：菜单 → 「安装应用 / 添加到主屏幕」。装好后打开更快，离线也能看到界面。</div></div>
-      <button class="btn btn-primary" id="pwa-install">安装小筑</button></div>
-    <div class="account-row"><div class="grow"><div class="name">🌸 小筑功能一览</div>
+      <button class="btn btn-primary" id="pwa-install">安装Sakura</button></div>
+    <div class="account-row"><div class="grow"><div class="name">🌸 Sakura功能一览</div>
       <div class="meta">已有：姐妹单聊 / 群聊（并行·接力·评审流·指挥官）/ @点名 / 一键群发 / 全文搜索（Ctrl+K）/
       导出对话 / 记忆同步中心 / 共享笔记与技能 / 快捷指令 / 收藏 / 引用回复 / 草稿自动保存 / 定时消息 /
       姐妹状态与用量 / 文档预览（PDF·Word·Excel·PPT）/ 图片视频语音文件 / 审批卡片 / App 通知与 Bark。<br>
       路线图（想做哪个跟 Takagi 说）：语音通话式连续对话、姐妹主动来信收件箱、对话分支/重答、
       多平台账号（ChatGPT/Gemini 等）、代理池、云端加密备份、创作画布。</div></div></div>
-    <div class="account-row"><div class="grow"><div class="name">🌸 小筑版本</div>
+    <div class="account-row"><div class="grow"><div class="name">🌸 Sakura版本</div>
       <div class="meta">当前版本 <b id="app-build">${APP_BUILD}</b>。界面糊住/没更新时点检查更新，会拉最新版并刷新。</div></div>
       <button class="btn btn-ghost" id="check-update">检查更新</button></div>
     </section></div></div>
@@ -2585,13 +2950,13 @@ $('rail-settings').onclick = async () => {
       renderRail(); renderSide();
       $('rail-settings').click();
       if (a.status !== 'ok') await askHouseNotice(sister(id).name + '：' + (a.error || statusText(a)));
-    } catch (e) { await askHouseNotice(e.message); b.disabled = false; b.textContent = '保存并验证'; }
+    } catch (e) { await askHouseNotice(friendlyError(e)); b.disabled = false; b.textContent = '保存并验证'; }
   });
   document.querySelectorAll('[data-remove]').forEach(b => b.onclick = async () => {
     if (b.disabled || !await askHouse('移除 ' + sister(b.dataset.remove).name + ' 的 Cookie？')) return;
     b.disabled = true;
     const a = await api(`/api/accounts/${b.dataset.remove}/cookie`, { method: 'DELETE' })
-      .catch(err => { b.disabled = false; toast(err.message); throw err; });
+      .catch(err => { b.disabled = false; toast(friendlyError(err)); throw err; });
     accounts[b.dataset.remove] = { ...accounts[b.dataset.remove], ...a, quota: null };
     delete sessionsCache[b.dataset.remove]; delete currentSession[b.dataset.remove];
     chatCache.clearAccount(b.dataset.remove);
@@ -2614,7 +2979,7 @@ $('rail-settings').onclick = async () => {
       notifyState = await api('/api/notify', { method: 'POST',
         body: JSON.stringify({ enabled: wanted }) });
       toast(notifyState.enabled ? '已开启 Bark 新消息通知' : '已关闭 Bark 通知');
-    } catch (err) { toast(err.message); e.target.checked = notifyState.enabled; }
+    } catch (err) { toast(friendlyError(err)); e.target.checked = notifyState.enabled; }
     finally { e.target.disabled = false; }
   };
   $('notify-save').onclick = async e => {
@@ -2626,7 +2991,7 @@ $('rail-settings').onclick = async () => {
           body: JSON.stringify({ barkKey: key, enabled: true }) });
         toast('Bark Key 已保存并开启通知');
         $('rail-settings').click();
-      } catch (err) { toast(err.message); }
+      } catch (err) { toast(friendlyError(err)); }
     });
   };
   const notifyClear = $('notify-clear');
@@ -2640,13 +3005,13 @@ $('rail-settings').onclick = async () => {
           ? '已清除保存的 Key（服务器环境里还有一个，仍会显示已配置）'
           : 'Bark Key 已清除');
         $('rail-settings').click();
-      } catch (err) { toast(err.message); }
+      } catch (err) { toast(friendlyError(err)); }
     });
   };
   $('notify-test').onclick = async e => {
     await guardSave(e.target, '发送中…', async () => {
       try { await api('/api/notify/test', { method: 'POST', body: '{}' }); toast('测试通知已发，看手机 Bark'); }
-      catch (err) { toast('发送失败：' + err.message); }
+      catch (err) { toast('发送失败：' + friendlyError(err)); }
     });
   };
   api('/api/moments/auto-settings').then(st => {
@@ -2659,7 +3024,7 @@ $('rail-settings').onclick = async () => {
           body: JSON.stringify({ enabled: en.checked, frequency: fr.value }) });
         en.checked = r.enabled; fr.value = r.frequency;
         toast(r.enabled ? '自主朋友圈已开启，姐妹会自己随机发' : '自主朋友圈已关闭');
-      } catch (err) { toast(err.message); }
+      } catch (err) { toast(friendlyError(err)); }
     };
     en.onchange = saveAuto; fr.onchange = saveAuto;
   }).catch(() => {});
@@ -2667,7 +3032,7 @@ $('rail-settings').onclick = async () => {
   $('push-toggle').onclick = async e => {
     e.target.disabled = true;
     try { await enablePush(); }
-    catch (err) { toast('开启失败：' + err.message); refreshPushUi(); }
+    catch (err) { toast('开启失败：' + friendlyError(err)); refreshPushUi(); }
   };
   $('push-test').onclick = async () => {
     try {
@@ -2675,7 +3040,7 @@ $('rail-settings').onclick = async () => {
       if (r.webPush) notifyState.webPush = r.webPush;
       toast(r.sent ? '测试通知已发，看这台设备' : '没发出去，检查通知权限');
       refreshPushUi();
-    } catch (err) { toast('发送失败：' + err.message); }
+    } catch (err) { toast('发送失败：' + friendlyError(err)); }
   };
   $('push-unsubscribe').onclick = async () => {
     try {
@@ -2688,16 +3053,16 @@ $('rail-settings').onclick = async () => {
       }
       toast('这台设备的 App 通知已关闭');
       refreshPushUi();
-    } catch (err) { toast('关闭失败：' + err.message); }
+    } catch (err) { toast('关闭失败：' + friendlyError(err)); }
   };
   $('pwa-install').onclick = async () => {
     if (deferredInstallPrompt) {
       deferredInstallPrompt.prompt();
       const choice = await deferredInstallPrompt.userChoice.catch(() => null);
       deferredInstallPrompt = null;
-      toast(choice?.outcome === 'accepted' ? '安装好啦，去主屏幕找樱璃小筑' : '没关系，随时回来装');
+      toast(choice?.outcome === 'accepted' ? '安装好啦，去主屏幕找Sakura' : '没关系，随时回来装');
     } else if (window.matchMedia('(display-mode: standalone)').matches) {
-      toast('已经是 App 模式啦，老公就在小筑里');
+      toast('已经是 App 模式啦，老公就在Sakura里');
     } else {
       toast('iPhone 用 Safari 分享→添加到主屏幕；Android/Chrome 用菜单→安装应用');
     }
@@ -2823,6 +3188,10 @@ function renderMedia(m, sisterId) {
       if (audio.paused) { document.querySelectorAll('audio').forEach(a => { if (a !== audio) a.pause(); }); audio.play(); btn.textContent = '⏸'; }
       else { audio.pause(); btn.textContent = '▶'; }
     };
+    const toText = document.createElement('button');
+    toText.className = 'mini-btn voice-to-text'; toText.textContent = '转文字';
+    toText.onclick = () => openVoiceToText();
+    wrap.querySelector('.voice-player').appendChild(toText);
   } else {
     wrap.innerHTML = fileCardHtml(m, url);
   }
@@ -2880,7 +3249,7 @@ function uploadFile(file, att) {
       const data = JSON.parse(xhr.responseText);
       if (xhr.status === 401) { handleUnauthorized(); att.error = '登录已过期'; att._reject?.(new Error(att.error)); }
       else if (xhr.status === 200) { att.id = data.id; att.progress = 100; att.uploadedAt = Date.now(); att._resolve?.(att); }
-      else { att.error = data.error || '上传失败'; toast('上传失败：' + att.error); att._reject?.(new Error(att.error)); }
+      else { att.error = SakuraChat.friendlyError({ message: data.error, status: xhr.status }, '上传失败'); toast('上传失败：' + att.error); att._reject?.(new Error(att.error)); }
     } catch { att.error = '上传失败'; att._reject?.(new Error(att.error)); }
     renderAttachTray();
   };
@@ -2916,7 +3285,7 @@ function renderAttachTray() {
   });
   updateSendState();
 }
-$('attach-btn').onclick = () => $('file-input').click();
+$('attach-btn').onclick = openPlusMenu;
 $('file-input').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
 $('composer').addEventListener('paste', e => {
   const files = [...(e.clipboardData?.files || [])];
@@ -2930,6 +3299,525 @@ const mainEl = document.querySelector('.main');
   e.preventDefault(); $('drop-hint').classList.add('hidden'); $('composer-box').classList.remove('dragging');
 }));
 mainEl.addEventListener('drop', e => { if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files); });
+
+// ---- 拍一拍 / 红包 / 转账 / 位置卡 (fake interaction, sister reacts) ----
+async function pokeSister(targetId) {
+  const target = targetId || (view === 'group' ? null : view);
+  if (!target) { // group: pick who via own modal
+    openModal('<h2>👉 拍一拍谁？</h2><div class="menu-list">' +
+      SISTERS.map(x => `<button class="btn menu-item" data-poke="${x.id}">${x.name}</button>`).join('') + '</div>');
+    document.querySelectorAll('[data-poke]').forEach(b =>
+      b.onclick = () => { closeModal(); pokeSister(b.dataset.poke); });
+    return;
+  }
+  const name = sister(target)?.name || target;
+  const prefix = view === 'group' ? '@' + name + ' ' : '';
+  closeModal(); // 单聊从菜单/＋号进来也要关弹窗（之前只关群聊选人弹窗）
+  await send({ overrideText: prefix + SakuraChat.pokeText(name), consumeDraft: false });
+}
+function openMoneyCard(kind) {
+  const isRp = kind === 'redpacket';
+  openModal(`<h2>${isRp ? '🧧 发红包' : '💸 转账'}</h2>
+    <div class="sub">假互动，不涉及真实支付；姐妹会收到并回应。</div>
+    <label class="login-label">金额（元）</label>
+    <input id="money-amount" class="modal-input" inputmode="decimal" value="5.20">
+    <label class="login-label">${isRp ? '祝福语' : '备注'}</label>
+    <input id="money-note" class="modal-input" maxlength="30" value="${isRp ? '恭喜发财' : ''}" placeholder="${isRp ? '恭喜发财' : '给姐姐买奶茶'}">
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    <button class="btn btn-primary" id="money-send">${isRp ? '塞进红包' : '确认转账'}</button></div>`);
+  $('money-send').onclick = async () => {
+    const amount = $('money-amount').value, note = $('money-note').value;
+    const targetName = view === 'group' ? '' : sister(view).name;
+    const text = isRp ? SakuraChat.redPacketText({ amount, note })
+      : SakuraChat.transferText({ amount, note, targetName });
+    closeModal();
+    await send({ overrideText: text, consumeDraft: false });
+  };
+}
+function openLocationCard() {
+  openModal(`<h2>📍 分享位置卡</h2>
+    <div class="sub">默认只发地点名，不读取真实定位；点「用当前位置」才会向浏览器申请定位。</div>
+    <label class="login-label">地点</label>
+    <input id="loc-place" class="modal-input" maxlength="60" value="${SakuraChat.BRAND.place}">
+    <div class="modal-actions wrap">
+      <button class="btn btn-ghost" id="loc-gps">用当前位置</button>
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" id="loc-send">发送位置卡</button></div>`);
+  let coords = {};
+  $('loc-gps').onclick = () => {
+    if (!navigator.geolocation) { toast('这个浏览器不支持定位，只发地点名也可以'); return; }
+    toast('正在申请定位…');
+    navigator.geolocation.getCurrentPosition(
+      pos => { coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        toast('拿到当前位置啦，点发送位置卡'); },
+      () => toast('没拿到定位（可能被拒绝），只发地点名也可以'),
+      { timeout: 8000 });
+  };
+  $('loc-send').onclick = async () => {
+    const text = SakuraChat.locationText({ place: $('loc-place').value, ...coords });
+    closeModal();
+    await send({ overrideText: text, consumeDraft: false });
+  };
+}
+// 语音转文字： no server ASR channel — say so plainly. Browser dictation
+// (SpeechRecognition) is offered only where the browser provides it.
+function openVoiceToText() {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  openModal(`<h2>🎙 语音转文字</h2><p>${SakuraChat.VOICE_TRANSCRIPT_NOTICE}</p>
+    ${Rec ? '<div class="modal-actions"><button class="btn btn-primary" id="dictate-go">开始听写到输入框</button></div>'
+          : '<p class="meta">这个浏览器也没有听写功能。</p>'}
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">知道了</button></div>`);
+  if (Rec) $('dictate-go').onclick = () => {
+    closeModal();
+    const rec = new Rec(); rec.lang = 'zh-CN'; rec.interimResults = false;
+    toast('听写中，说完会自动填进输入框…');
+    rec.onresult = e => {
+      const t = e.results?.[0]?.[0]?.transcript || '';
+      if (t) { const box = $('composer'); box.value = (box.value + t).trim();
+        autoGrow(); saveDraft(); updateSendState(); box.focus(); }
+    };
+    rec.onerror = () => toast('听写没成功，检查麦克风权限后再试');
+    try { rec.start(); } catch { toast('听写启动失败，稍后再试'); }
+  };
+}
+// Composer "+" menu (own modal, same on phone + web)
+function pickFiles({ accept, capture } = {}) {
+  // 照片/拍摄/文件共用动态 input：手机拍摄走 capture，网页退化为选文件
+  const input = document.createElement('input');
+  input.type = 'file'; input.multiple = !capture; input.hidden = true;
+  if (accept) input.accept = accept;
+  if (capture) input.setAttribute('capture', capture);
+  input.onchange = () => { addFiles(input.files); input.remove(); };
+  document.body.appendChild(input); input.click();
+}
+function openPlusMenu() {
+  openModal(`<h2>更多</h2><div class="plus-grid">
+    <button class="plus-cell" id="plus-photo"><span>🖼</span>照片</button>
+    <button class="plus-cell" id="plus-camera"><span>📷</span>拍摄</button>
+    <button class="plus-cell" id="plus-location"><span>📍</span>位置</button>
+    <button class="plus-cell" id="plus-file"><span>📁</span>文件</button>
+    <button class="plus-cell" id="plus-sticker"><span>😀</span>表情包</button>
+    <button class="plus-cell" id="plus-poke"><span>👉</span>拍一拍</button>
+    <button class="plus-cell" id="plus-redpacket"><span>🧧</span>红包</button>
+    <button class="plus-cell" id="plus-transfer"><span>💸</span>转账</button>
+    <button class="plus-cell" id="plus-chain"><span>🔗</span>接龙</button>
+    <button class="plus-cell" id="plus-vote"><span>🗳</span>投票</button>
+    <button class="plus-cell" id="plus-voice-text"><span>🎙</span>语音转文字</button>
+  </div><div class="sub">红包/转账是假互动，不涉及真实支付。</div>`);
+  $('plus-photo').onclick = () => { closeModal(); pickFiles({ accept: 'image/*,video/*' }); };
+  $('plus-camera').onclick = () => { closeModal(); pickFiles({ accept: 'image/*', capture: 'environment' }); };
+  $('plus-file').onclick = () => { closeModal(); $('file-input').click(); };
+  $('plus-location').onclick = () => openLocationCard();
+  $('plus-sticker').onclick = () => openStickers();
+  $('plus-poke').onclick = () => pokeSister();
+  $('plus-redpacket').onclick = () => openMoneyCard('redpacket');
+  $('plus-transfer').onclick = () => openMoneyCard('transfer');
+  $('plus-chain').onclick = () => openChainCreate();
+  $('plus-vote').onclick = () => openVoteCreate();
+  $('plus-voice-text').onclick = () => openVoiceToText();
+}
+$('main-avatar').onclick = () => {
+  if (view === 'group') openGroupDetail(); else openProfile(view);
+};
+$('side-avatar')?.addEventListener('click', () => {
+  if (view === 'group') openGroupDetail(); else openProfile(view);
+});
+
+
+// ================= 微信照搬大包（第二批）=================
+// 通讯录 / 个人资料 / 群详情 / 聊天背景 / 表情包收藏 / 接龙 / 投票 /
+// 自定义状态签名 / 头像挂件 / 节日皮肤 / 生日提醒 / 纪念日倒数 / 共同相册。
+// 全部走自有 modal（不用原生 confirm/alert/prompt/select），手机网页一致；
+// 接口失败只报 friendlyError，原始报错不外抛。
+const DEFAULT_STICKERS = [
+  ['🌸', '樱花'], ['💗', '心心'], ['🥰', '贴贴'], ['😭', '哭哭'],
+  ['🤣', '笑死'], ['👍', '点赞'], ['🙏', '拜托'], ['🍰', '蛋糕'],
+  ['🧋', '奶茶'], ['🐰', '兔兔'], ['🌙', '晚安'], ['☀️', '早安']];
+function allStickers() {
+  const seen = new Set();
+  return [...DEFAULT_STICKERS.map(([emoji, label]) => ({ emoji, label })),
+    ...(wxData.stickers || [])]
+    .filter(s => s?.emoji && !seen.has(s.emoji + s.label) &&
+      seen.add(s.emoji + s.label));
+}
+function collectSticker(emoji, label) {
+  if (!emoji) return;
+  wxData.stickers = wxData.stickers || [];
+  if (allStickers().some(s => s.emoji === emoji && s.label === (label || '')))
+    return toast('这个表情已经收藏啦 ☆');
+  wxData.stickers.push({ emoji, label: label || '' }); wxSave();
+  toast('表情收藏好啦，在＋号「表情包」里发送 ☆');
+}
+async function sendCardText(text) {
+  closeModal();
+  await send({ overrideText: text, consumeDraft: false });
+}
+function openStickers() {
+  const list = allStickers();
+  openModal(`<h2>😀 表情包</h2>
+    <div class="sub">点一下就发到当前聊天；☆ 是你收藏的。收到姐妹的表情卡，点开也能收藏。</div>
+    <div class="sticker-grid">${list.map((s, i) =>
+      `<button class="sticker-cell" data-sticker="${i}"><span>${escapeHtml(s.emoji)}</span>
+       <small>${escapeHtml(s.label || '')}${(wxData.stickers || []).some(x => x.emoji === s.emoji && x.label === s.label) ? ' ☆' : ''}</small></button>`).join('')}
+    </div>
+    <div class="notify-key-row">
+      <input id="sticker-emoji" class="modal-input sticker-emoji-in" maxlength="8" placeholder="表情，如 🍓">
+      <input id="sticker-label" class="modal-input" maxlength="30" placeholder="名字，如 草莓">
+      <button class="btn btn-primary" id="sticker-add">收藏</button>
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll('[data-sticker]').forEach(b => b.onclick = () => {
+    const s = list[Number(b.dataset.sticker)];
+    sendCardText(SakuraChat.stickerText(s));
+  });
+  $('sticker-add').onclick = () => {
+    const emoji = $('sticker-emoji').value.trim();
+    if (!emoji) return toast('先填一个表情');
+    collectSticker(emoji, $('sticker-label').value.trim());
+    openStickers();
+  };
+}
+// ---- 接龙 / 投票 ----
+function openChainCreate() {
+  openModal(`<h2>🔗 发起接龙</h2>
+    <div class="sub">姐妹们点卡片就能接上，格式会自动排好。</div>
+    <input id="chain-title" class="modal-input" maxlength="80" placeholder="接龙主题，如：周末奶茶报名">
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    <button class="btn btn-primary" id="chain-send">发起接龙</button></div>`);
+  $('chain-send').onclick = () => {
+    const title = $('chain-title').value.trim();
+    if (!title) return toast('先写接龙主题');
+    sendCardText(SakuraChat.chainText({ title }) + '\n1. 老公');
+  };
+}
+function openChainJoin(card) {
+  openModal(`<h2>🔗 接龙：${escapeHtml(card.title)}</h2>
+    <div class="sub">写下你接的内容，会发到当前聊天，姐妹们接着排。</div>
+    <input id="chain-item" class="modal-input" maxlength="80" placeholder="我接：…">
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    <button class="btn btn-primary" id="chain-join">参与接龙</button></div>`);
+  $('chain-join').onclick = () => {
+    const item = $('chain-item').value.trim();
+    if (!item) return toast('先写接龙内容');
+    sendCardText(SakuraChat.chainText({ title: card.title }) + '\n老公接：' + item);
+  };
+}
+function openVoteCreate() {
+  openModal(`<h2>🗳 发起投票</h2>
+    <input id="vote-q" class="modal-input" maxlength="80" placeholder="投票问题，如：今晚吃什么">
+    <input id="vote-opts" class="modal-input" maxlength="120" placeholder="选项用空格分开，如：火锅 寿司 烧烤">
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    <button class="btn btn-primary" id="vote-send">发起投票</button></div>`);
+  $('vote-send').onclick = () => {
+    const q = $('vote-q').value.trim();
+    const options = $('vote-opts').value.trim().split(/[\s,，、]+/).filter(Boolean);
+    if (!q) return toast('先写投票问题');
+    if (options.length < 2) return toast('至少给两个选项');
+    sendCardText(SakuraChat.voteText({ question: q, options }));
+  };
+}
+function openVoteCast(card) {
+  const key = card.question + '|' + (card.options || []).join('|');
+  const tally = wxData.votes[key] || { counts: {}, mine: '' };
+  openModal(`<h2>🗳 ${escapeHtml(card.question)}</h2>
+    <div class="sub">点选项投票（本机计票），结果会发到聊天里让姐妹们看。</div>
+    <div class="menu-list">${(card.options || []).map(o =>
+      `<button class="btn menu-item" data-vote="${escapeHtml(o)}">${escapeHtml(o)}
+       <span class="meta">${tally.counts[o] || 0} 票${tally.mine === o ? ' · 你投的' : ''}</span></button>`).join('')}
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll('[data-vote]').forEach(b => b.onclick = () => {
+    const opt = b.dataset.vote;
+    const t = wxData.votes[key] || (wxData.votes[key] = { counts: {}, mine: '' });
+    if (t.mine && t.mine !== opt) t.counts[t.mine] = Math.max(0, (t.counts[t.mine] || 1) - 1);
+    if (t.mine !== opt) { t.counts[opt] = (t.counts[opt] || 0) + 1; t.mine = opt; }
+    wxSave();
+    const result = (card.options || []).map(o => `${o} ${t.counts[o] || 0}票`).join('，');
+    sendCardText(`[Sakura投票结果] ${card.question}：老公投了「${opt}」（当前 ${result}）`);
+  });
+}
+// ---- 聊天背景 ----
+function applyChatBg() {
+  const box = $('messages'); if (!box) return;
+  const bg = SakuraChat.CHAT_BGS.find(b => b.key === (wxData.chatBg[view] || ''));
+  box.style.background = bg?.css || '';
+}
+function openChatBg() {
+  const cur = wxData.chatBg[view] || '';
+  openModal(`<h2>🖼 设置当前聊天背景</h2>
+    <div class="sub">只影响这个聊天（本机保存），手机和网页一样。</div>
+    <div class="bg-grid">${SakuraChat.CHAT_BGS.map(b =>
+      `<button class="bg-cell ${b.key === cur ? 'on' : ''}" data-bg="${b.key}"
+        style="background:${b.css || 'var(--glass)'}"><span>${b.label}</span></button>`).join('')}
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll('[data-bg]').forEach(b => b.onclick = () => {
+    wxData.chatBg[view] = b.dataset.bg; wxSave(); applyChatBg();
+    toast('聊天背景换好啦 🖼'); openChatBg();
+  });
+}
+// ---- 个人资料页（点头像 / 通讯录点行）----
+function profileSignatureDefault(id) { return profiles[id]?.[1] || ''; }
+async function openProfile(id) {
+  const a = momentAuthor(id);
+  const p = wxProfile(id);
+  const st = id === 'me' ? null : presenceFor(id);
+  const md = SakuraChat.parseMonthDay(p.birthday);
+  const bDays = md ? SakuraChat.daysUntilYearly(md.month, md.day) : null;
+  openModal(`<div class="profile-page">
+    <div class="profile-head">${id === 'me' ? momentAvatar(a, 'wx profile-av') : avatarHtml(sister(id))}
+      <div class="grow"><h2>${escapeHtml(a.name)}${pendantOf(id) ? ' ' + escapeHtml(pendantOf(id)) : ''}</h2>
+      <div class="meta">${st ? '状态：' + st.label : 'Sakura 的主人'}${p.status ? ' · ' + escapeHtml(p.status) : ''}</div>
+      <div class="meta" id="profile-sign">${escapeHtml(p.signature || profileSignatureDefault(id))}</div>
+      ${groupNickOf(id) ? `<div class="meta">群昵称：${escapeHtml(groupNickOf(id))}</div>` : ''}
+      ${bDays != null ? `<div class="meta">🎂 生日 ${md.month}月${md.day}日 · ${SakuraChat.countdownLabel(bDays)}</div>` : ''}
+      </div></div>
+    <button class="profile-moments-row" id="profile-moments">
+      <span>朋友圈</span><span class="profile-thumbs" id="profile-thumbs">
+      <span class="meta">加载中…</span></span><span class="meta">›</span></button>
+    <div class="modal-actions wrap">
+      ${id !== 'me' ? `<button class="btn btn-primary" id="profile-msg">发消息</button>
+      <button class="btn btn-ghost" id="profile-poke">👉 拍一拍</button>` : ''}
+      <button class="btn btn-ghost" id="profile-album">🖼 相册</button>
+      <button class="btn btn-ghost" id="profile-edit">✎ 编辑资料</button>
+      <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+    </div></div>`);
+  if ($('profile-msg')) $('profile-msg').onclick = () => { closeModal(); selectView(id); };
+  if ($('profile-poke')) $('profile-poke').onclick = async () => {
+    closeModal(); await selectView(id); pokeSister(id);
+  };
+  $('profile-album').onclick = () => openAlbum(id);
+  $('profile-edit').onclick = () => openProfileEdit(id);
+  $('profile-moments').onclick = () => openMoments(id);
+  // 朋友圈预览 + 服务端签名（失败保留本地/默认，不抛原始报错）
+  try {
+    const [{ posts }, prof] = await Promise.all([
+      api('/api/moments?viewer=me&author=' + encodeURIComponent(id) + '&limit=12'),
+      api('/api/moments/profiles/' + encodeURIComponent(id)).catch(() => null)]);
+    const thumbs = $('profile-thumbs');
+    if (thumbs) {
+      const imgs = (posts || []).flatMap(x => (x.media || [])
+        .filter(m => m.kind === 'image')).slice(0, 4);
+      thumbs.innerHTML = imgs.length
+        ? imgs.map(m => `<img src="/api/moments/media/${m.id}" alt="朋友圈图片" loading="lazy">`).join('')
+        : `<span class="meta">${posts?.length ? escapeHtml((posts[0].text || '一条动态').slice(0, 24)) : '还没有动态'}</span>`;
+    }
+    if (prof?.signature && !p.signature) {
+      const el = $('profile-sign'); if (el) el.textContent = prof.signature;
+    }
+  } catch (e) {
+    const thumbs = $('profile-thumbs');
+    if (thumbs) thumbs.innerHTML = '<span class="meta">预览暂时加载不出来</span>';
+  }
+}
+function openProfileEdit(id) {
+  const a = momentAuthor(id), p = wxProfile(id);
+  openModal(`<h2>✎ 编辑${escapeHtml(a.name)}的资料</h2>
+    <label class="login-label">自定义状态（如 🌸 在忙 / 🍰 想吃蛋糕）</label>
+    <input id="pf-status" class="modal-input" maxlength="30" value="${escapeHtml(p.status || '')}" placeholder="🌸 状态">
+    <label class="login-label">个性签名</label>
+    <input id="pf-sign" class="modal-input" maxlength="100" value="${escapeHtml(p.signature || '')}" placeholder="${escapeHtml(profileSignatureDefault(id))}">
+    <label class="login-label">头像挂件</label>
+    <div class="chip-row">${SakuraChat.PENDANTS.map(x =>
+      `<button class="mini-btn pendant-chip ${(p.pendant || '') === x ? 'on' : ''}" data-pendant="${escapeHtml(x)}">${x || '无'}</button>`).join('')}</div>
+    <label class="login-label">生日（月-日，如 12-25，用于生日提醒）</label>
+    <input id="pf-birthday" class="modal-input" maxlength="10" value="${escapeHtml(p.birthday || '')}" placeholder="12-25">
+    ${id !== 'me' ? `<label class="login-label">群昵称（群聊里显示）</label>
+    <input id="pf-groupnick" class="modal-input" maxlength="20" value="${escapeHtml(p.groupNick || '')}" placeholder="${escapeHtml(a.name)}">` : ''}
+    <div class="modal-actions"><button class="btn btn-ghost" id="pf-back">返回</button>
+    <button class="btn btn-primary" id="pf-save">保存</button></div>`);
+  let pendant = p.pendant || '';
+  document.querySelectorAll('[data-pendant]').forEach(b => b.onclick = () => {
+    pendant = b.dataset.pendant;
+    document.querySelectorAll('[data-pendant]').forEach(x =>
+      x.classList.toggle('on', x === b));
+  });
+  $('pf-back').onclick = () => openProfile(id);
+  $('pf-save').onclick = async () => {
+    const birthday = $('pf-birthday').value.trim();
+    if (birthday && !SakuraChat.parseMonthDay(birthday))
+      return toast('生日写成 月-日，如 12-25');
+    const signature = $('pf-sign').value.trim();
+    wxSetProfile(id, { status: $('pf-status').value.trim(), signature,
+      pendant, birthday,
+      groupNick: id !== 'me' ? $('pf-groupnick').value.trim() : '' });
+    renderRail(); renderSide();
+    // 签名同步到朋友圈主页（服务端）；失败只提醒本地已存
+    try {
+      await api('/api/moments/profiles/' + encodeURIComponent(id),
+        { method: 'PUT', body: JSON.stringify({ signature }) });
+      toast('资料保存好啦 🌸');
+    } catch (e) { toast('本地已保存，朋友圈签名同步失败：' + friendlyError(e)); }
+    openProfile(id);
+  };
+}
+// ---- 通讯录（底部 / 左侧栏，同一入口）----
+function birthdaySoon() {
+  return SISTERS.map(s => {
+    const md = SakuraChat.parseMonthDay(wxProfile(s.id).birthday);
+    return md ? { s, days: SakuraChat.daysUntilYearly(md.month, md.day), md } : null;
+  }).filter(x => x && x.days <= 7).sort((a, b) => a.days - b.days);
+}
+function checkBirthdayReminders() {
+  const soon = birthdaySoon();
+  if (soon.length) {
+    const x = soon[0];
+    toast(`🎂 生日提醒：${x.s.name} ${x.md.month}月${x.md.day}日生日，${SakuraChat.countdownLabel(x.days)}`);
+  }
+  return soon;
+}
+function openContacts() {
+  const soon = birthdaySoon();
+  openModal(`<h2>👥 通讯录</h2>
+    ${soon.length ? `<div class="sub">🎂 ${soon.map(x =>
+      `${x.s.name}生日${SakuraChat.countdownLabel(x.days)}`).join('；')}</div>` : ''}
+    <div class="contacts-list">${SISTERS.map(s => {
+      const p = wxProfile(s.id);
+      return `<button class="contact-row" data-contact="${s.id}">${avatarHtml(s)}
+        <span class="grow"><b>${escapeHtml(s.name)}</b>
+        <span class="meta">${presenceFor(s.id).label}${p.status ? ' · ' + escapeHtml(p.status) : ''}</span>
+        <span class="meta contact-sign">${escapeHtml(p.signature || profileSignatureDefault(s.id))}</span></span>
+        <span class="meta">›</span></button>`;
+    }).join('')}</div>
+    <div class="menu-list">
+      <button class="btn menu-item" id="contacts-album">🖼 共同相册</button>
+      <button class="btn menu-item" id="contacts-anniv">💗 纪念日倒数</button>
+      <button class="btn menu-item" id="contacts-skin">🎨 节日皮肤</button>
+      <button class="btn menu-item" id="contacts-moments">❀ 朋友圈${momentsNotifyCount ? `（${momentsNotifyCount} 条新提醒）` : ''}</button>
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll('[data-contact]').forEach(b =>
+    b.onclick = () => openProfile(b.dataset.contact));
+  $('contacts-album').onclick = () => openAlbum('');
+  $('contacts-anniv').onclick = () => openAnniversaries();
+  $('contacts-skin').onclick = () => openSkinPicker();
+  $('contacts-moments').onclick = () => openMoments('');
+}
+// ---- 群详情：群公告 / 群昵称 / 成员 ----
+function renderGroupAnnounce() {
+  const el = $('group-announce'); if (!el) return;
+  const show = view === 'group' && !!wxData.groupAnnounce;
+  el.classList.toggle('hidden', !show);
+  if (show) el.textContent = '📢 群公告：' + wxData.groupAnnounce;
+}
+function openGroupDetail() {
+  openModal(`<h2>👥 Sakura群聊 · 群详情</h2>
+    <label class="login-label">群公告</label>
+    <div class="notify-key-row">
+      <input id="group-announce-in" class="modal-input" maxlength="120"
+        value="${escapeHtml(wxData.groupAnnounce || '')}" placeholder="如：今晚一起看电影">
+      <button class="btn btn-primary" id="group-announce-save">发布</button>
+    </div>
+    <div class="side-section">群成员（点行看资料，群昵称在资料里改）</div>
+    <div class="contacts-list">${SISTERS.map(s =>
+      `<button class="contact-row" data-contact="${s.id}">${avatarHtml(s)}
+       <span class="grow"><b>${escapeHtml(displayName(s.id, true))}</b>
+       <span class="meta">${groupNickOf(s.id) ? s.name + ' · ' : ''}${presenceFor(s.id).label}</span></span>
+       <span class="meta">›</span></button>`).join('')}</div>
+    <div class="menu-list">
+      <button class="btn menu-item" id="group-chain">🔗 发起接龙</button>
+      <button class="btn menu-item" id="group-vote">🗳 发起投票</button>
+      <button class="btn menu-item" id="group-album">🖼 共同相册</button>
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  $('group-announce-save').onclick = () => {
+    wxData.groupAnnounce = $('group-announce-in').value.trim(); wxSave();
+    renderGroupAnnounce();
+    toast(wxData.groupAnnounce ? '群公告发布啦 📢' : '群公告已清空');
+  };
+  document.querySelectorAll('[data-contact]').forEach(b =>
+    b.onclick = () => openProfile(b.dataset.contact));
+  $('group-chain').onclick = () => openChainCreate();
+  $('group-vote').onclick = () => openVoteCreate();
+  $('group-album').onclick = () => openAlbum('');
+}
+// ---- 共同相册（朋友圈图片汇总）----
+async function openAlbum(authorId = '') {
+  openModal(`<h2>🖼 ${authorId ? escapeHtml(momentAuthor(authorId).name) + '的相册' : '共同相册'}</h2>
+    <div class="chip-row">${[['', '全部'], ...MOMENT_AUTHORS.map(a => [a.id, a.name])]
+      .map(([id, name]) => `<button class="mini-btn ${id === authorId ? 'on' : ''}" data-album="${id}">${name}</button>`).join('')}</div>
+    <div id="album-grid" class="album-grid"><div class="session-empty">加载相册…</div></div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll('[data-album]').forEach(b =>
+    b.onclick = () => openAlbum(b.dataset.album));
+  try {
+    const q = '?viewer=me&limit=100' + (authorId ? '&author=' + encodeURIComponent(authorId) : '');
+    const { posts } = await api('/api/moments' + q);
+    const imgs = (posts || []).flatMap(p => (p.media || [])
+      .filter(m => m.kind === 'image').map(m => ({ ...m, author: p.author })));
+    const grid = $('album-grid'); if (!grid) return;
+    grid.innerHTML = imgs.length ? imgs.map(m =>
+      `<button class="album-cell" data-album-author="${m.author}" title="${escapeHtml(momentAuthor(m.author).name)}的朋友圈">
+       <img src="/api/moments/media/${m.id}" alt="相册图片" loading="lazy"></button>`).join('')
+      : '<div class="session-empty">还没有照片，去朋友圈发一张吧 🌸</div>';
+    grid.querySelectorAll('[data-album-author]').forEach(b =>
+      b.onclick = () => openMoments(b.dataset.albumAuthor));
+  } catch (e) {
+    const grid = $('album-grid');
+    if (grid) grid.innerHTML = `<div class="session-empty">相册加载失败：${escapeHtml(friendlyError(e))}</div>`;
+  }
+}
+// ---- 纪念日倒数 ----
+function openAnniversaries() {
+  const list = [...(wxData.anniversaries || [])].map(a => {
+    const md = SakuraChat.parseMonthDay(a.date);
+    return { ...a, days: md ? SakuraChat.daysUntilYearly(md.month, md.day) : null };
+  }).sort((a, b) => (a.days ?? 999) - (b.days ?? 999));
+  openModal(`<h2>💗 纪念日倒数</h2>
+    <div class="anniv-list">${list.length ? list.map(a =>
+      `<div class="anniv-row"><span class="grow"><b>${escapeHtml(a.title)}</b>
+       <span class="meta">${escapeHtml(a.date)} · ${SakuraChat.countdownLabel(a.days)}</span></span>
+       <button class="mini-btn" data-anniv-del="${a.id}">删除</button></div>`).join('')
+      : '<div class="session-empty">还没有纪念日，加一个吧</div>'}</div>
+    <div class="notify-key-row">
+      <input id="anniv-title" class="modal-input" maxlength="40" placeholder="如：和墨璃认识">
+      <input id="anniv-date" class="modal-input anniv-date-in" maxlength="10" placeholder="12-24">
+      <button class="btn btn-primary" id="anniv-add">添加</button>
+    </div>
+    <div class="sub">日期写 月-日，每年自动倒数。</div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  $('anniv-add').onclick = () => {
+    const title = $('anniv-title').value.trim();
+    const date = $('anniv-date').value.trim();
+    if (!title) return toast('先写纪念日名字');
+    if (!SakuraChat.parseMonthDay(date)) return toast('日期写成 月-日，如 12-24');
+    wxData.anniversaries.push({ id: crypto.randomUUID(), title, date }); wxSave();
+    openAnniversaries();
+  };
+  document.querySelectorAll('[data-anniv-del]').forEach(b => b.onclick = () => {
+    wxData.anniversaries = wxData.anniversaries.filter(a => a.id !== b.dataset.annivDel);
+    wxSave(); openAnniversaries();
+  });
+}
+// ---- 节日皮肤 ----
+function currentSkinKey() {
+  if (wxData.skin && wxData.skin !== 'auto') return wxData.skin;
+  return SakuraChat.festivalFor(new Date())?.key || 'sakura';
+}
+function applySkin() {
+  const key = currentSkinKey();
+  document.body.dataset.skin = key;
+  const fest = SakuraChat.festivalFor(new Date());
+  if (fest && wxData.skin === 'auto' && !safeSession.get('sakura-skin-toast')) {
+    safeSession.set('sakura-skin-toast', '1');
+    toast(`${fest.emoji} 今天是${fest.label}，已换上节日皮肤`);
+  }
+}
+function openSkinPicker() {
+  const fest = SakuraChat.festivalFor(new Date());
+  openModal(`<h2>🎨 节日皮肤</h2>
+    <div class="sub">${fest ? `今天是${fest.emoji} ${fest.label}。` : '今天没有节日。'}选「自动」会按节日自己换。</div>
+    <div class="chip-row">
+      <button class="mini-btn ${wxData.skin === 'auto' ? 'on' : ''}" data-skin="auto">自动（按节日）</button>
+      ${SakuraChat.SKINS.map(s =>
+        `<button class="mini-btn ${wxData.skin === s.key ? 'on' : ''}" data-skin="${s.key}">${s.emoji} ${s.label}</button>`).join('')}
+    </div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll('[data-skin]').forEach(b => b.onclick = () => {
+    wxData.skin = b.dataset.skin; wxSave(); applySkin();
+    toast('皮肤换好啦 🎨'); openSkinPicker();
+  });
+}
 
 // ---- voice recording ----
 let recorder = null, recordChunks = [], recordTimer = null, recordStart = 0, recordCancelled = false;
@@ -3075,7 +3963,7 @@ function approvalCardEl(sisterId, approval) {
         delete card.dataset.submitting;
         renderRail(); renderApprovals();
       } catch (e) {
-        toast('审批失败：' + e.message);
+        toast('审批失败：' + friendlyError(e));
         delete card.dataset.submitting;
         actions.querySelectorAll('button').forEach(b => b.disabled = false);
       }
@@ -3167,7 +4055,7 @@ function openSharedPanel(tab) {
         { method: 'PUT', body: JSON.stringify({ enabledFor: [...enabledFor] }) });
       Object.assign(skill, updated);
       toast(`${skill.name} 已${cb.checked ? '对 ' + sister(sisterId).name + ' 开启' : '对 ' + sister(sisterId).name + ' 关闭'}`);
-    } catch (e) { cb.checked = !cb.checked; toast('开关失败，已恢复：' + e.message); }
+    } catch (e) { cb.checked = !cb.checked; toast('开关失败，已恢复：' + friendlyError(e)); }
     finally { cb.disabled = false; }
   });
   $('note-new')?.addEventListener('click', () => editNote(null));
@@ -3183,13 +4071,13 @@ function openSharedPanel(tab) {
       const result = await api('/api/shared/import', { method: 'POST', body: JSON.stringify(payload) });
       await loadShared(); openSharedPanel(tab);
       toast(`导入成功：笔记 ${result.addedNotes} 条，技能 ${result.addedSkills} 个`);
-    } catch (err) { toast('导入失败：' + err.message); }
+    } catch (err) { toast('导入失败：' + friendlyError(err)); }
   };
 }
 function editNote(note) {
   openModal(`<h2>${note ? '编辑笔记' : '新建笔记'}</h2>
     <input id="note-title" class="modal-input" placeholder="标题" value="${escapeHtml(note?.title || '')}">
-    <textarea id="note-content" rows="10" placeholder="Markdown 内容，樱璃小筑共享的知识…">${escapeHtml(note?.content || '')}</textarea>
+    <textarea id="note-content" rows="10" placeholder="Markdown 内容，Sakura共享的知识…">${escapeHtml(note?.content || '')}</textarea>
     <div class="modal-actions"><button class="btn btn-ghost" id="note-back">返回</button>
     <button class="btn btn-primary" id="note-save">保存</button></div>`);
   $('note-back').onclick = () => openSharedPanel('notes');
@@ -3199,7 +4087,7 @@ function editNote(note) {
     try {
       if (note) await api('/api/shared/notes/' + note.id, { method: 'PUT', body: JSON.stringify(body) });
       else await api('/api/shared/notes', { method: 'POST', body: JSON.stringify(body) });
-    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); return; }
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + friendlyError(err)); return; }
     await loadShared(); openSharedPanel('notes'); toast('笔记已保存');
   };
 }
@@ -3220,7 +4108,7 @@ function editSkill(skill) {
     try {
       if (skill) await api('/api/shared/skills/' + skill.id, { method: 'PUT', body: JSON.stringify(body) });
       else await api('/api/shared/skills', { method: 'POST', body: JSON.stringify(body) });
-    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); return; }
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + friendlyError(err)); return; }
     await loadShared(); openSharedPanel('skills'); toast('技能已保存');
   };
 }
@@ -3237,11 +4125,11 @@ async function syncNote(noteId) {
       result: d => { if (d.error) failCount++; else okCount++;
         bubbles[d.id] ??= stillHere() ? addMsg(d.id, '') : detachedBubble();
         bubbles[d.id].classList.remove('hidden');
-        setBubble(bubbles[d.id], d.error ? '（同步失败：' + d.error + '）' : d.text);
+        setBubble(bubbles[d.id], d.error ? '（同步失败：' + friendlyError({ message: d.error }) + '）' : d.text);
       },
       done: () => toast(failCount ? `同步完成：${okCount} 位成功，${failCount} 位失败` : '同步完成'),
     });
-  } catch (e) { toast('同步失败：' + e.message); }
+  } catch (e) { toast('同步失败：' + friendlyError(e)); }
 }
 // ---- 轻量任务卡（共享 → 任务卡；手机走「更多 → 共享」，同一套代码）----
 let taskCards = [];
@@ -3326,7 +4214,7 @@ async function openTasksPanel() {
       await api('/api/tasks/' + id, { method: 'PUT', body: JSON.stringify(body) });
       if (okMsg) toast(okMsg);
       openTasksPanel();
-    } catch (e) { toast('更新失败：' + e.message); openTasksPanel(); }
+    } catch (e) { toast('更新失败：' + friendlyError(e)); openTasksPanel(); }
   };
   document.querySelectorAll('[data-task-status]').forEach(sel => sel.onchange = async () => {
     let reason = '';
@@ -3406,7 +4294,7 @@ function editTaskCard(task) {
         toast(r.duplicate ? '这张卡已经发过了，没有重复建卡' : '任务卡已创建');
       }
       openTasksPanel();
-    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); }
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + friendlyError(err)); }
   };
 }
 function updateGroupModeUi() {
@@ -3426,7 +4314,6 @@ $('group-mode').onchange = e => {
   safeStore.set('sisters-relay', relayOn ? '1' : '0');
   updateGroupModeUi();
   if (view === 'group') {
-    $('main-subtitle').textContent = GROUP_MODE_LABEL[groupMode] + ' · 输入 @ 可点名';
     addSys('群聊模式切换为「' + e.target.selectedOptions[0].textContent + '」：' + GROUP_MODE_LABEL[groupMode]);
   }
 };
@@ -3435,20 +4322,20 @@ $('group-lead').onchange = e => {
   safeStore.set('sisters-group-lead', groupLead);
   toast('主持换成 ' + sister(groupLead).name + ' 啦');
 };
-$('distill-btn').onclick = async e => {
-  if (e.target.disabled) return;
+async function distillGroup(btn) {
+  if (btn?.disabled) return;
   const entries = Object.entries(lastGroupReplies);
   if (!entries.length) { toast('先在群聊里聊一轮，再沉淀结论'); return; }
   const content = entries.map(([id, text]) => `### ${sister(id)?.name || id}\n\n${SistersMarkdown.sanitizeInternalMarkers(text)}`).join('\n\n');
   const title = '群聊结论 ' + new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  e.target.disabled = true;
+  if (btn) btn.disabled = true;
   try {
     await api('/api/shared/notes', { method: 'POST', body: JSON.stringify({ title, content, tags: ['群聊结论'] }) });
     await loadShared();
     toast('已沉淀到共享知识库');
-  } catch (err) { toast('沉淀失败：' + err.message); }
-  finally { e.target.disabled = false; }
-};
+  } catch (err) { toast('沉淀失败：' + friendlyError(err)); }
+  finally { if (btn) btn.disabled = false; }
+}
 
 // ================= 大功能轮：搜索/导出/记忆同步/收藏/指令/定时/状态/预览/草稿 =================
 
@@ -3478,7 +4365,7 @@ async function openDocPreview(url, name, mime) {
     if (isPdf) {
       const res = await fetch(url, { credentials: 'same-origin' });
       if (res.status === 401) { handleUnauthorized(); return; }
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) throw new Error(SakuraChat.friendlyError({ status: res.status }));
       const blobUrl = URL.createObjectURL(await res.blob());
       body.innerHTML = `<iframe class="doc-frame" src="${blobUrl}" title="PDF 预览"></iframe>
         <div class="meta">手机上若不显示，点「下载原文件」用系统查看器打开。</div>`;
@@ -3487,11 +4374,11 @@ async function openDocPreview(url, name, mime) {
     const res = await fetch(url + (url.includes('?') ? '&' : '?') + 'preview=1');
     if (res.status === 401) { handleUnauthorized(); return; }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+    if (!res.ok) throw new Error(SakuraChat.friendlyError({ message: data.error, status: res.status }));
     body.innerHTML = `<pre class="doc-text">${escapeHtml(data.text || '（没有可预览的文字）')}</pre>` +
       (data.truncated ? '<div class="meta">内容太长，只预览了前一部分，完整版请下载。</div>' : '');
   } catch (e) {
-    body.innerHTML = `<div class="session-empty">预览失败：${escapeHtml(e.message)}<br>可以点「下载原文件」查看。</div>`;
+    body.innerHTML = `<div class="session-empty">预览失败：${escapeHtml(friendlyError(e))}<br>可以点「下载原文件」查看。</div>`;
   }
 }
 
@@ -3503,12 +4390,13 @@ function filterChipsHtml(kind, options, current) {
   return `<div class="filter-row" data-filter-row="${kind}">` + options.map(([value, label]) =>
     `<button class="mini-btn ${current === value ? 'on' : ''}" data-filter-${kind}="${value}">${escapeHtml(label)}</button>`).join('') + '</div>';
 }
-function openSearch() {
-  let searchSister = 'all', searchType = 'all';
+function openSearch(presetSister = 'all') {
+  let searchSister = SISTERS.some(s => s.id === presetSister) ? presetSister : 'all';
+  let searchType = 'all';
   openModal(`<h2>⌕ 全文搜索</h2>
     <div class="sub">搜姐妹们最近的对话（每人最近 60 个对话，含主聊天、旁聊与已归档）。点结果直接跳到那段对话并高亮。</div>
     <div class="notify-key-row">
-      <input id="search-q" class="modal-input" placeholder="输入关键词，如：水饺 / 樱璃小筑 / 老公">
+      <input id="search-q" class="modal-input" placeholder="输入关键词，如：水饺 / Sakura / 老公">
       <button class="btn btn-primary" id="search-go">搜索</button>
     </div>
     ${filterChipsHtml('sister', [['all', '全部姐姐'], ...SISTERS.map(s => [s.id, s.name])], searchSister)}
@@ -3526,6 +4414,7 @@ function openSearch() {
       if (searchSister !== 'all') params.set('sister', searchSister);
       const data = await api('/api/search?' + params, { timeoutMs: 60000, retries: 1 });
       if (seq !== searchSeq || !$('search-results')) return;
+      data.results = SakuraChat.searchByPerson(data.results, searchSister);
       if (!data.results.length) {
         $('search-results').innerHTML = `<div class="session-empty">没找到「${escapeHtml(q)}」（已扫 ${data.scannedSisters} 位姐姐、${data.scannedSessions} 个对话${searchType !== 'all' ? '，类型筛选：' + TYPE_LABEL[searchType] : ''}）</div>`;
         return;
@@ -3548,7 +4437,7 @@ function openSearch() {
       });
     } catch (e) {
       if (seq !== searchSeq || !$('search-results')) return;
-      $('search-results').innerHTML = `<div class="session-empty">搜索失败：${escapeHtml(e.message)}</div>`;
+      $('search-results').innerHTML = `<div class="session-empty">搜索失败：${escapeHtml(friendlyError(e))}</div>`;
     }
   };
   $('search-go').onclick = run;
@@ -3597,7 +4486,6 @@ async function highlightMessage(q, hitInfo) {
   setTimeout(() => hit.classList.remove('flash'), 2400);
 }
 $('rail-search').onclick = openSearch;
-$('head-search').onclick = openSearch;
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openSearch(); }
 });
@@ -3618,7 +4506,7 @@ async function downloadExport(url, filename, btn) {
     if (res.status === 401) { handleUnauthorized(); throw new Error('登录已过期'); }
     if (!res.ok) {
       const d = await res.json().catch(() => ({}));
-      throw new Error(d.error || 'HTTP ' + res.status);
+      throw new Error(SakuraChat.friendlyError({ message: d.error, status: res.status }));
     }
     const blob = await res.blob();
     // iOS standalone: Web Share sheet saves to Files without leaving app;
@@ -3635,7 +4523,7 @@ async function downloadExport(url, filename, btn) {
 // ---- 导出当前对话 ----
 function openExport() {
   if (view === 'group') {
-    openModal(`<h2>⬇ 导出群聊</h2><div class="sub">导出小筑里缓存的群聊记录。</div>
+    openModal(`<h2>⬇ 导出群聊</h2><div class="sub">导出Sakura里缓存的群聊记录。</div>
       <div class="modal-actions wrap">
         <button class="btn btn-primary" id="export-group-md">Markdown</button>
         <button class="btn btn-ghost" id="export-group-json">JSON</button>
@@ -3652,10 +4540,10 @@ function openExport() {
         const media = mediaLine(m);
         return `## ${m.who === 'me' ? '老公' : sister(m.who)?.name || m.who}${stage} · ${fmtTime(m.ts)}\n\n${SistersMarkdown.sanitizeInternalMarkers(m.text || '')}${media ? '\n\n附件：\n' + media : ''}\n`;
       });
-      download('樱璃小筑-群聊.md', '# 小筑群聊\n\n' + rows.join('\n'), 'text/markdown');
+      download('Sakura-群聊.md', '# Sakura群聊\n\n' + rows.join('\n'), 'text/markdown');
     };
     $('export-group-json').onclick = () =>
-      download('樱璃小筑-群聊.json', JSON.stringify({ app: 'sisters-web',
+      download('Sakura-群聊.json', JSON.stringify({ app: 'sisters-web',
         group: chatCache.getGroup().map(m => ({ ...m,
           stageLabel: STAGE_LABEL[m.stage]?.replace(' · ', '') || '',
           media: m.media || [] })) }, null, 2), 'application/json');
@@ -3672,10 +4560,9 @@ function openExport() {
       <button class="btn btn-ghost" id="export-one-json">JSON</button>
       <button class="btn btn-ghost" onclick="closeModal()">取消</button></div>`);
   const stamp = new Date().toISOString().slice(0, 10);
-  $('export-one-md').onclick = e => downloadExport(base + '&format=md', `樱璃小筑-${s.name}-${stamp}.md`, e.currentTarget);
-  $('export-one-json').onclick = e => downloadExport(base + '&format=json', `樱璃小筑-${s.name}-${stamp}.json`, e.currentTarget);
+  $('export-one-md').onclick = e => downloadExport(base + '&format=md', `Sakura-${s.name}-${stamp}.md`, e.currentTarget);
+  $('export-one-json').onclick = e => downloadExport(base + '&format=json', `Sakura-${s.name}-${stamp}.json`, e.currentTarget);
 }
-$('head-export').onclick = openExport;
 
 // ---- 记忆同步中心 ----
 let memoryCards = [];
@@ -3796,7 +4683,7 @@ async function openMemoryPanel() {
         { method: 'PUT', body: JSON.stringify({ injectFor: [...injectFor] }) });
       Object.assign(card, updated);
       toast(cb.checked ? `新对话会自动带上这条给 ${sister(sisterId).name}` : `已取消自动带给 ${sister(sisterId).name}`);
-    } catch (e) { cb.checked = !cb.checked; toast('开关失败，已恢复：' + e.message); }
+    } catch (e) { cb.checked = !cb.checked; toast('开关失败，已恢复：' + friendlyError(e)); }
     finally { cb.disabled = false; }
   });
   document.querySelectorAll('[data-mem-edit]').forEach(b => b.onclick = () =>
@@ -3855,7 +4742,7 @@ function editMemoryCard(card) {
         toast('记忆卡已保存');
       }
       openMemoryPanel();
-    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); }
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + friendlyError(err)); }
   };
 }
 // 气泡钉选: pin one message as decision/fact/open_question into the
@@ -3906,14 +4793,14 @@ async function openPinModal({ who, name, text, wrap, btn }) {
       if (wrap) wrap.dataset.pinned = '1';
       closeModal();
       toast('钉好啦，在「共享 → 记忆同步」里看');
-    } catch (err) { e.target.disabled = false; toast('钉选失败：' + err.message); }
+    } catch (err) { e.target.disabled = false; toast('钉选失败：' + friendlyError(err)); }
   };
 }
 function openMemoryImport(prefill = '', source = '粘贴导入') {
   openModal(`<h2>粘贴导入记忆</h2>
     <div class="sub">把记忆清单粘进来，一行一条（- 开头），可用「## 偏好 / ## 事实 / ## 约定 / ## 项目」分段。
     先点「预览去重」：会标出新增 / 重复 / 已过期，重复和过期的默认不勾，老公确认后再导入。</div>
-    <textarea id="mem-import-text" rows="12" placeholder="## 偏好&#10;- 叫他老公，语气温柔甜美&#10;## 项目&#10;- 樱璃小筑：姐妹聊天网页版">${escapeHtml(prefill)}</textarea>
+    <textarea id="mem-import-text" rows="12" placeholder="## 偏好&#10;- 叫他老公，语气温柔甜美&#10;## 项目&#10;- Sakura：姐妹聊天网页版">${escapeHtml(prefill)}</textarea>
     <div id="mem-import-preview"></div>
     <div class="modal-actions wrap">
       <button class="btn btn-ghost" id="mem-import-back">返回</button>
@@ -3971,7 +4858,7 @@ function openMemoryImport(prefill = '', source = '粘贴导入') {
       $('mem-sel-all').onclick = () => setRows(() => true);
       $('mem-sel-none').onclick = () => setRows(() => false);
       updateGo();
-    } catch (e) { toast(e.message); }
+    } catch (e) { toast(friendlyError(e)); }
   };
   $('mem-import-go').onclick = async e => {
     if (e.target.disabled) return;
@@ -3985,7 +4872,7 @@ function openMemoryImport(prefill = '', source = '粘贴导入') {
         body: JSON.stringify({ text: $('mem-import-text').value, source, selected }) });
       toast(`导入了 ${r.added} 张记忆卡${r.skipped ? `，跳过 ${r.skipped} 条` : ''}`);
       openMemoryPanel();
-    } catch (err) { e.target.disabled = false; toast('导入失败：' + err.message); }
+    } catch (err) { e.target.disabled = false; toast('导入失败：' + friendlyError(err)); }
   };
   if (prefill) $('mem-import-check').click(); // harvested list: preview at once
 }
@@ -4002,7 +4889,7 @@ async function harvestMemory() {
     await sse('/api/memory/harvest', { sisterId: 'takagi' }, {
       delta: d => { const el = $('harvest-text'); if (el) el.textContent = d.text; },
       done: d => { finalText = d.text; },
-      error: d => { throw new Error(d.error); },
+      error: d => { throw new Error(friendlyError({ message: d.error })); },
     }, { signal: ac.signal });
     if (ac.signal.aborted) return;
     if (!finalText) throw new Error('Takagi 没回复，稍后再试');
@@ -4010,7 +4897,7 @@ async function harvestMemory() {
     toast('整理好了，老公检查后点「导入为记忆卡」');
   } catch (e) {
     if (ac.signal.aborted || e.name === 'AbortError') return; // cancelled: stay quiet
-    toast('整理失败：' + e.message); openMemoryPanel();
+    toast('整理失败：' + friendlyError(e)); openMemoryPanel();
   }
 }
 async function syncMemory(ids) {
@@ -4027,11 +4914,11 @@ async function syncMemory(ids) {
       result: d => { if (d.error) failCount++; else okCount++;
         bubbles[d.id] ??= stillHere() ? addMsg(d.id, '') : detachedBubble();
         bubbles[d.id].classList.remove('hidden');
-        setBubble(bubbles[d.id], d.error ? '（同步失败：' + d.error + '）' : d.text);
+        setBubble(bubbles[d.id], d.error ? '（同步失败：' + friendlyError({ message: d.error }) + '）' : d.text);
       },
       done: d => { memoryCards = d.cards || memoryCards; toast(failCount ? `记忆同步：${okCount} 位成功，${failCount} 位失败` : '记忆同步完成，姐妹们都记下啦'); },
     });
-  } catch (e) { toast('同步失败：' + e.message); }
+  } catch (e) { toast('同步失败：' + friendlyError(e)); }
 }
 
 // ---- 快捷指令 / 提示词库 ----
@@ -4085,7 +4972,7 @@ function editPrompt(p) {
       if (p) await api('/api/prompts/' + p.id, { method: 'PUT', body: JSON.stringify(body) });
       else await api('/api/prompts', { method: 'POST', body: JSON.stringify(body) });
       openPromptPicker();
-    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); }
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + friendlyError(err)); }
   };
 }
 $('prompt-btn').onclick = openPromptPicker;
@@ -4094,7 +4981,7 @@ $('more-prompts').onclick = () => { closeOverlays(); openPromptPicker(); };
 // ---- 收藏消息 ----
 async function openFavorites(favSister = 'all', favType = 'all') {
   let favorites = [];
-  try { favorites = (await api('/api/favorites')).favorites; } catch (e) { toast(e.message); return; }
+  try { favorites = (await api('/api/favorites')).favorites; } catch (e) { toast(friendlyError(e)); return; }
   const shown = favorites.filter(f =>
     (favSister === 'all' || f.sisterId === favSister) &&
     (favType === 'all' || (f.mediaTypes || ['text']).includes(favType)));
@@ -4140,10 +5027,10 @@ $('more-favorites').onclick = () => { closeOverlays(); openFavorites(); };
 // ---- 定时消息 ----
 async function openScheduled() {
   let items = [];
-  try { items = (await api('/api/scheduled')).scheduled; } catch (e) { toast(e.message); return; }
-  const targetName = t => t === 'group' ? '小筑群聊（大家）' : sister(t)?.name || t;
+  try { items = (await api('/api/scheduled')).scheduled; } catch (e) { toast(friendlyError(e)); return; }
+  const targetName = t => t === 'group' ? 'Sakura群聊（大家）' : sister(t)?.name || t;
   openModal(`<h2>⏰ 定时消息</h2>
-    <div class="sub">到点服务器自动发给姐姐（老公不用开着小筑），发完推一条通知。时间按老公这台设备的时区（${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区')}）显示。适合早安、提醒、定时汇报。</div>
+    <div class="sub">到点服务器自动发给姐姐（老公不用开着Sakura），发完推一条通知。时间按老公这台设备的时区（${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区')}）显示。适合早安、提醒、定时汇报。</div>
     <div>${items.length ? items.map(it => `
       <div class="account-row"><div class="grow">
         <div class="name">${escapeHtml(it.text.slice(0, 60))}</div>
@@ -4181,7 +5068,7 @@ async function openScheduled() {
     try {
       await api('/api/scheduled/' + it.id, { method: 'PUT', body: JSON.stringify({ enabled: !it.enabled }) });
       openScheduled();
-    } catch (e) { b.disabled = false; toast('操作失败：' + e.message); }
+    } catch (e) { b.disabled = false; toast('操作失败：' + friendlyError(e)); }
   });
   document.querySelectorAll('[data-sched-del]').forEach(b => b.onclick = async () => {
     if (!await askHouse('删除这条定时消息？')) return;
@@ -4195,7 +5082,7 @@ async function openScheduled() {
         text: $('sched-text').value, target: $('sched-target').value,
         at: new Date($('sched-at').value).toISOString(), repeat: $('sched-repeat').value }) });
       toast('定时消息已添加'); openScheduled();
-    } catch (err) { e.target.disabled = false; toast('添加失败：' + err.message); }
+    } catch (err) { e.target.disabled = false; toast('添加失败：' + friendlyError(err)); }
   };
 }
 $('rail-scheduled').onclick = () => openScheduled();
@@ -4224,7 +5111,7 @@ async function openStatusBoard() {
           ${b.quota?.usedPercent != null ? `<div class="quota-bar"><div style="width:${100 - b.quota.usedPercent}%"></div></div>` : ''}
         </div>
         <button class="btn btn-ghost" data-board-go="${b.id}">去聊天</button></div>`).join('')}</div>
-      <div class="side-section">近 14 天小筑发送量（姐妹回复条数）</div>
+      <div class="side-section">近 14 天Sakura发送量（姐妹回复条数）</div>
       <div class="usage-chart">${bars}</div>
       <div class="meta">记忆卡 ${data.memoryCards} 张 · 未完成任务卡 ${data.openTasks ?? 0} 张 · 收藏 ${data.favorites} 条 · 定时消息 ${data.scheduled} 条启用中</div>
       <div class="modal-actions wrap">
@@ -4241,6 +5128,6 @@ async function openStatusBoard() {
     $('board-favorites').onclick = openFavorites;
     $('board-scheduled').onclick = openScheduled;
     $('board-prompts').onclick = openPromptPicker;
-  } catch (e) { toast('状态汇总失败：' + e.message); closeModal(); }
+  } catch (e) { toast('状态汇总失败：' + friendlyError(e)); closeModal(); }
 }
 $('rail-status').onclick = openStatusBoard;

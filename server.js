@@ -1,4 +1,4 @@
-// 樱璃小筑 Sakura Sisters — self-hosted web app. Single-user, password locked.
+// Sakura · 樱璃小筑 — self-hosted web app. Single-user, password locked.
 // Cookies are stored AES-256-GCM encrypted; never logged.
 const http = require('http');
 const fs = require('fs');
@@ -12,12 +12,14 @@ const { SharedStore, buildContextPrefix, rememberRequestText } = require('./lib/
 const { sanitizeInternalMarkers } = require('./public/markdown');
 const sessionLib = require('./lib/session');
 const mentionLib = require('./public/mention');
+const sakuraLib = require('./public/sakura');
 const notifyLib = require('./lib/notify');
 const webpushLib = require('./lib/webpush');
 const { MemoryStore, buildMemoryPrefix, memorySyncText, harvestPrompt, parseMemoryText, classifyImport } = require('./lib/memory');
 const groupModes = require('./lib/groupmodes');
 const { RouterGuard } = require('./lib/router-guard');
 const { TaskStore } = require('./lib/tasks');
+const { DispatchProgressStore } = require('./lib/dispatch-progress');
 const { ExtrasStore } = require('./lib/extras');
 const { MomentsStore } = require('./lib/moments');
 const { createAutoMoments } = require('./lib/automoments');
@@ -588,14 +590,45 @@ async function replayRound(record, send) {
 const shared = new SharedStore(DATA_DIR);
 const memoryStore = new MemoryStore(DATA_DIR);
 const taskStore = new TaskStore(DATA_DIR);
+const dispatchProgress = new DispatchProgressStore(DATA_DIR);
+// 派活进度落单聊：收到/正在修/完成回执都进她自己的单聊气泡，不后台黑盒。
+// External + Muse sisters alike (merged into history payload).
+function recordDispatchProgress(task, stage, detail, keySuffix) {
+  if (!task?.assignee) return null;
+  try {
+    return dispatchProgress.append(task.assignee, {
+      stage, title: task.title, detail, taskId: task.id,
+      key: `task:${task.id}:${keySuffix || stage}`,
+    });
+  } catch { return null; }
+}
+// 老公派活记录（DeepSeek通道）：溟月负责全站原始报错收口，凌霜后续审查。
+// Idempotent seed: created once on deploy, never duplicated on restart;
+// her single chat gets 收到任务 + 正在修 progress bubbles the same way.
+try {
+  const { task } = taskStore.create({
+    title: '全站原始报错收口：502自动重试+缓存兜底+友好提示',
+    assignee: 'mingyue', status: 'doing', actor: '老公',
+    idempotencyKey: 'sakura-friendly-errors-20261226',
+    expectedOutput: '原始报错（如加载动态失败的原始状态码）永远不抛给老公；502/部署重启自动重试+缓存兜底+友好提示；朋友圈与全部接口同查。代码由墨璃落地，凌霜后续审查。',
+    acceptance: ['全站接口原始报错不展示给老公', '502/部署重启自动重试并有缓存兜底',
+      '朋友圈加载失败保留缓存并自动重试', '凌霜审查通过'],
+    reason: '老公明确派溟月修、凌霜审查（DeepSeek通道派活记录）',
+  });
+  recordDispatchProgress(task, 'received',
+    '老公派活：全站原始报错永远不该抛给老公，朋友圈加载同理，全部接口同查。凌霜后续审查。', 'seed-received');
+  recordDispatchProgress(task, 'working',
+    '正在修：502/部署重启自动重试+缓存兜底+友好提示，代码由墨璃落地，修完在这里回执，凌霜审查。', 'seed-working');
+} catch {}
 const extras = new ExtrasStore(DATA_DIR);
 function recordUsage(id, length) {
   try { extras.recordUsage(id, length); }
   catch (e) { console.warn('用量统计暂未保存', e.code); }
 }
 function publicError(e) {
-  return /ENOENT|EACCES|EROFS|ENOSPC/.test(e.code || e.message)
-    ? '小筑暂时无法读写文件，请检查数据目录和写入权限后重试' : e.message;
+  // Raw errors NEVER reach 老公 (502/stack/ENOENT/English technical):
+  // safe Chinese messages pass, everything else becomes friendly.
+  return sakuraLib.friendlyError(e, '暂时没成功，稍后再试一次');
 }
 const moments = new MomentsStore(DATA_DIR);
 // Last good history payload per sister+session: served (marked
@@ -621,6 +654,7 @@ function clearChat(scope, sid) {
         k.startsWith('chat:' + scope + ':') && (!session || session === sid))) rounds.delete(k);
   }
   saveRounds(true);
+  try { dispatchProgress.clear(all ? 'all' : scope); } catch {}
   if (all || isExternal(scope)) {
     for (const id of providers.EXTERNAL_IDS) if (all || scope === id) {
       externalChats[id] = [];
@@ -665,7 +699,7 @@ if (store.notify?.enabled == null) {
   try { saveStore(); } catch {}
 }
 
-// ---- Web Push （小筑自己的 App 通知） ----
+// ---- Web Push （Sakura自己的 App 通知） ----
 // VAPID keys generated once, persisted in DATA_DIR (0600, private key never
 // logged/returned). Subscriptions likewise; dedupe by endpoint, prune 404/410.
 const VAPID_FILE = path.join(DATA_DIR, 'vapid-keys.json');
@@ -716,7 +750,7 @@ function notifyApprovalNeeded(sis) {
   if (now - (approvalNotifiedAt.get(sis.id) || 0) < 5 * 60e3) return;
   approvalNotifiedAt.set(sis.id, now);
   const title = `${sis.name} 有操作需要审批`;
-  const body = '打开樱璃小筑查看并处理审批';
+  const body = '打开Sakura查看并处理审批';
   const settings = notifySettings();
   if (settings.enabled && settings.hasKey)
     notifyLib.sendBark(barkKey().key, title, body, SITE_URL).catch(() => {});
@@ -1062,7 +1096,7 @@ async function validateAccount(id, { withQuota = true } = {}) {
     if (withQuota) quota = await muse.fetchQuota(cookie).catch(() => null);
   } catch (e) {
     status = e instanceof muse.NeedsAuth ? 'expired' : 'error';
-    error = e.message;
+    error = publicError(e);
   }
   // Cookie replaced/deleted while validating: never write the old
   // account's status/quota over the new one.
@@ -1161,7 +1195,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 // that changes JS/CSS automatically gets fresh ?v= URLs — an old service
 // worker has never cached those URLs and must fetch them from network.
 const BUILD_ASSETS = ['index.html', 'style.css', 'app.js', 'markdown.js',
-  'cache.js', 'mention.js', 'dockind.js', 'picker.js', 'sw.js'];
+  'cache.js', 'mention.js', 'dockind.js', 'picker.js', 'sakura.js', 'sw.js'];
 const BUILD = (() => {
   const h = crypto.createHash('sha256');
   for (const f of BUILD_ASSETS) {
@@ -1247,7 +1281,7 @@ const server = http.createServer(async (req, res) => {
       if (att.length >= 10) return reply(429, { error: '尝试次数过多，10 分钟后再试' });
       let body; try { body = await readJson(req, 1 << 20); } catch { return reply(400, { error: '请求格式不对' }); }
       const pwOk = passwordMatches(body.password);
-      if (!pwOk) { att.push(now); loginAttempts.set('ext:' + ip, att); return reply(401, { error: '樱璃小筑密码不对' }); }
+      if (!pwOk) { att.push(now); loginAttempts.set('ext:' + ip, att); return reply(401, { error: 'Sakura密码不对' }); }
       const sister = SISTERS.find(x => x.id === body.sister);
       if (!sister) return reply(400, { error: '请选择要导入的姐姐' });
       if (isExternal(sister.id))
@@ -1314,11 +1348,11 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/notify/test' && req.method === 'POST') {
         const { key } = barkKey();
         if (!key) return json(res, 400, { error: '还没有配置 Bark Key' });
-        await notifyLib.sendBark(key, '樱璃小筑通知测试',
+        await notifyLib.sendBark(key, 'Sakura通知测试',
           '能收到这条，说明姐妹主动发消息时就能提醒老公啦', SITE_URL);
         return json(res, 200, { ok: true });
       }
-      // ---- Web Push subscriptions （小筑自己的 App 通知） ----
+      // ---- Web Push subscriptions （Sakura自己的 App 通知） ----
       if (p === '/api/push/vapid-public-key' && req.method === 'GET')
         return json(res, 200, { publicKey: vapidKeys.publicKey });
       if (p === '/api/push/subscribe' && req.method === 'POST') {
@@ -1346,8 +1380,8 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/push/test' && req.method === 'POST') {
         if (!pushSubs.length) return json(res, 400, { error: '还没有设备开启 App 通知' });
-        const r = await sendWebPushAll({ title: '樱璃小筑通知测试',
-          body: '能收到这条，说明小筑自己的 App 通知通啦💕',
+        const r = await sendWebPushAll({ title: 'Sakura通知测试',
+          body: '能收到这条，说明Sakura自己的 App 通知通啦💕',
           icon: '/avatars/group.jpg', badge: '/icon-192.png', tag: 'test', url: '/' });
         return json(res, 200, { ok: true, ...r, webPush: webPushSettings() });
       }
@@ -1512,7 +1546,7 @@ const server = http.createServer(async (req, res) => {
             return json(res, 200, { sessionId: 'default' });
           }
           const { title } = await readJson(req).catch(() => ({}));
-          const sid = await withConn(id, c => muse.startSession(c, title || '樱璃小筑'), { retry: false });
+          const sid = await withConn(id, c => muse.startSession(c, title || 'Sakura'), { retry: false });
           return json(res, 200, { sessionId: sid });
         }
         if (action === 'history' && req.method === 'GET') {
@@ -1548,7 +1582,7 @@ const server = http.createServer(async (req, res) => {
             degraded = true;
             messages = lastGoodHistory.get(cacheKey) || [];
           }
-          messages = visibleHistory(id, sid, messages);
+          messages = visibleHistory(id, sid, dispatchProgress.mergeInto(id, messages));
           const seqs = messages.map(m => m.seq).filter(Number.isFinite);
           const cursor = seqs.length ? Math.max(...seqs) : null;
           // Incremental sync: only messages past the client's cursor.
@@ -1622,7 +1656,7 @@ const server = http.createServer(async (req, res) => {
             // Surface the failure; an empty array would mask it as
             // 'nothing to approve'.
             return json(res, e instanceof muse.NeedsAuth ? 409 : 502,
-              { error: '审批拉取失败：' + e.message,
+              { error: '审批拉取失败：' + publicError(e),
                 code: e instanceof muse.NeedsAuth ? 'account_auth' : 'APPROVALS_FETCH_FAILED' });
           }
         }
@@ -1642,16 +1676,16 @@ const server = http.createServer(async (req, res) => {
             ? (externalChats[id] || []).slice(-200)
             : await withConn(id, c => muse.fetchHistory(c, sid, 200), { retry: true });
           const sis = SISTERS.find(x => x.id === id);
-          messages = visibleHistory(id, sid, messages);
+          messages = visibleHistory(id, sid, dispatchProgress.mergeInto(id, messages));
           const stamp = new Date().toISOString().slice(0, 10);
           if (fmt === 'json') {
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8',
-              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`樱璃小筑-${sis.name}-${stamp}.json`)}` });
+              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`Sakura-${sis.name}-${stamp}.json`)}` });
             return res.end(JSON.stringify(searchLib.exportJson(
               { sisterId: id, sisterName: sis.name, sessionId: sid, title, messages }), null, 2));
           }
           res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8',
-            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`樱璃小筑-${sis.name}-${stamp}.md`)}` });
+            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(`Sakura-${sis.name}-${stamp}.md`)}` });
           return res.end(searchLib.exportMarkdown({ sisterName: sis.name, title, messages }));
         }
         if (action === 'chat' && req.method === 'POST') {
@@ -2127,12 +2161,45 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/tasks' && req.method === 'POST') {
         // Idempotency key: retry/double-click returns the original card.
         const { task, duplicate } = taskStore.create(await readJson(req));
+        if (!duplicate && task.assignee) {
+          recordDispatchProgress(task, 'received',
+            task.expectedOutput ? '期望产出：' + task.expectedOutput : '已收到派活，进展会在这里同步。');
+          if (task.status === 'doing')
+            recordDispatchProgress(task, 'working', '已经开始处理，进展会在这里同步。');
+        }
         return json(res, 200, { task, duplicate });
       }
       const taskM = /^\/api\/tasks\/([0-9a-f-]{36})$/.exec(p);
       if (taskM && req.method === 'PUT') {
+        const before = taskStore.get(taskM[1]);
         const task = taskStore.update(taskM[1], await readJson(req));
+        if (task && before && task.assignee) {
+          if (task.status !== before.status) {
+            const stage = { doing: 'working', done: 'done', blocked: 'blocked' }[task.status];
+            if (stage) recordDispatchProgress(task, stage,
+              task.checkpoint || undefined,
+              stage + ':' + task.updatedAt);
+          } else if (task.checkpoint && task.checkpoint !== before.checkpoint) {
+            recordDispatchProgress(task, 'working', task.checkpoint,
+              'checkpoint:' + task.updatedAt);
+          }
+          if (task.assignee !== before.assignee)
+            recordDispatchProgress(task, 'received', '转派到你这里，进展会在这里同步。',
+              'reassigned:' + task.updatedAt);
+        }
         return task ? json(res, 200, { task }) : json(res, 404, { error: '任务卡不存在' });
+      }
+      // 派活进度直达单聊（后续派活全这样）：login-gated like /api/tasks.
+      if (p === '/api/dispatch-progress' && req.method === 'POST') {
+        const body = await readJson(req);
+        const sisterId = String(body.sisterId || '');
+        if (!SISTERS.some(x => x.id === sisterId))
+          return json(res, 400, { error: '姐妹不存在' });
+        const r = dispatchProgress.append(sisterId, {
+          stage: body.stage, title: body.title, detail: body.detail,
+          taskId: body.taskId || null, key: body.key || null });
+        return r ? json(res, 200, { message: r.message, duplicate: r.duplicate })
+          : json(res, 400, { error: '进度阶段不对（received/working/done/blocked）' });
       }
       // ---- 快捷指令 / 收藏 / 定时消息 / 用量 ----
       if (p === '/api/prompts' && req.method === 'GET')
@@ -2195,8 +2262,19 @@ const server = http.createServer(async (req, res) => {
           before: url.searchParams.get('before') || null,
           limit: url.searchParams.get('limit') || 30 }) });
       }
+      if (p === '/api/moments/notifications' && req.method === 'GET') {
+        const since = Number(url.searchParams.get('since')) || 0;
+        return json(res, 200, { notifications: moments.notifications(
+          url.searchParams.get('viewer') || 'me', since) });
+      }
       if (p === '/api/moments' && req.method === 'POST') {
         const body = await readJson(req);
+        // 502-safe retry: same idempotency key returns the already-created
+        // post BEFORE upload validation (uploads are dropped after create).
+        if (body.idempotencyKey) {
+          const existing = moments.findByClientKey(String(body.idempotencyKey).slice(0, 128));
+          if (existing) return json(res, 200, { post: existing, duplicate: true });
+        }
         const uploadIds = (Array.isArray(body.uploadIds) ? body.uploadIds : []).slice(0, 10);
         const media = [];
         const copied = [];
@@ -2219,12 +2297,13 @@ const server = http.createServer(async (req, res) => {
             media.push({ id: mediaId, kind, mime: u.mime, name: u.name });
           }
           const { post, pruned } = moments.create(
-            { author: body.author, text: body.text, media });
+            { author: body.author, text: body.text, media,
+              clientKey: body.idempotencyKey });
           for (const old of pruned)
             for (const m of old.media)
               fs.rmSync(path.join(moments.mediaDir, m.id), { force: true });
           dropUploads(uploadIds.map(id => ({ ...uploads.get(id), id })).filter(u => u.file));
-          // New sister post -> 小筑 App 通知 (Web Push); own posts don't push.
+          // New sister post -> Sakura App 通知 (Web Push); own posts don't push.
           if (post.author !== 'me') {
             const sis = SISTERS.find(x => x.id === post.author);
             const settings = notifySettings();
@@ -2256,7 +2335,13 @@ const server = http.createServer(async (req, res) => {
       const momentLikeM = /^\/api\/moments\/([0-9a-f-]{36})\/like$/.exec(p);
       if (momentLikeM && req.method === 'POST') {
         const body = await readJson(req).catch(() => ({}));
-        const post = moments.toggleLike(momentLikeM[1], body.author || 'me');
+        // 点赞路由只调 setLike（幂等）：502 重试不会把赞翻回去。
+        // 老客户端没带 liked 时按当前状态算目标值，仍走 setLike。
+        const likeAuthor = body.author || 'me';
+        const curPost = moments.get(momentLikeM[1]);
+        const likedTarget = typeof body.liked === 'boolean' ? body.liked
+          : !(curPost?.likes || []).includes(likeAuthor);
+        const post = moments.setLike(momentLikeM[1], likeAuthor, likedTarget);
         if (post && (body.author || 'me') === 'me' && post.likes.includes('me'))
           autoMoments.onOwnerInteract(post, 'like');
         return post ? json(res, 200, { post }) : json(res, 404, { error: '动态不存在' });
@@ -2271,12 +2356,13 @@ const server = http.createServer(async (req, res) => {
       const momentCommentDelM = /^\/api\/moments\/([0-9a-f-]{36})\/comments\/([0-9a-f-]{36})$/.exec(p);
       if (momentCommentDelM && req.method === 'DELETE') {
         const post = moments.deleteComment(momentCommentDelM[1], momentCommentDelM[2]);
-        return post ? json(res, 200, { post }) : json(res, 404, { error: '评论不存在' });
+        // Idempotent delete: retry after a lost response is success.
+        return json(res, 200, { post, ok: true, already: !post });
       }
       const momentM = /^\/api\/moments\/([0-9a-f-]{36})$/.exec(p);
       if (momentM && req.method === 'DELETE') {
         const post = moments.deletePost(momentM[1]);
-        if (!post) return json(res, 404, { error: '动态不存在' });
+        if (!post) return json(res, 200, { ok: true, already: true });
         for (const m of post.media)
           fs.rmSync(path.join(moments.mediaDir, m.id), { force: true });
         return json(res, 200, { ok: true });
@@ -2319,7 +2405,7 @@ const server = http.createServer(async (req, res) => {
           favorites: extras.listFavorites().length,
           scheduled: extras.listScheduled().filter(x => x.enabled).length });
       }
-      return json(res, 404, { error: 'not found' });
+      return json(res, 404, { error: '没找到要找的内容' });
     }
     return serveStatic(req, res, p, url.searchParams.get('v'));
   } catch (e) {
@@ -2524,8 +2610,8 @@ async function runScheduled() {
           // REPLY_TIMEOUT means delivered-but-unanswered: never resend.
           const delivered = e.sent || e.code === 'REPLY_TIMEOUT';
           extras.markScheduledTarget(item.id, sis.id,
-            delivered ? 'unknown' : 'failed', e.message);
-          outcomes.push(sis.name + (delivered ? ' 已发送（回复超时，不重发）' : ' 失败：' + e.message));
+            delivered ? 'unknown' : 'failed', publicError(e));
+          outcomes.push(sis.name + (delivered ? ' 已发送（回复超时，不重发）' : ' 失败：' + publicError(e)));
           if (!delivered) anyFailed = true;
         }
       }

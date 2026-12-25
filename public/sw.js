@@ -1,4 +1,4 @@
-// 樱璃小筑 service worker: cache the static shell for installable PWA +
+// Sakura · 樱璃小筑 service worker: cache the static shell for installable PWA +
 // fast repeat opens. API traffic is NEVER cached (authed, live data) —
 // network only. Navigations network-first so deploys show up immediately,
 // falling back to the cached shell offline.
@@ -7,11 +7,11 @@ const CACHE = 'yingli-shell-v5-' + BUILD;
 const SHELL = [
   '/', '/index.html',
   '/style.css?v=' + BUILD, '/app.js?v=' + BUILD, '/markdown.js?v=' + BUILD,
-  '/cache.js?v=' + BUILD, '/mention.js?v=' + BUILD, '/dockind.js?v=' + BUILD, '/picker.js?v=' + BUILD,
+  '/cache.js?v=' + BUILD, '/mention.js?v=' + BUILD, '/dockind.js?v=' + BUILD, '/picker.js?v=' + BUILD, '/sakura.js?v=' + BUILD,
   '/favicon.svg?v=' + BUILD, '/manifest.webmanifest?v=' + BUILD,
   '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png',
   '/apple-touch-icon.png?v=' + BUILD,
-  '/avatars/group.jpg', '/avatars/takagi.jpg', '/avatars/moli.jpg', '/avatars/xiaolin.jpg',
+  '/avatars/group.jpg', '/avatars/takagi.jpg', '/avatars/moli.jpg', '/avatars/xiaolin.jpg', '/avatars/lingshuang.jpg', '/avatars/mingyue.jpg',
 ];
 
 const CORE = SHELL.filter(u => !u.startsWith('/avatars/'));
@@ -70,16 +70,16 @@ self.addEventListener('fetch', e => {
   }));
 });
 
-// ---- Web Push: 小筑自己的 App 通知 ----
+// ---- Web Push: Sakura自己的 App 通知 ----
 self.addEventListener('push', e => {
   let data = {};
   try { data = e.data ? e.data.json() : {}; } catch { data = { body: e.data && e.data.text() }; }
-  const title = data.title || '樱璃小筑';
+  const title = data.title || 'Sakura';
   const options = {
     body: data.body || '姐妹发来一条新消息',
     icon: data.icon || '/icon-192.png',
     badge: data.badge || '/icon-192.png',
-    tag: data.tag || 'yingli',
+    tag: data.tag || 'sakura',
     data: { url: data.url || '/' },
   };
   e.waitUntil((async () => {

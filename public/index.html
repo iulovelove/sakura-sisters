@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>樱璃小筑 · Sakura Sisters</title>
+<title>Sakura · 樱璃小筑</title>
 <link rel="icon" href="/favicon.svg?v=__BUILD__" type="image/svg+xml">
 <link rel="manifest" href="/manifest.webmanifest?v=__BUILD__">
 <meta name="theme-color" id="theme-color" content="#5b6cff">
@@ -21,22 +21,20 @@ try {
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="樱璃小筑">
+<meta name="apple-mobile-web-app-title" content="Sakura">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=__BUILD__">
 <link rel="stylesheet" href="/style.css?v=__BUILD__">
 </head>
 <body>
-<div id="boot-skeleton" class="boot-skeleton" role="status" aria-label="正在打开樱璃小筑">
-  <div class="skeleton-card" aria-hidden="true">
-    <div class="skeleton-logo"></div>
-    <div class="skeleton-line skeleton-title"></div>
-    <div class="skeleton-line skeleton-sub"></div>
-    <div class="skeleton-avatars"><span></span><span></span><span></span><span></span><span></span></div>
-    <div class="skeleton-input"></div>
-    <div class="skeleton-button"></div>
+<div id="boot-skeleton" class="boot-skeleton splash" role="status" aria-label="正在打开Sakura">
+  <div class="splash-inner">
+    <div class="splash-brand">Sakura</div>
+    <div class="splash-sub">樱璃小筑 · 五姐妹都在这里</div>
+    <div class="splash-sisters"><figure class="splash-sister"><img src="/avatars/takagi.jpg" alt="Takagi" decoding="async" onerror="this.remove()"><figcaption>Takagi</figcaption></figure><figure class="splash-sister"><img src="/avatars/moli.jpg" alt="墨璃" decoding="async" onerror="this.remove()"><figcaption>墨璃</figcaption></figure><figure class="splash-sister"><img src="/avatars/xiaolin.jpg" alt="小凛" decoding="async" onerror="this.remove()"><figcaption>小凛</figcaption></figure><figure class="splash-sister"><img src="/avatars/lingshuang.jpg" alt="凌霜" decoding="async" onerror="this.remove()"><figcaption>凌霜</figcaption></figure><figure class="splash-sister"><img src="/avatars/mingyue.jpg" alt="溟月" decoding="async" onerror="this.remove()"><figcaption>溟月</figcaption></figure></div>
+    <div class="splash-bar" aria-hidden="true"><span></span></div>
+    <div class="skeleton-text" id="boot-text">正在打开Sakura…</div>
+    <button id="boot-retry" class="btn btn-primary hidden" type="button">重试连接</button>
   </div>
-  <div class="skeleton-text" id="boot-text">正在打开小筑…</div>
-  <button id="boot-retry" class="btn btn-primary hidden" type="button">重试连接</button>
 </div>
 <div id="login" class="login hidden">
   <div class="login-blob blob-a"></div>
@@ -56,8 +54,8 @@ try {
       </g>
       <circle cx="32" cy="34" r="4.5" fill="#fff"/>
     </svg>
-    <h1>樱璃小筑</h1>
-    <div class="login-en">SAKURA SISTERS</div>
+    <h1>Sakura</h1>
+    <div class="login-en">樱璃小筑 · 五姐妹都在这里</div>
     <div class="login-chips">
       <span class="chip"><span class="avatar av-takagi chip-av">T<img class="avatar-img" src="/avatars/takagi.jpg" alt="Takagi" width="26" height="26" decoding="async" onerror="this.remove()"></span>Takagi</span>
       <span class="chip"><span class="avatar av-moli chip-av">璃<img class="avatar-img" src="/avatars/moli.jpg" alt="墨璃" width="26" height="26" decoding="async" onerror="this.remove()"></span>墨璃</span>
@@ -76,16 +74,16 @@ try {
       </button>
     </div>
     <div id="caps-hint" class="caps-hint hidden">大写锁定已开启</div>
-    <button id="login-btn" type="submit"><span class="login-spinner hidden" aria-hidden="true"></span><span id="login-btn-text">进入小筑</span></button>
+    <button id="login-btn" type="submit"><span class="login-spinner hidden" aria-hidden="true"></span><span id="login-btn-text">进入Sakura</span></button>
     <div id="login-error" class="error" role="alert" aria-live="polite"></div>
-    <div id="login-help" class="login-help">忘记密码了？请联系小筑主人重置，重置后用新密码在这里进入。</div>
+    <div id="login-help" class="login-help">忘记密码了？请联系Sakura主人重置，重置后用新密码在这里进入。</div>
     </form>
   </div>
 </div>
 
 <div id="app" class="app hidden">
   <nav class="rail glass">
-    <div class="rail-logo" title="樱璃小筑 · Sakura Sisters">
+    <div class="rail-logo" title="Sakura · 樱璃小筑">
       <svg class="logo" viewBox="0 0 64 64" aria-hidden="true">
         <defs>
           <linearGradient id="rg-a" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#e0e7ff"/></linearGradient>
@@ -101,11 +99,12 @@ try {
       </svg>
     </div>
     <div id="rail-sisters"></div>
-    <button class="rail-btn" id="rail-group" title="小筑群聊">
-      <span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="小筑群聊" onerror="this.remove()"></span><span class="rail-label">群聊</span>
+    <button class="rail-btn" id="rail-group" title="Sakura群聊">
+      <span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" onerror="this.remove()"><span id="rail-group-badge"></span></span><span class="rail-label">群聊</span>
     </button>
     <div class="rail-spacer"></div>
-    <button class="rail-btn" id="rail-moments" title="朋友圈"><span class="rail-icon">❀</span><span class="rail-label">朋友圈</span></button>
+    <button class="rail-btn" id="rail-contacts" title="通讯录"><span class="rail-icon">👥</span><span class="rail-label">通讯录</span></button>
+    <button class="rail-btn" id="rail-moments" title="朋友圈"><span class="rail-icon rail-icon-dot">❀<span class="wx-dot hidden" id="rail-moments-dot"></span></span><span class="rail-label">朋友圈</span></button>
     <button class="rail-btn" id="rail-more" title="更多功能" aria-haspopup="true" aria-expanded="false"><span class="rail-icon">···</span><span class="rail-label">更多</span></button>
     <button class="rail-btn rail-hidden" id="rail-search" aria-hidden="true" tabindex="-1" title="全文搜索"><span class="rail-icon">⌕</span><span class="rail-label">搜索</span></button>
     <button class="rail-btn rail-hidden" id="rail-status" aria-hidden="true" tabindex="-1" title="姐妹状态与用量"><span class="rail-icon">❀</span><span class="rail-label">状态</span></button>
@@ -120,14 +119,14 @@ try {
 
   <aside class="sidebar glass">
     <div class="side-brand">
-      <span class="side-brand-name">樱璃小筑</span>
-      <span class="side-brand-en">SAKURA SISTERS</span>
+      <span class="side-brand-name">Sakura</span>
+      <span class="side-brand-en">樱璃小筑</span>
     </div>
     <div class="side-head">
       <span id="side-avatar" class="head-avatar"></span>
       <div class="grow">
         <div id="side-name" class="side-name">Takagi</div>
-        <div id="side-desc" class="side-desc">银白发姐姐</div>
+        <div id="side-desc" class="side-desc side-status-label"></div>
       </div>
       <span id="side-status" class="status-dot"></span><button id="side-moments" class="side-moments" title="她的朋友圈">❀ 朋友圈</button>
     </div>
@@ -145,17 +144,17 @@ try {
     <header class="main-head glass">
       <div class="main-head-row">
         <button id="drawer-btn" class="drawer-btn" title="对话列表" aria-label="打开对话列表">☰<span class="drawer-label">对话</span></button>
-        <span id="main-avatar" class="head-avatar"></span>
-        <div class="grow"><div id="main-title">Takagi</div>
-        <div id="main-subtitle" class="main-subtitle"></div></div><span id="sync-indicator" class="sync-indicator hidden" title="正在后台同步姐妹们的聊天记录">同步中…</span>
+        <button id="main-avatar" class="head-avatar" type="button" title="看个人信息" aria-label="看个人信息"></button>
+        <div class="grow main-title-wrap"><span id="main-title">Takagi</span><span id="main-status" class="status-pill"></span></div>
+        <span id="sync-indicator" class="sync-indicator hidden" title="正在后台同步姐妹们的聊天记录">同步中…</span>
         <span id="group-mode-wrap" class="group-mode-wrap hidden">
-          <house-picker id="group-mode" class="mode-select" title="群聊模式">
+          <house-picker id="group-mode" class="mode-select mode-capsule" title="群聊模式">
             <option value="parallel">并行</option>
             <option value="relay">接力</option>
             <option value="review">评审流</option>
             <option value="commander">指挥官</option>
           </house-picker>
-          <house-picker id="group-lead" class="mode-select hidden" title="谁评审 / 谁指挥">
+          <house-picker id="group-lead" class="mode-select mode-capsule hidden" title="谁评审 / 谁指挥">
             <option value="takagi">Takagi 主持</option>
             <option value="moli">墨璃主持</option>
             <option value="xiaolin">小凛主持</option>
@@ -163,17 +162,16 @@ try {
             <option value="mingyue">溟月主持</option>
           </house-picker>
         </span>
-        <button id="distill-btn" class="btn btn-ghost hidden" title="把群聊结论存进共享知识库">沉淀结论</button>
-        <button id="head-moments" class="head-icon-btn" title="朋友圈" aria-label="打开朋友圈">❀</button>
-        <button id="head-search" class="head-icon-btn" title="全文搜索">⌕</button>
-        <button id="head-export" class="head-icon-btn" title="导出当前对话">⬇</button>
-        <button id="chat-menu" class="head-icon-btn" aria-label="聊天菜单，清除聊天记录" title="聊天菜单">菜单</button>
+        <button id="head-moments" class="head-icon-btn head-dot-wrap" title="朋友圈" aria-label="打开朋友圈">❀<span class="wx-dot hidden" id="head-moments-dot"></span></button>
+        <button id="chat-menu" class="head-icon-btn" aria-label="聊天详情" title="聊天详情（查找/置顶/背景/清空）">···</button>
       </div>
     </header>
     <div id="approval-area" class="approval-area hidden"></div>
+    <button id="group-announce" class="group-announce hidden" type="button" title="群公告"></button>
     <div id="messages" class="messages"></div>
     <button id="new-msg-pill" class="new-msg-pill hidden" type="button">新消息 ↓</button>
     <div class="composer-wrap">
+      <div id="quote-bar" class="quote-bar hidden"><span id="quote-text" class="grow"></span><button id="quote-cancel" type="button" aria-label="取消引用">✕</button></div>
       <div id="mention-popup" class="mention-popup glass hidden" role="listbox" aria-label="点名姐姐"></div>
       <div id="mention-hint" class="mention-hint hidden" aria-live="polite"></div>
       <div id="attach-tray" class="attach-tray hidden"></div>
@@ -184,7 +182,7 @@ try {
         <button id="record-cancel" class="btn btn-ghost">✕ 取消</button>
       </div>
       <div class="composer glass" id="composer-box">
-        <button id="attach-btn" class="composer-icon" title="添加图片 / 视频 / 语音 / 文件（单个不超过 100MB，最多 10 个）">＋</button>
+        <button id="attach-btn" class="composer-icon" title="更多：文件 / 拍一拍 / 红包 / 转账 / 位置" aria-label="更多功能">＋</button>
         <button id="prompt-btn" class="composer-icon" title="快捷指令 / 提示词库">⚡</button>
         <input type="file" id="file-input" multiple hidden
           accept="image/*,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.json,.zip">
@@ -201,9 +199,13 @@ try {
 <div id="scrim" class="scrim"></div>
 <nav id="tabbar" class="tabbar" aria-label="主导航">
   <div id="tab-sisters" class="tab-sisters"></div>
-  <button class="tab-btn" id="tab-group" title="小筑群聊">
-    <span class="tab-av-wrap"><span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="小筑群聊" onerror="this.remove()"></span><span id="tab-group-badge"></span></span>
+  <button class="tab-btn" id="tab-group" title="Sakura群聊">
+    <span class="tab-av-wrap"><span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" onerror="this.remove()"></span><span id="tab-group-badge"></span></span>
     <span class="tab-label">群聊</span>
+  </button>
+  <button class="tab-btn" id="tab-contacts" title="通讯录">
+    <span class="tab-av-wrap"><span class="tab-more-icon">👥</span></span>
+    <span class="tab-label">通讯录</span>
   </button>
   <button class="tab-btn" id="tab-more" title="更多" aria-haspopup="true" aria-expanded="false">
     <span class="tab-av-wrap"><span class="tab-more-icon">···</span></span>
@@ -212,13 +214,17 @@ try {
 </nav>
 <div id="more-sheet" class="more-sheet glass" role="menu" aria-label="更多功能">
   <div class="more-group">常用</div>
-  <button class="more-item" data-more="rail-moments"><span class="more-icon">❀</span>朋友圈</button>
+  <button class="more-item" data-more="rail-moments"><span class="more-icon">❀</span>朋友圈<span class="wx-dot more-dot hidden" id="more-moments-dot"></span></button>
+  <button class="more-item" id="more-contacts"><span class="more-icon">👥</span>通讯录</button>
+  <button class="more-item" id="more-album"><span class="more-icon">🖼</span>共同相册</button>
+  <button class="more-item" id="more-anniv"><span class="more-icon">💗</span>纪念日倒数</button>
+  <button class="more-item" id="more-skin"><span class="more-icon">🎨</span>节日皮肤</button>
   <button class="more-item" data-more="rail-search"><span class="more-icon">⌕</span>全文搜索</button>
   <button class="more-item" id="more-favorites"><span class="more-icon">☆</span>收藏消息</button>
   <button class="more-item" id="more-scheduled"><span class="more-icon">⏰</span>定时消息</button>
   <button class="more-item" data-more="rail-broadcast"><span class="more-icon">✦</span>一键群发</button>
   <button class="more-item" id="more-prompts"><span class="more-icon">⚡</span>快捷指令库</button>
-  <div class="more-group">小筑</div>
+  <div class="more-group">Sakura</div>
   <button class="more-item" data-more="rail-status"><span class="more-icon">❀</span>姐妹状态与用量</button>
   <button class="more-item" data-more="rail-shared"><span class="more-icon">❦</span>共享知识库与技能</button>
   <div class="more-group">偏好</div>
@@ -239,6 +245,7 @@ try {
 <script src="/mention.js?v=__BUILD__"></script>
 <script src="/dockind.js?v=__BUILD__"></script>
 <script src="/picker.js?v=__BUILD__"></script>
+<script src="/sakura.js?v=__BUILD__"></script>
 <script src="/app.js?v=__BUILD__"></script>
 </body>
 </html>
