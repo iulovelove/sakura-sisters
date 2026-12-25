@@ -107,6 +107,6 @@ assert.ok(html.includes('id="rail-moments"'), 'web rail entry');
 assert.ok(html.includes('data-more="rail-moments"'), 'mobile more entry');
 assert.ok(server.includes("p === '/api/moments'") && server.includes('like') &&
   server.includes('comments') && server.includes('moments\\/media'), 'moments routes');
-assert.ok(app.includes('openMoments') && app.includes('moments-cover'), 'moments UI');
+assert.ok(app.includes('openMoments') && app.includes('wx-cover'), 'moments UI');
 
 console.log('moments-history-segments.test.js OK');

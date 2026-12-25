@@ -36,15 +36,21 @@ for (const id of ['more-favorites', 'more-scheduled', 'more-prompts']) {
 assert(/@media\(min-width:769px\)\{[\s\S]*?\.more-sheet\{/.test(css), 'desktop more popover');
 assert(app.includes("$('rail-more')?.addEventListener('click'"), 'rail-more toggles sheet');
 
-// moments mockup structure: cover bar, big avatar, signature, say bar, stats
-for (const cls of ['moments-cover-bar', 'moments-cover-name', 'moments-cover-sign',
-  'moments-cover-stats', 'moments-say', 'moment-like-strip', 'moment-flower']) {
-  assert(app.includes(cls) || css.includes(cls), `moments ${cls}`);
+// moments WeChat-style structure: cover + overlapping avatar/name,
+// no big cards, left avatar right content, blue name, two-dot ops
+// popover, grey like/comment bubble, slim comment bar.
+for (const cls of ['wx-cover', 'wx-cover-user', 'wx-cover-name', 'wx-post',
+  'wx-name', 'wx-imgs', 'wx-meta', 'wx-dots', 'wx-ops', 'wx-social',
+  'wx-likes', 'wx-comment-bar', 'wx-id-switch', 'wx-filters']) {
+  assert(app.includes(cls) && css.includes('.' + cls), `wx moments ${cls}`);
 }
-assert(app.includes("momentAvatar(coverAuthor, 'cover')"), 'cover big avatar');
-assert(app.includes('仅小筑可见'), 'card visibility line');
-assert(app.includes('觉得很赞'), 'like-names strip');
-assert(/html\.dark \.moments-cover/.test(css), 'dark cover adapts');
+assert(app.includes("momentAvatar(coverAuthor, 'wx-cover-av')"), 'cover avatar overlaps');
+assert(app.includes('樱璃小筑</span>'), 'time + place line');
+assert(!app.includes('moment-comment-author'), 'no identity dropdown in comment bar');
+assert(app.includes("let momentCommentAuthor = 'me'"), 'comment identity defaults to owner');
+assert(/\.wx-name\{color:#576b95/.test(css), 'wechat blue name');
+assert(/html\.dark \.wx-moments/.test(css), 'dark moments adapts');
+assert(/\.wx-imgs:not\(\.n1\):not\(\.n2\):not\(\.n4\)\{grid-template-columns:repeat\(3,1fr\)\}/.test(css), 'nine-grid images');
 // features preserved
 for (const fn of ['data-like', 'data-del', 'data-del-comment', 'data-comment',
   'moment-files', 'moment-send', 'data-mfilter']) {

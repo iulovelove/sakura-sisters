@@ -1966,37 +1966,41 @@ function momentTime(iso) {
 function momentAvatar(a, cls = '') {
   return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${a.img}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
 }
+let momentCommentAuthor = 'me';
 function momentCard(p) {
   const a = momentAuthor(p.author);
   const images = (p.media || []).filter(m => m.kind === 'image');
   const audio = (p.media || []).find(m => m.kind === 'audio');
   const liked = (p.likes || []).includes('me');
-  const likeNames = (p.likes || []).map(id => momentAuthor(id).name).join('、');
-  const commentCount = (p.comments || []).length;
-  return `<article class="moment-card" data-post="${p.id}">
-    <div class="moment-head">${momentAvatar(a)}
-      <div class="grow"><div class="moment-name">${escapeHtml(a.name)} <span class="moment-flower" aria-hidden="true">🌸</span></div>
-      <div class="moment-time">${momentTime(p.createdAt)} · 仅小筑可见</div></div>
-      <button class="moment-del" data-del="${p.id}" aria-label="删除动态" title="删除动态">···</button>
-    </div>
-    ${p.text ? `<div class="moment-text">${escapeHtml(p.text).replace(/\n/g, '<br>')}</div>` : ''}
-    ${images.length ? `<div class="moment-imgs n${Math.min(images.length, 9)}">${images.map(m =>
-      `<img src="/api/moments/media/${m.id}" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`).join('')}</div>` : ''}
-    ${audio ? `<audio class="moment-audio" controls preload="metadata" src="/api/moments/media/${audio.id}"></audio>` : ''}
-    <div class="moment-actions">
-      <button class="moment-like ${liked ? 'on' : ''}" data-like="${p.id}" aria-label="点赞" aria-pressed="${liked}">${liked ? '♥' : '♡'} ${(p.likes || []).length || ''}</button>
-      <span class="moment-act-count" aria-label="评论数">💬 ${commentCount || ''}</span>
-    </div>
-    ${likeNames ? `<div class="moment-like-strip">♡ <span>${escapeHtml(likeNames)}</span> 觉得很赞</div>` : ''}
-    <div class="moment-comments">
-      ${(p.comments || []).map(c => `<div class="moment-comment">${momentAvatar(momentAuthor(c.author), 'sm')}<div class="grow"><b>${escapeHtml(momentAuthor(c.author).name)}：</b>${escapeHtml(c.text)}</div>
-        <button class="moment-comment-del" data-del-comment="${p.id}:${c.id}" aria-label="删除评论" title="删除评论">✕</button></div>`).join('')}
-      <div class="moment-comment-row">
-        <select class="mode-select moment-comment-author" aria-label="以谁身份评论">
-          ${MOMENT_AUTHORS.map(x => `<option value="${x.id}">${escapeHtml(x.name)}</option>`).join('')}
-        </select>
-        <input class="moment-comment-input" placeholder="写评论…" maxlength="500" aria-label="写评论">
-        <button class="btn btn-ghost moment-comment-send" data-comment="${p.id}">评论</button>
+  const likeNames = (p.likes || []).map(id => momentAuthor(id).name).join('，');
+  const comments = p.comments || [];
+  return `<article class="wx-post" data-post="${p.id}">
+    ${momentAvatar(a, 'wx')}
+    <div class="wx-body">
+      <div class="wx-name">${escapeHtml(a.name)}</div>
+      ${p.text ? `<div class="wx-text">${escapeHtml(p.text).replace(/\n/g, '<br>')}</div>` : ''}
+      ${images.length ? `<div class="wx-imgs n${Math.min(images.length, 9)}">${images.map(m =>
+        `<img src="/api/moments/media/${m.id}" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`).join('')}</div>` : ''}
+      ${audio ? `<audio class="wx-audio" controls preload="metadata" src="/api/moments/media/${audio.id}"></audio>` : ''}
+      <div class="wx-meta"><span class="wx-time">${momentTime(p.createdAt)}</span>
+        <span class="wx-place">樱璃小筑</span>
+        <span class="wx-ops-wrap">
+          <span class="wx-ops hidden" data-ops="${p.id}">
+            <button data-like="${p.id}">${liked ? '♥ 取消' : '♡ 赞'}</button>
+            <button data-open-comment="${p.id}">💬 评论</button>
+            <button data-del="${p.id}">删除</button>
+          </span>
+          <button class="wx-dots" data-dots="${p.id}" aria-label="点赞或评论">··</button>
+        </span>
+      </div>
+      ${(likeNames || comments.length) ? `<div class="wx-social">
+        ${likeNames ? `<div class="wx-likes">♡ ${escapeHtml(likeNames)}</div>` : ''}
+        ${comments.map(c => `<div class="wx-comment"><span class="wx-cname">${escapeHtml(momentAuthor(c.author).name)}</span>：${escapeHtml(c.text)}<button class="wx-cdel" data-del-comment="${p.id}:${c.id}" aria-label="删除评论">✕</button></div>`).join('')}
+      </div>` : ''}
+      <div class="wx-comment-bar hidden" data-comment-bar="${p.id}">
+        <button class="wx-id-switch" data-id-switch title="切换评论身份">${escapeHtml(momentAuthor(momentCommentAuthor).name)}</button>
+        <input class="wx-comment-input" placeholder="评论" maxlength="500" aria-label="写评论">
+        <button class="wx-comment-send" data-comment="${p.id}">发送</button>
       </div>
     </div>
   </article>`;
@@ -2005,8 +2009,6 @@ async function loadMoments() {
   const q = momentsFilter ? `?author=${momentsFilter}` : '';
   const { posts } = await api('/api/moments' + q);
   momentsPosts = posts || [];
-  const stats = $('moments-stats');
-  if (stats) stats.textContent = `${momentsPosts.length} 动态 · ${MOMENT_AUTHORS.length} 位家人 · ${momentsPosts.reduce((n, p) => n + (p.likes || []).length, 0)} 获赞`;
   const list = $('moments-list');
   if (list) list.innerHTML = momentsPosts.length
     ? momentsPosts.map(momentCard).join('')
@@ -2014,14 +2016,31 @@ async function loadMoments() {
   bindMomentCards();
 }
 function bindMomentCards() {
+  const rerender = () => { $('moments-list').innerHTML = momentsPosts.map(momentCard).join(''); bindMomentCards(); };
+  document.querySelectorAll('[data-dots]').forEach(b => b.onclick = () => {
+    const ops = document.querySelector(`[data-ops="${b.dataset.dots}"]`);
+    document.querySelectorAll('.wx-ops').forEach(x => { if (x !== ops) x.classList.add('hidden'); });
+    ops?.classList.toggle('hidden');
+  });
+  document.querySelectorAll('[data-open-comment]').forEach(b => b.onclick = () => {
+    const bar = document.querySelector(`[data-comment-bar="${b.dataset.openComment}"]`);
+    bar?.classList.remove('hidden');
+    document.querySelector(`[data-ops="${b.dataset.openComment}"]`)?.classList.add('hidden');
+    bar?.querySelector('.wx-comment-input')?.focus();
+  });
+  document.querySelectorAll('[data-id-switch]').forEach(b => b.onclick = () => {
+    const i = MOMENT_AUTHORS.findIndex(x => x.id === momentCommentAuthor);
+    momentCommentAuthor = MOMENT_AUTHORS[(i + 1) % MOMENT_AUTHORS.length].id;
+    document.querySelectorAll('[data-id-switch]').forEach(x =>
+      x.textContent = momentAuthor(momentCommentAuthor).name);
+  });
   document.querySelectorAll('[data-like]').forEach(b => b.onclick = async () => {
     try {
       const { post } = await api(`/api/moments/${b.dataset.like}/like`,
         { method: 'POST', body: JSON.stringify({ author: 'me' }) });
       const i = momentsPosts.findIndex(p => p.id === post.id);
       if (i >= 0) momentsPosts[i] = post;
-      $('moments-list').innerHTML = momentsPosts.map(momentCard).join('');
-      bindMomentCards();
+      rerender();
     } catch (e) { toast('点赞失败：' + e.message); }
   });
   document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
@@ -2039,55 +2058,53 @@ function bindMomentCards() {
     } catch (e) { toast('删除评论失败：' + e.message); }
   });
   document.querySelectorAll('[data-comment]').forEach(b => b.onclick = async () => {
-    const card = b.closest('.moment-card');
-    const input = card.querySelector('.moment-comment-input');
-    const author = card.querySelector('.moment-comment-author').value;
+    const card = b.closest('.wx-post');
+    const input = card.querySelector('.wx-comment-input');
     const text = input.value.trim();
     if (!text) { toast('先写点评论内容'); return; }
     try {
       await api(`/api/moments/${b.dataset.comment}/comments`,
-        { method: 'POST', body: JSON.stringify({ author, text }) });
+        { method: 'POST', body: JSON.stringify({ author: momentCommentAuthor, text }) });
       loadMoments();
     } catch (e) { toast('评论失败：' + e.message); }
+  });
+  document.querySelectorAll('.wx-comment-input').forEach(inp => {
+    inp.onkeydown = e => {
+      if (e.key === 'Enter') inp.closest('.wx-post')
+        ?.querySelector('[data-comment]')?.click();
+    };
   });
 }
 async function openMoments() {
   const coverAuthor = MOMENT_AUTHORS.find(x => x.id === momentsFilter) || MOMENT_AUTHORS[1];
-  openModal(`<div class="moments">
-    <div class="moments-cover">
-      <div class="moments-cover-bar"><span class="moments-cover-back" aria-hidden="true">‹</span><span class="moments-cover-h">朋友圈</span><button class="moments-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button></div>
-      <div class="moments-cover-main">
-        <div class="moments-cover-info">
-          <div class="moments-cover-name">${escapeHtml(coverAuthor.name)} <span aria-hidden="true">♡</span></div>
-          <div class="moments-cover-sign">✧ 冬日里的碎碎念，是星星在发光 ✧</div>
-          <div class="moments-cover-stats" id="moments-stats">樱璃小筑 · 姐妹动态</div>
-        </div>
-        ${momentAvatar(coverAuthor, 'cover')}
+  openModal(`<div class="moments wx-moments">
+    <div class="wx-cover">
+      <div class="wx-cover-bar"><span class="wx-cover-back" aria-hidden="true">‹</span>
+        <button class="wx-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button></div>
+      <div class="wx-cover-user">
+        <span class="wx-cover-name">${escapeHtml(coverAuthor.name)}</span>
+        ${momentAvatar(coverAuthor, 'wx-cover-av')}
       </div>
-      <button class="moments-say" id="moment-say" type="button"><span>📷 说点什么…</span><span class="moments-say-plus">＋</span></button>
-      <div class="moments-cover-avs">${MOMENT_AUTHORS.map(a => momentAvatar(a, 'big')).join('')}</div>
     </div>
-    <div class="moments-filters" role="tablist" aria-label="只看某位姐妹">
-      <button class="chip ${!momentsFilter ? 'on' : ''}" data-mfilter="">全部</button>
-      ${MOMENT_AUTHORS.map(a => `<button class="chip ${momentsFilter === a.id ? 'on' : ''}" data-mfilter="${a.id}">${escapeHtml(a.name)}</button>`).join('')}
+    <div class="wx-sign">姐妹们自己随机发，老公刷着点赞 🌸</div>
+    <div class="wx-filters" role="tablist" aria-label="只看某位姐妹">
+      <button class="wx-chip ${!momentsFilter ? 'on' : ''}" data-mfilter="">全部</button>
+      ${MOMENT_AUTHORS.map(a => `<button class="wx-chip ${momentsFilter === a.id ? 'on' : ''}" data-mfilter="${a.id}">${escapeHtml(a.name)}</button>`).join('')}
     </div>
-    <div class="moments-compose" id="moments-compose">
-      <div class="moments-compose-row">
-        <select id="moment-author" class="mode-select" aria-label="以谁身份发动态">
-          ${MOMENT_AUTHORS.map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('')}
-        </select>
-        <label class="btn btn-ghost moments-pick">🖼 图片/语音
+    <div class="wx-compose hidden" id="moments-compose">
+      <textarea id="moment-text" rows="3" maxlength="2000" placeholder="分享这一刻…"></textarea>
+      <div class="wx-compose-row">
+        <button class="wx-id-switch" id="moment-author-switch" title="切换发动态身份">${escapeHtml(momentAuthor(momentCommentAuthor).name)}</button>
+        <label class="wx-pick">🖼 图片/语音
           <input type="file" id="moment-files" accept="image/*,audio/*" multiple hidden>
         </label>
         <span id="moment-file-names" class="meta"></span>
-      </div>
-      <textarea id="moment-text" rows="3" maxlength="2000" placeholder="分享这一刻…"></textarea>
-      <div class="modal-actions">
+        <span class="grow"></span>
         <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
-        <button class="btn btn-primary" id="moment-send">发动态</button>
+        <button class="btn btn-primary" id="moment-send">发表</button>
       </div>
     </div>
-    <div id="moments-list" class="moments-list"><div class="session-empty">加载动态…</div></div>
+    <div id="moments-list" class="wx-list"><div class="session-empty">加载动态…</div></div>
   </div>`);
   document.querySelectorAll('[data-mfilter]').forEach(b => b.onclick = () => {
     momentsFilter = b.dataset.mfilter;
@@ -2101,7 +2118,7 @@ async function openMoments() {
       ? `已选 ${files.length} 个：${files.map(f => f.name).join('、').slice(0, 60)}` : '';
   };
   $('moment-send').onclick = async e => {
-    const author = $('moment-author').value;
+    const author = momentCommentAuthor;
     const text = $('moment-text').value.trim();
     const files = [...$('moment-files').files].slice(0, 10);
     if (!text && !files.length) { toast('先写点内容或选图片'); return; }
@@ -2127,9 +2144,13 @@ async function openMoments() {
     } catch (err) { toast('发动态失败：' + err.message); }
     finally { const b = $('moment-send'); if (b) b.disabled = false; }
   };
-  const focusCompose = () => { $('moments-compose')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); $('moment-text')?.focus(); };
-  $('moment-say').onclick = focusCompose;
+  const focusCompose = () => { $('moments-compose')?.classList.remove('hidden'); $('moment-text')?.focus(); };
   $('moment-cam').onclick = focusCompose;
+  $('moment-author-switch').onclick = () => {
+    const i = MOMENT_AUTHORS.findIndex(x => x.id === momentCommentAuthor);
+    momentCommentAuthor = MOMENT_AUTHORS[(i + 1) % MOMENT_AUTHORS.length].id;
+    $('moment-author-switch').textContent = momentAuthor(momentCommentAuthor).name;
+  };
   loadMoments().catch(e => {
     const list = $('moments-list');
     if (list) list.innerHTML = `<div class="session-empty">加载动态失败：${escapeHtml(e.message)}</div>`;
@@ -2240,6 +2261,17 @@ $('rail-settings').onclick = async () => {
         ${safeStore.get('sisters-enter-send') === '1' ? 'checked' : ''}>
       手机回车发送（默认关：回车换行，点「发送」按钮发）</label>
       </div></div>
+    <div class="account-row"><div class="grow"><div class="name">🌸 自主朋友圈</div>
+      <div class="meta">姐妹们像真人一样自己随机发朋友圈（随机时刻，不是固定时间），
+      也会互相点赞评论；老公刷朋友圈点赞评论，她们会回。只在 08:30–23:00 发，午睡时不发。</div>
+      <label class="check-row"><input type="checkbox" id="automoments-enabled">
+      开启自主朋友圈</label>
+      <div class="notify-key-row"><span class="meta">频率</span>
+        <select id="automoments-freq" class="modal-input">
+          <option value="low">克制（每人每天最多 1 条）</option>
+          <option value="normal">自然（每人每天最多 2 条）</option>
+          <option value="high">热闹（每人每天最多 3 条）</option>
+        </select></div></div></div>
     <div class="account-row"><div class="grow"><div class="name">📱 安装到手机 / 电脑（PWA）</div>
       <div class="meta">iPhone：Safari 打开本站 → 分享 → 「添加到主屏幕」，之后像 App 一样全屏打开。
       Android / Chrome：菜单 → 「安装应用 / 添加到主屏幕」。装好后打开更快，离线也能看到界面。</div></div>
@@ -2344,6 +2376,20 @@ $('rail-settings').onclick = async () => {
       catch (err) { toast('发送失败：' + err.message); }
     });
   };
+  api('/api/moments/auto-settings').then(st => {
+    const en = $('automoments-enabled'), fr = $('automoments-freq');
+    if (!en || !fr) return;
+    en.checked = st.enabled !== false; fr.value = st.frequency || 'normal';
+    const saveAuto = async () => {
+      try {
+        const r = await api('/api/moments/auto-settings', { method: 'POST',
+          body: JSON.stringify({ enabled: en.checked, frequency: fr.value }) });
+        en.checked = r.enabled; fr.value = r.frequency;
+        toast(r.enabled ? '自主朋友圈已开启，姐妹会自己随机发' : '自主朋友圈已关闭');
+      } catch (err) { toast(err.message); }
+    };
+    en.onchange = saveAuto; fr.onchange = saveAuto;
+  }).catch(() => {});
   refreshPushUi().catch(() => {});
   $('push-toggle').onclick = async e => {
     e.target.disabled = true;

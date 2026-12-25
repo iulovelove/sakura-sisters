@@ -20,6 +20,7 @@ const { RouterGuard } = require('./lib/router-guard');
 const { TaskStore } = require('./lib/tasks');
 const { ExtrasStore } = require('./lib/extras');
 const { MomentsStore } = require('./lib/moments');
+const { createAutoMoments } = require('./lib/automoments');
 const searchLib = require('./lib/search');
 const providers = require('./lib/providers');
 let docPreview = null;
@@ -2066,6 +2067,17 @@ const server = http.createServer(async (req, res) => {
       }
       if (promptM && req.method === 'DELETE')
         return json(res, 200, { ok: extras.deletePrompt(promptM[1]) });
+      if (p === '/api/moments/auto-settings' && req.method === 'GET')
+        return json(res, 200, autoMomentsSettings());
+      if (p === '/api/moments/auto-settings' && req.method === 'POST') {
+        const body = await readJson(req);
+        store.autoMoments ||= {};
+        if (typeof body.enabled === 'boolean') store.autoMoments.enabled = body.enabled;
+        if (['low', 'normal', 'high'].includes(body.frequency))
+          store.autoMoments.frequency = body.frequency;
+        saveStore();
+        return json(res, 200, autoMomentsSettings());
+      }
       // ---- moments （朋友圈）: 老公+三姐妹图文动态/点赞/评论 ----
       if (p === '/api/moments' && req.method === 'GET') {
         return json(res, 200, { posts: moments.list({
@@ -2135,12 +2147,15 @@ const server = http.createServer(async (req, res) => {
       if (momentLikeM && req.method === 'POST') {
         const body = await readJson(req).catch(() => ({}));
         const post = moments.toggleLike(momentLikeM[1], body.author || 'me');
+        if (post && (body.author || 'me') === 'me' && post.likes.includes('me'))
+          autoMoments.onOwnerInteract(post, 'like');
         return post ? json(res, 200, { post }) : json(res, 404, { error: '动态不存在' });
       }
       const momentCommentM = /^\/api\/moments\/([0-9a-f-]{36})\/comments$/.exec(p);
       if (momentCommentM && req.method === 'POST') {
         const body = await readJson(req);
         const r = moments.addComment(momentCommentM[1], body);
+        if (r && body.author === 'me') autoMoments.onOwnerInteract(r.post, 'comment');
         return r ? json(res, 200, r) : json(res, 404, { error: '动态不存在' });
       }
       const momentCommentDelM = /^\/api\/moments\/([0-9a-f-]{36})\/comments\/([0-9a-f-]{36})$/.exec(p);
@@ -2289,6 +2304,62 @@ function historyCacheSet(sisterId, sess, messages) {
   if (historyCache.size > 300) historyCache.clear();
   historyCache.set(sisterId + ':' + sess.id,
     { at: Date.now(), updatedAt: sess.updatedAt ?? null, messages });
+}
+
+
+// ---- 自主朋友圈：姐妹随机自己发动态/点赞/评论，老公刷着点赞 ----
+// 随机时刻/间隔/概率（非固定时间），08:30-23:00 避午睡，每日上限防刷屏。
+function autoMomentsSettings() {
+  return { enabled: store.autoMoments?.enabled !== false,
+    frequency: ['low', 'normal', 'high'].includes(store.autoMoments?.frequency)
+      ? store.autoMoments.frequency : 'normal' };
+}
+const AUTO_MOMENTS_FILE = path.join(DATA_DIR, 'automoments.json');
+let autoMomentsState = readDataJson(AUTO_MOMENTS_FILE, {}, v =>
+  isPlainObject(v) ? v : null) || {};
+const autoMoments = createAutoMoments(autoMomentsState, {
+  settings: autoMomentsSettings,
+  save: state => { try { atomicWriteFile(AUTO_MOMENTS_FILE, JSON.stringify(state)); } catch {} },
+  listRecent: () => moments.list({ limit: 30 }),
+  getPost: id => moments.get(id),
+  createPost: (author, text) => {
+    const { post, pruned } = moments.create({ author, text, media: [] });
+    for (const old of pruned)
+      for (const m of old.media)
+        fs.rmSync(path.join(moments.mediaDir, m.id), { force: true });
+    const sis = SISTERS.find(x => x.id === author);
+    const settings = notifySettings();
+    if (settings.webPush.enabled && settings.webPush.subscriptions > 0)
+      sendWebPushAll({ title: `${sis?.name || '姐姐'} 发了朋友圈`,
+        body: (post.text || '').slice(0, 80),
+        icon: `/avatars/${author}.jpg`, badge: '/icon-192.png',
+        tag: 'moment-' + post.id, url: '/?moments=1' }).catch(() => {});
+    return post;
+  },
+  like: (postId, author) => moments.toggleLike(postId, author),
+  comment: (postId, author, text) => moments.addComment(postId, { author, text }),
+  generate: async (id, prompt) => {
+    if (!canReceive(id)) throw new Error('not-connected');
+    const ctx = await contextFor(id, {});
+    try {
+      const reply = await sendChatQueued(id, null, ctx.prefix + prompt, {
+        onApproval: () => notifyApprovalNeeded(SISTERS.find(x => x.id === id) || { id }),
+        timeoutMs: 240000,
+      });
+      ctx.commit();
+      recordOwnReply(reply);
+      extras.recordUsage(id, reply.length);
+      return reply;
+    } catch (e) {
+      if (e.sent) ctx.commit(); else ctx.rollback();
+      throw e;
+    }
+  },
+});
+if (process.env.AUTO_MOMENTS_MS !== '0') {
+  // 47 秒 tick 只是检查随机时刻到没到，发帖时刻本身随机不可预测
+  setInterval(() => autoMoments.tick().catch(() => {}), 47000).unref?.();
+  setTimeout(() => autoMoments.tick().catch(() => {}), 20000).unref?.();
 }
 
 // ---- 定时消息 runner: sends user-scheduled messages, then pushes notice ----
