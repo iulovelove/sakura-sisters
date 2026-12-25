@@ -741,6 +741,28 @@ body.dark .composer{box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255
   background:rgba(120,130,160,.18);color:var(--muted)}
 .sync-dot.on{background:rgba(34,197,94,.18);color:#16a34a;font-weight:700}
 .mem-toolbar{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:13px}
+.mem-superseded{opacity:.62}
+@media(max-width:768px){.mem-toolbar .mini-btn{min-height:38px}}
+/* ---- 轻量任务卡 ---- */
+.task-row{align-items:flex-start}
+.task-st-pending{background:#94a3b8}.task-st-doing{background:#6366f1}
+.task-st-waiting{background:#f59e0b}.task-st-done{background:#22c55e}
+.task-st-blocked{background:#e11d48}
+.task-accept{margin:4px 0}
+.task-done-text{text-decoration:line-through;opacity:.65}
+.task-controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.task-controls .mode-select{min-height:40px}
+.task-checkpoint-row{display:flex;gap:8px;align-items:center;margin-top:10px}
+.task-checkpoint-row .modal-input{flex:1;margin-bottom:0;min-width:0}
+.task-checkpoint-row .btn,.task-controls .btn{flex:none}
+.task-events{margin-top:10px;font-size:12px;color:var(--muted)}
+.task-events summary{cursor:pointer;padding:6px 0;font-weight:700}
+@media(max-width:768px){
+  .task-controls .btn,.task-checkpoint-row .btn{min-height:44px;flex:1}
+  .task-controls .mode-select{min-height:44px;max-width:none;flex:1}
+  .task-checkpoint-row{flex-wrap:wrap}
+  .task-checkpoint-row .modal-input{flex:1 1 100%}
+}
 .mini-btn.on{background:var(--grad);color:#fff}
 .file-card-wrap{display:inline-flex;gap:8px;align-items:stretch;flex-wrap:wrap}
 .file-preview-btn{align-self:center}

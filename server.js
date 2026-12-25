@@ -15,6 +15,8 @@ const notifyLib = require('./lib/notify');
 const webpushLib = require('./lib/webpush');
 const { MemoryStore, buildMemoryPrefix, memorySyncText, harvestPrompt, parseMemoryText, classifyImport } = require('./lib/memory');
 const groupModes = require('./lib/groupmodes');
+const { RouterGuard } = require('./lib/router-guard');
+const { TaskStore } = require('./lib/tasks');
 const { ExtrasStore } = require('./lib/extras');
 const searchLib = require('./lib/search');
 let docPreview = null;
@@ -163,9 +165,10 @@ function enqueueSend(id, fn, signal) {
   return run;
 }
 function sendChatQueued(id, sessionId, text, opts) {
-  return enqueueSend(id, () =>
-    withConn(id, c => muse.sendChat(c, sessionId, text, opts), { retry: false }),
-    opts?.signal);
+  return enqueueSend(id, () => {
+    opts?.onDispatch?.(); // 真正开始派发（不再是排队中）
+    return withConn(id, c => muse.sendChat(c, sessionId, text, opts), { retry: false });
+  }, opts?.signal);
 }
 // SSE with heartbeat so nginx/proxies don't cut long relay rounds at 60s.
 const liveSse = new Set();
@@ -253,7 +256,14 @@ async function replayRound(record, send) {
 
 const shared = new SharedStore(DATA_DIR);
 const memoryStore = new MemoryStore(DATA_DIR);
+const taskStore = new TaskStore(DATA_DIR);
 const extras = new ExtrasStore(DATA_DIR);
+// 群聊路由防环：只约束姐妹触发的自动续聊，老公发言永不拦截。
+// 决策落 data/router-decisions.json（只存指纹）；冷却/hop 可用环境变量调。
+const routerGuard = new RouterGuard(DATA_DIR, {
+  cooldownMs: Number(process.env.SISTERS_ROUTER_COOLDOWN_MS) || undefined,
+  maxHops: Number(process.env.SISTERS_ROUTER_MAX_HOPS) || undefined,
+});
 
 // ---- Bark notifications for proactive sister messages ----
 // Key sources: BARK_KEY env (wired server-side from the existing glucose
@@ -979,6 +989,7 @@ const server = http.createServer(async (req, res) => {
             await replayRound(claim.record, sse0.send);
             sse0.stop(); return res.end();
           }
+          routerGuard.humanSpoke(); // 真人发言：取消排队中的群聊自动续聊
           const { send, finish } = recordingSend(claim.record, sse0.send);
           const stop = () => { finish(); sse0.stop(); };
           let incomplete = false;
@@ -1014,6 +1025,9 @@ const server = http.createServer(async (req, res) => {
         }
         const { send, finish } = recordingSend(claim.record, sse0.send);
         const stop = () => { finish(); sse0.stop(); };
+        // 真人发言：取消上一轮排队中的自动续聊；本轮续聊带新 generation。
+        const { generation: roundGeneration } = routerGuard.humanSpoke();
+        const roundKey = body.roundId || body.turnId || crypto.randomUUID();
         const sentSkillKeys = {};
         const turnId = body.turnId || body.roundId || null;
         if (claim.record) claim.record.meta = { turnId, createdAt: Date.now(), text: text.trim(),
@@ -1028,23 +1042,35 @@ const server = http.createServer(async (req, res) => {
         const lead = groupModes.pickLead(targetSisters, body.leadId);
         const workers = targetSisters.filter(s => s.id !== lead?.id);
         const priorReplies = []; // {name, text} this round, relay only
-        const relayPrompt = sis => {
-          const head = `【小筑群聊 · 接力聊天】老公在群聊里说：\n${text.trim() || '（发了附件，见附件）'}`;
-          if (!priorReplies.length) {
-            const rest = targetSisters.filter(s => s.id !== sis.id).map(s => s.name);
-            const order = targetSisters.map(s => s.name).join(' → ');
-            return head + `\n\n你是 ${sis.name}，第一个回复。` +
-              (rest.length
-                ? `后面${rest.join('、')}也会接力回复（顺序 ${order}），她们能看到你这条回复。自然地回应老公就好。`
-                : '自然地回应老公就好。');
-          }
-          const seen = priorReplies.map(r =>
-            `【${r.name} 刚刚回复】\n${r.text.slice(0, 4000)}`).join('\n\n');
-          return `${head}\n\n${seen}\n\n轮到你了，你是 ${sis.name}。像在群聊里一样自然接话：回应老公，也可以接姐妹的话、补充或打趣，不要重复她们已经说过的内容。`;
-        };
         // stage: '' | 'plan' | 'work' | 'review' | 'summary' — frontend shows
         // each stage as its own bubble. Returns reply text or null.
-        const sendToSister = async (sis, promptText, stage = '') => {
+        // guard: 路由防环参数。trigger 'human' = 老公直接触发，永不拦截；
+        // 'auto' = 姐妹回复触发的续聊（接力后续/执行/汇总），过防环五件套。
+        const sendToSister = async (sis, promptText, stage = '', guard = {}) => {
+          const decision = routerGuard.decide({
+            trigger: guard.trigger || 'human', sisterId: sis.id, stage,
+            hop: guard.hop || 0, triggerText: guard.triggerText ?? text,
+            sourceSisterIds: guard.sourceSisterIds || [], roundKey,
+            generation: roundGeneration, ackSuppress: guard.ackSuppress !== false,
+            hasAttachments: atts.length > 0,
+          });
+          if (guard.trigger === 'auto' && (decision.replayed || !decision.allow)) {
+            const why = decision.replayed ? `这条已路由给 ${sis.name} 过，不重复发送`
+              : decision.reason === 'pure-ack' ? `姐妹们都只是确认收到，就不唤醒 ${sis.name} 汇总啦`
+              : decision.reason === 'max-hops' ? `自动续聊已达上限，就不继续唤醒 ${sis.name} 了`
+              : decision.reason === 'human-priority' ? `老公发了新消息，上一轮的自动续聊已取消（${sis.name}）`
+              : `自动续聊已刹车（${sis.name}）`;
+            send('phase', { mode, text: why });
+            return null;
+          }
+          if (decision.delayMs > 0) { // 冷却：延迟派发不丢消息
+            await new Promise(r => setTimeout(r, decision.delayMs));
+            if (guard.trigger === 'auto' && roundGeneration < routerGuard.generation) {
+              send('phase', { mode, text: `老公发了新消息，上一轮的自动续聊已取消（${sis.name}）` });
+              return null;
+            }
+          }
+          if (guard.phaseText) send('phase', { mode, text: guard.phaseText });
           if (!getCookie(sis.id)) {
             send('result', { id: sis.id, stage, error: '尚未导入 Cookie' });
             return null;
@@ -1058,9 +1084,14 @@ const server = http.createServer(async (req, res) => {
             saveRounds();
           }
           let incomplete = false;
+          // 自动续聊排队期间可被老公新发言取消；真正派发后注销，不再取消。
+          const ac = guard.trigger === 'auto' ? new AbortController() : null;
+          const unregister = ac ? routerGuard.registerPending(decision.key, ac) : null;
           try {
             const reply = await sendChatQueued(sis.id, body.sessionIds?.[sis.id] || null, ctx.prefix + promptText, {
               attachments: atts, timeoutMs: 240000,
+              signal: ac?.signal,
+              onDispatch: () => { unregister?.(); if (ac) routerGuard.noteAutoDispatch(sis.id); },
               onStatus: st => send('status', { id: sis.id, stage, state: st, turnId }),
               onDelta: t => send('delta', { id: sis.id, stage, text: t, turnId }),
               onMedia: mItem => send('media', { id: sis.id, stage, media: mItem, turnId }),
@@ -1073,20 +1104,34 @@ const server = http.createServer(async (req, res) => {
             send('result', { id: sis.id, stage, text: reply, incomplete, turnId });
             return sanitizeInternalMarkers(reply);
           } catch (e) {
+            if (e.code === 'ABORTED' && !e.sent) { // 排队中被老公新发言取消，未送达
+              send('status', { id: sis.id, stage, state: 'error', turnId });
+              send('result', { id: sis.id, stage, turnId, code: 'AUTO_CANCELLED',
+                error: '老公发了新消息，这条自动续聊已取消' });
+              return null;
+            }
             const timeout = e.code === 'REPLY_TIMEOUT';
             send('status', { id: sis.id, stage, state: timeout ? 'timeout' : 'error', turnId });
             send('result', { id: sis.id, stage, turnId,
               error: timeout ? `${sis.name} 回复超时（消息已发送，不会重复发送；可单独重试查历史补全）` : e.message,
               code: e.code, sent: !!e.sent, retryable: timeout });
             return null;
-          }
+          } finally { unregister?.(); }
         };
         try {
           if (mode === 'parallel') {
-            await Promise.all(targetSisters.map(sis => sendToSister(sis, text.trim())));
+            // @all/并行与接力解耦：直发老公原话，不套任何模板。
+            await Promise.all(targetSisters.map(sis => sendToSister(sis, groupModes.parallelPrompt(text))));
           } else if (mode === 'relay') {
-            for (const sis of targetSisters) {
-              const reply = await sendToSister(sis, relayPrompt(sis));
+            for (let i = 0; i < targetSisters.length; i++) {
+              const sis = targetSisters[i];
+              // 第一位由老公触发；后续是自动续聊，但每位都在回应老公原话，
+              // 前一位纯确认不吞掉她的回复（ackSuppress: false）。
+              const reply = await sendToSister(sis, groupModes.relayPrompt(text, sis, targetSisters, priorReplies), '', i === 0
+                ? { trigger: 'human' }
+                : { trigger: 'auto', hop: i, ackSuppress: false,
+                    triggerText: priorReplies[i - 1].text,
+                    sourceSisterIds: [targetSisters[i - 1].id] });
               priorReplies.push({ name: sis.name,
                 text: reply ?? '（没能及时回复）' });
             }
@@ -1096,8 +1141,10 @@ const server = http.createServer(async (req, res) => {
               name: sis.name,
               text: await sendToSister(sis, groupModes.reviewWorkerPrompt(text, sis, lead), 'work')
                 ?? '（没能及时回复）' })));
-            send('phase', { mode, text: `${lead.name} 正在评审汇总…` });
-            await sendToSister(lead, groupModes.reviewLeadPrompt(text, lead, answers), 'review');
+            await sendToSister(lead, groupModes.reviewLeadPrompt(text, lead, answers), 'review',
+              { trigger: 'auto', hop: 1, phaseText: `${lead.name} 正在评审汇总…`,
+                triggerText: answers.map(a => a.text).join('\n'),
+                sourceSisterIds: workers.map(w => w.id) });
           } else if (mode === 'commander') {
             send('phase', { mode, text: `指挥官模式：${lead.name} 拆解指挥，${workers.map(w => w.name).join('、')} 执行` });
             const plan = await sendToSister(lead,
@@ -1105,11 +1152,16 @@ const server = http.createServer(async (req, res) => {
             const results = await Promise.all(workers.map(async sis => ({
               name: sis.name,
               text: await sendToSister(sis,
-                groupModes.commanderWorkerPrompt(text, sis, lead, plan), 'work')
+                groupModes.commanderWorkerPrompt(text, sis, lead, plan), 'work',
+                // 执行阶段回应的是老公的任务，指挥官纯确认式拆解也不吞活。
+                { trigger: 'auto', hop: 1, ackSuppress: false, triggerText: plan,
+                  sourceSisterIds: [lead.id] })
                 ?? '（没能及时回复）' })));
-            send('phase', { mode, text: `${lead.name} 正在汇总成果…` });
             await sendToSister(lead,
-              groupModes.commanderSummaryPrompt(text, lead, plan, results), 'summary');
+              groupModes.commanderSummaryPrompt(text, lead, plan, results), 'summary',
+              { trigger: 'auto', hop: 2, phaseText: `${lead.name} 正在汇总成果…`,
+                triggerText: results.map(r => r.text).join('\n'),
+                sourceSisterIds: workers.map(w => w.id) });
           }
         } finally { dropUploads(atts); }
         send('done', { sentSkillKeys, mode, turnId, targets: targetSisters.map(s => s.id) }); stop();
@@ -1179,11 +1231,21 @@ const server = http.createServer(async (req, res) => {
             [sis.id, results.filter(r => r.sisterId === sis.id).length])),
           scope: '每位姐姐最近 60 个对话、每对话最近 60 条，结果按姐姐公平配额' });
       }
-      // ---- 记忆同步中心 ----
+      // ---- 记忆同步中心 (incl. 气泡钉选 + 版本链) ----
       if (p === '/api/memory' && req.method === 'GET')
-        return json(res, 200, { cards: memoryStore.list() });
+        // Superseded versions ride along so the panel can 查旧版; the UI
+        // hides them by default and never syncs/injects them.
+        return json(res, 200, { cards: memoryStore.list({ includeSuperseded: true }) });
       if (p === '/api/memory/cards' && req.method === 'POST')
         return json(res, 200, { card: memoryStore.create(await readJson(req)) });
+      if (p === '/api/memory/pin' && req.method === 'POST')
+        return json(res, 200, { card: memoryStore.pin(await readJson(req)) });
+      const reviseM = /^\/api\/memory\/cards\/([0-9a-f-]{36})\/revise$/.exec(p);
+      if (reviseM && req.method === 'POST') {
+        const card = memoryStore.revise(reviseM[1], await readJson(req));
+        return card ? json(res, 200, { card, chain: memoryStore.chain(card.id) })
+          : json(res, 404, { error: '记忆卡不存在' });
+      }
       const cardM = /^\/api\/memory\/cards\/([0-9a-f-]{36})$/.exec(p);
       if (cardM && req.method === 'PUT') {
         const card = memoryStore.update(cardM[1], await readJson(req));
@@ -1218,7 +1280,8 @@ const server = http.createServer(async (req, res) => {
         const body = await readJson(req);
         const ids = Array.isArray(body.ids) && body.ids.length
           ? body.ids : memoryStore.list().map(c => c.id);
-        const cards = ids.map(id => memoryStore.get(id)).filter(Boolean);
+        const cards = ids.map(id => memoryStore.get(id))
+          .filter(c => c && !c.superseded_by); // old versions never sync
         if (!cards.length) return json(res, 400, { error: '没有可同步的记忆卡' });
         const targets = SISTERS.filter(sis =>
           !Array.isArray(body.targets) || body.targets.includes(sis.id));
@@ -1233,7 +1296,7 @@ const server = http.createServer(async (req, res) => {
             send('result', { id: sis.id, text: reply });
           } catch (e) { send('result', { id: sis.id, error: e.message }); }
         }));
-        send('done', { cards: memoryStore.list() }); stop();
+        send('done', { cards: memoryStore.list({ includeSuperseded: true }) }); stop();
         return res.end();
       }
       if (p === '/api/memory/harvest' && req.method === 'POST') {
@@ -1258,6 +1321,21 @@ const server = http.createServer(async (req, res) => {
         }
         stop();
         return res.end();
+      }
+      // ---- 轻量任务卡 (login-gated like everything under /api/) ----
+      if (p === '/api/tasks' && req.method === 'GET')
+        return json(res, 200, { tasks: taskStore.list({
+          status: url.searchParams.get('status') || undefined,
+          assignee: url.searchParams.get('assignee') || undefined }) });
+      if (p === '/api/tasks' && req.method === 'POST') {
+        // Idempotency key: retry/double-click returns the original card.
+        const { task, duplicate } = taskStore.create(await readJson(req));
+        return json(res, 200, { task, duplicate });
+      }
+      const taskM = /^\/api\/tasks\/([0-9a-f-]{36})$/.exec(p);
+      if (taskM && req.method === 'PUT') {
+        const task = taskStore.update(taskM[1], await readJson(req));
+        return task ? json(res, 200, { task }) : json(res, 404, { error: '任务卡不存在' });
       }
       // ---- 快捷指令 / 收藏 / 定时消息 / 用量 ----
       if (p === '/api/prompts' && req.method === 'GET')
@@ -1305,6 +1383,7 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 200, { board, usage: extras.usageSummary(14),
           memoryCards: memoryStore.list().length,
+          openTasks: taskStore.list().filter(t => t.status !== 'done').length,
           favorites: extras.listFavorites().length,
           scheduled: extras.listScheduled().filter(x => x.enabled).length });
       }

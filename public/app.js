@@ -160,6 +160,7 @@ async function boot() {
   accounts = Object.fromEntries(state.accounts.map(a => [a.id, a]));
   if (state.notify) notifyState = state.notify;
   showApp(); renderRail(); selectView(view);
+  if (location.hash === '#tasks') openTasksPanel(); // task-card bubble link
   startPresence();
   loadShared(); pollApprovals(); updateTtsBtn();
   if (!window.__approvalTimer) window.__approvalTimer = setInterval(pollApprovals, 20000);
@@ -776,14 +777,15 @@ function addMsg(who, text, opts = {}) {
   if (who === 'me') {
     wrap.className = 'msg me';
     wrap.innerHTML = `<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
-      <div class="msg-actions"><button class="mini-btn act-quote">引用</button></div></div>`;
+      <div class="msg-actions"><button class="mini-btn act-pin">📌 钉选</button><button class="mini-btn act-quote">引用</button></div></div>`;
   } else {
     const s = sister(who);
     wrap.className = 'msg';
     wrap.innerHTML = `${avatarHtml(s)}<div class="msg-body"><div class="msg-name">${s.name}${suffix} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
-      <div class="msg-actions"><button class="mini-btn act-copy">复制</button><button class="mini-btn act-tts">朗读</button><button class="mini-btn act-fav">☆ 收藏</button><button class="mini-btn act-quote">引用</button></div></div>`;
+      <div class="msg-actions"><button class="mini-btn act-copy">复制</button><button class="mini-btn act-tts">朗读</button><button class="mini-btn act-fav">☆ 收藏</button><button class="mini-btn act-pin">📌 钉选</button><button class="mini-btn act-quote">引用</button></div></div>`;
   }
   const bubble = wrap.querySelector('.bubble');
+  wrap.dataset.ts = String(opts.ts || Date.now());
   if (opts.clientMsgId) wrap.dataset.clientMsgId = opts.clientMsgId;
   if (opts.id) wrap.dataset.messageId = opts.id;
   if (opts.pendingReply) {
@@ -810,6 +812,11 @@ function addMsg(who, text, opts = {}) {
         sessionTitle: (sessionsCache[who] || []).find(x => x.id === currentSession[who])?.title || '' }) });
       e.target.textContent = '★ 已收藏'; toast('收藏好啦，在「更多 → 收藏消息」里看');
     } catch (err) { toast('收藏失败：' + err.message); }
+  });
+  wrap.querySelector('.act-pin')?.addEventListener('click', e => {
+    const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim();
+    if (!text) { toast('这条还没有内容，钉不了'); return; }
+    openPinModal({ who, name, text, wrap, btn: e.currentTarget });
   });
   wrap.querySelector('.act-quote')?.addEventListener('click', () => {
     const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim();
@@ -1973,6 +1980,7 @@ function saveAttachedNotes() {
 $('rail-shared').onclick = () => openSharedPanel('memory');
 function openSharedPanel(tab) {
   if (tab === 'memory') return openMemoryPanel();
+  if (tab === 'tasks') return openTasksPanel();
   const notesHtml = sharedData.notes.length ? sharedData.notes.map(n => `
     <div class="account-row"><div class="grow">
       <div class="name">${escapeHtml(n.title)}</div>
@@ -1997,6 +2005,7 @@ function openSharedPanel(tab) {
     或一键同步让她们各自记住；技能按账号开关，开启后会在每个新对话首次发送时注入指令。</div>
     <div class="tabs">
       <button class="tab" data-tab="memory">记忆同步</button>
+      <button class="tab" data-tab="tasks">任务卡</button>
       <button class="tab ${tab === 'notes' ? 'active' : ''}" data-tab="notes">共享笔记</button>
       <button class="tab ${tab === 'skills' ? 'active' : ''}" data-tab="skills">共享技能</button>
     </div>
@@ -2108,6 +2117,169 @@ async function syncNote(noteId) {
       done: () => toast(failCount ? `同步完成：${okCount} 位成功，${failCount} 位失败` : '同步完成'),
     });
   } catch (e) { toast('同步失败：' + e.message); }
+}
+// ---- 轻量任务卡（共享 → 任务卡；手机走「更多 → 共享」，同一套代码）----
+let taskCards = [];
+const TASK_STATUS = { pending: '待派', doing: '进行', waiting: '等老公',
+  done: '完成', blocked: '阻塞' };
+const TASK_EVENT_LABEL = { created: '创建', claimed: '认领', status: '状态变更',
+  blocked: '阻塞', checkpoint: '检查点', acceptance: '验收' };
+async function loadTasks() {
+  try { taskCards = (await api('/api/tasks')).tasks; } catch {}
+  return taskCards;
+}
+function taskCardText(task) {
+  const who = task.assignee ? sister(task.assignee)?.name : null;
+  const lines = [`${who ? '@' + who + ' ' : ''}📋 任务卡：${task.title}`,
+    `负责人：${who || '未派'} · 状态：${TASK_STATUS[task.status] || task.status}`];
+  if (task.expectedOutput) lines.push(`期望产出：${task.expectedOutput}`);
+  if (task.acceptance?.length) {
+    lines.push('验收标准：');
+    for (const a of task.acceptance) lines.push(`- [${a.done ? 'x' : ' '}] ${a.text}`);
+  }
+  if (task.checkpoint) lines.push(`检查点：${task.checkpoint}`);
+  lines.push('做完/卡住时在「共享 → 任务卡」更新状态与检查点，验收逐条勾。');
+  lines.push('[打开任务卡列表](/#tasks)');
+  return lines.join('\n');
+}
+async function openTasksPanel() {
+  await loadTasks();
+  const cardsHtml = taskCards.length ? taskCards.map(t => `
+    <div class="account-row task-row"><div class="grow">
+      <div class="name"><span class="status-chip task-st-${t.status}">${TASK_STATUS[t.status] || t.status}</span>
+        ${escapeHtml(t.title)}</div>
+      <div class="meta">负责人：${t.assignee ? escapeHtml(sister(t.assignee)?.name || t.assignee) : '未派'}
+        · 更新于 ${fmtTime(new Date(t.updatedAt).getTime())}</div>
+      ${t.expectedOutput ? `<div class="meta">期望产出：${escapeHtml(t.expectedOutput)}</div>` : ''}
+      ${t.acceptance?.length ? `<div class="task-accept">${t.acceptance.map(a =>
+        `<label class="check-row small"><input type="checkbox" data-task-accept="${t.id}:${a.id}" ${a.done ? 'checked' : ''}>
+          <span class="${a.done ? 'task-done-text' : ''}">${escapeHtml(a.text)}</span></label>`).join('')}</div>` : ''}
+      ${t.checkpoint ? `<div class="meta">检查点：${escapeHtml(t.checkpoint)}</div>` : ''}
+      <div class="task-controls">
+        <select class="mode-select" data-task-status="${t.id}" title="任务状态">
+          ${Object.entries(TASK_STATUS).map(([v, label]) =>
+            `<option value="${v}" ${t.status === v ? 'selected' : ''}>${label}</option>`).join('')}
+        </select>
+        <select class="mode-select" data-task-assignee="${t.id}" title="负责人">
+          <option value="" ${!t.assignee ? 'selected' : ''}>未派</option>
+          ${SISTERS.map(s => `<option value="${s.id}" ${t.assignee === s.id ? 'selected' : ''}>${s.name}</option>`).join('')}
+        </select>
+        <button class="btn btn-ghost" data-task-claim="${t.id}">认领</button>
+        <button class="btn btn-ghost" data-task-edit="${t.id}">编辑</button>
+        <button class="btn btn-ghost" data-task-send="${t.id}">发到群聊</button>
+      </div>
+      <div class="task-checkpoint-row">
+        <input class="modal-input" data-task-checkpoint="${t.id}" placeholder="写检查点摘要，如：已改一半，卡在…"
+          value="">
+        <button class="btn btn-ghost" data-task-save-checkpoint="${t.id}">存检查点</button>
+      </div>
+      <details class="task-events"><summary>事件时间线（${t.events?.length || 0}）</summary>
+        ${(t.events || []).slice().reverse().map(e =>
+          `<div class="meta">${fmtTime(new Date(e.at).getTime())} · ${TASK_EVENT_LABEL[e.type] || e.type}
+            · ${escapeHtml(e.actor)}${e.detail ? ' · ' + escapeHtml(e.detail) : ''}${e.reason ? '（' + escapeHtml(e.reason) + '）' : ''}</div>`).join('')}
+      </details>
+    </div></div>`).join('')
+    : '<div class="session-empty">还没有任务卡。点「新建任务卡」给姐妹派一张活，验收标准逐条写清。</div>';
+  openModal(`<h2>📋 任务卡</h2>
+    <div class="sub">一张卡说清谁做、交什么、怎么验收。状态：待派 / 进行 / 等老公 / 完成 / 阻塞；
+    检查点和每次变更都记进事件时间线。不是看板，就是派活不靠吼。</div>
+    <div class="tabs">
+      <button class="tab" data-tab="memory">记忆同步</button>
+      <button class="tab active" data-tab="tasks">任务卡</button>
+      <button class="tab" data-tab="notes">共享笔记</button>
+      <button class="tab" data-tab="skills">共享技能</button>
+    </div>
+    <div id="tasks-body">${cardsHtml}</div>
+    <div class="modal-actions wrap">
+      <button class="btn btn-primary" id="task-new">＋ 新建任务卡</button>
+      <span class="grow"></span>
+      <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+    </div>`);
+  document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => openSharedPanel(b.dataset.tab));
+  const patchTask = async (id, body, okMsg) => {
+    try {
+      await api('/api/tasks/' + id, { method: 'PUT', body: JSON.stringify(body) });
+      if (okMsg) toast(okMsg);
+      openTasksPanel();
+    } catch (e) { toast('更新失败：' + e.message); openTasksPanel(); }
+  };
+  document.querySelectorAll('[data-task-status]').forEach(sel => sel.onchange = () => {
+    let reason = '';
+    if (sel.value === 'blocked')
+      reason = prompt('卡在哪了？写一句阻塞原因（可留空）') || '';
+    patchTask(sel.dataset.taskStatus, { status: sel.value, reason },
+      '状态已更新为「' + TASK_STATUS[sel.value] + '」');
+  });
+  document.querySelectorAll('[data-task-assignee]').forEach(sel => sel.onchange = () =>
+    patchTask(sel.dataset.taskAssignee, { assignee: sel.value || null }, '负责人已更新'));
+  document.querySelectorAll('[data-task-claim]').forEach(b => b.onclick = () => {
+    const sel = document.querySelector(`[data-task-assignee="${b.dataset.taskClaim}"]`);
+    if (!sel?.value) { toast('先选负责人再认领'); return; }
+    patchTask(b.dataset.taskClaim, { claim: true, assignee: sel.value }, '已认领，开始进行');
+  });
+  document.querySelectorAll('[data-task-accept]').forEach(cb => cb.onchange = () => {
+    const [taskId, acceptanceId] = cb.dataset.taskAccept.split(':');
+    patchTask(taskId, { acceptanceId, done: cb.checked },
+      cb.checked ? '验收勾上啦' : '已取消勾选');
+  });
+  document.querySelectorAll('[data-task-save-checkpoint]').forEach(b => b.onclick = () => {
+    const input = document.querySelector(`[data-task-checkpoint="${b.dataset.taskSaveCheckpoint}"]`);
+    const checkpoint = input?.value.trim();
+    if (!checkpoint) { toast('先写检查点摘要'); return; }
+    patchTask(b.dataset.taskSaveCheckpoint, { checkpoint }, '检查点已保存');
+  });
+  document.querySelectorAll('[data-task-edit]').forEach(b => b.onclick = () =>
+    editTaskCard(taskCards.find(t => t.id === b.dataset.taskEdit)));
+  document.querySelectorAll('[data-task-send]').forEach(b => b.onclick = async () => {
+    const task = taskCards.find(t => t.id === b.dataset.taskSend);
+    if (!task) return;
+    const who = task.assignee ? sister(task.assignee)?.name : '姐妹们';
+    if (!confirm(`把任务卡「${task.title}」发到群聊？${task.assignee ? '只点名 ' + who : '姐妹们都会看到并回复'}。`)) return;
+    closeModal();
+    await selectView('group');
+    await send({ overrideText: taskCardText(task), consumeDraft: false });
+  });
+  $('task-new').onclick = () => editTaskCard(null);
+}
+function editTaskCard(task) {
+  // One idempotency key per form opening: double-click / retry reuses
+  // it, so the server returns the original card instead of a duplicate.
+  const idempotencyKey = crypto.randomUUID();
+  openModal(`<h2>${task ? '编辑任务卡' : '新建任务卡'}</h2>
+    <input id="task-title" class="modal-input" placeholder="标题，如：修手机端同步慢" value="${escapeHtml(task?.title || '')}">
+    <div class="notify-key-row wrap">
+      <select id="task-assignee" class="mode-select" title="负责人">
+        <option value="" ${!task?.assignee ? 'selected' : ''}>未派</option>
+        ${SISTERS.map(s => `<option value="${s.id}" ${task?.assignee === s.id ? 'selected' : ''}>${s.name}</option>`).join('')}
+      </select>
+      <select id="task-status" class="mode-select" title="状态">
+        ${Object.entries(TASK_STATUS).map(([v, label]) =>
+          `<option value="${v}" ${(task?.status || 'pending') === v ? 'selected' : ''}>${label}</option>`).join('')}
+      </select>
+    </div>
+    <textarea id="task-expected" rows="3" placeholder="期望产出：交什么、交到哪…">${escapeHtml(task?.expectedOutput || '')}</textarea>
+    <textarea id="task-acceptance" rows="4" placeholder="验收标准，一行一条，逐条可勾">${escapeHtml((task?.acceptance || []).map(a => a.text).join('\n'))}</textarea>
+    <div class="modal-actions"><button class="btn btn-ghost" id="task-back">返回</button>
+    <button class="btn btn-primary" id="task-save">保存</button></div>`);
+  $('task-back').onclick = openTasksPanel;
+  $('task-save').onclick = async e => {
+    const body = { title: $('task-title').value,
+      assignee: $('task-assignee').value || null,
+      status: $('task-status').value,
+      expectedOutput: $('task-expected').value,
+      acceptance: $('task-acceptance').value.split('\n').map(s => s.trim()).filter(Boolean) };
+    if (!body.title.trim()) { toast('先写标题'); return; }
+    e.target.disabled = true;
+    try {
+      if (task) await api('/api/tasks/' + task.id, { method: 'PUT', body: JSON.stringify(body) });
+      else {
+        const r = await api('/api/tasks', { method: 'POST',
+          body: JSON.stringify({ ...body, idempotencyKey }) });
+        toast(r.duplicate ? '这张卡已经发过了，没有重复建卡' : '任务卡已创建');
+      }
+      openTasksPanel();
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); }
+  };
 }
 function updateGroupModeUi() {
   const modeSel = $('group-mode'), leadSel = $('group-lead');
@@ -2335,41 +2507,85 @@ $('head-export').onclick = openExport;
 // ---- 记忆同步中心 ----
 let memoryCards = [];
 let memoryFilter = '全部';
+let memoryShowSuperseded = false;
 const MEMORY_CATS = ['偏好', '事实', '约定', '项目', '其他'];
+const PIN_KIND_LABEL = { decision: '📌 决定', fact: '📌 事实',
+  open_question: '📌 待定问题' };
+const TRUST_LABEL = { high: '高', medium: '中', low: '低' };
+const isPinnedCard = c => !!PIN_KIND_LABEL[c?.kind];
+function memoryChainOf(card) {
+  const byId = id => memoryCards.find(c => c.id === id);
+  let root = card;
+  while (root?.supersedes && byId(root.supersedes)) root = byId(root.supersedes);
+  const out = [];
+  for (let c = root; c; c = c.superseded_by ? byId(c.superseded_by) : null) out.push(c);
+  return out;
+}
+function pinnedSourceText(c) {
+  const f = c.pinnedFrom;
+  if (!f) return '';
+  const where = f.channel === 'group' ? '群聊'
+    : f.channel && sister(f.channel) ? '与' + sister(f.channel).name + '单聊' : '聊天';
+  return `钉选来源：${where}${f.speakerName ? ' · ' + f.speakerName : ''}` +
+    `${f.ts ? ' · ' + fmtTime(Number(f.ts) || new Date(f.ts).getTime()) : ''}` +
+    `${f.messageId ? ' · 消息 ' + String(f.messageId).slice(0, 8) : ''}`;
+}
 async function loadMemory() {
   try { memoryCards = (await api('/api/memory')).cards; } catch {}
   return memoryCards;
 }
 async function openMemoryPanel() {
   await loadMemory();
-  const cards = memoryFilter === '全部' ? memoryCards
-    : memoryCards.filter(c => c.category === memoryFilter);
+  const activeCards = memoryCards.filter(c => !c.superseded_by);
+  const supersededCount = memoryCards.length - activeCards.length;
+  const pool = memoryShowSuperseded ? memoryCards : activeCards;
+  const cards = memoryFilter === '全部' ? pool
+    : memoryFilter === '钉选' ? pool.filter(isPinnedCard)
+    : pool.filter(c => c.category === memoryFilter);
   const syncedBadge = c => SISTERS.map(s =>
     `<span class="sync-dot ${c.synced?.[s.id] ? 'on' : ''}" title="${s.name}${c.synced?.[s.id] ? ' 已同步 ' + fmtTime(new Date(c.synced[s.id]).getTime()) : ' 未同步'}">${s.name}</span>`).join('');
+  const chainHtml = c => {
+    const chain = memoryChainOf(c);
+    if (chain.length < 2) return '';
+    return `<details class="task-events"><summary>查旧版（共 ${chain.length} 版）</summary>
+      ${chain.map(v => `<div class="meta">v${v.version || 1}${v.superseded_by ? '（已被取代）' : '（当前版）'}
+        · ${escapeHtml(v.title)}：${escapeHtml(v.content.slice(0, 120))}${v.content.length > 120 ? '…' : ''}
+        ${v.updatedAt ? ' · ' + fmtTime(new Date(v.updatedAt).getTime()) : ''}</div>`).join('')}
+      </details>`;
+  };
   const cardsHtml = cards.length ? cards.map(c => `
-    <div class="account-row"><div class="grow">
-      <div class="name"><span class="cat-chip">${escapeHtml(c.category)}</span> ${escapeHtml(c.title)}</div>
+    <div class="account-row ${c.superseded_by ? 'mem-superseded' : ''}"><div class="grow">
+      <div class="name"><span class="cat-chip">${escapeHtml(c.category)}</span>
+        ${isPinnedCard(c) ? `<span class="type-chip">${PIN_KIND_LABEL[c.kind]} · 可信度${TRUST_LABEL[c.trust] || '中'} · v${c.version || 1}</span>` : ''}
+        ${c.superseded_by ? '<span class="type-chip">旧版 · 已被取代</span>' : ''}
+        ${escapeHtml(c.title)}</div>
       <div class="meta">${escapeHtml(c.content.slice(0, 140))}${c.content.length > 140 ? '…' : ''}</div>
       <div class="meta">同步状态：${syncedBadge(c)}${c.source ? ' · 来源：' + escapeHtml(c.source) : ''}${c.updatedAt ? ' · 更新于 ' + fmtTime(new Date(c.updatedAt).getTime()) : ''}</div>
-      <div class="skill-toggles"><span class="meta">新对话自动带上：</span>${SISTERS.map(s =>
-        `<label class="check-row small"><input type="checkbox" data-mem-inject="${c.id}:${s.id}" ${c.injectFor.includes(s.id) ? 'checked' : ''}>${s.name}</label>`).join('')}</div>
+      ${pinnedSourceText(c) ? `<div class="meta">${escapeHtml(pinnedSourceText(c))}</div>` : ''}
+      ${c.superseded_by ? '' : `<div class="skill-toggles"><span class="meta">新对话自动带上：</span>${SISTERS.map(s =>
+        `<label class="check-row small"><input type="checkbox" data-mem-inject="${c.id}:${s.id}" ${c.injectFor.includes(s.id) ? 'checked' : ''}>${s.name}</label>`).join('')}</div>`}
+      ${chainHtml(c)}
     </div>
-    <button class="btn btn-ghost" data-mem-edit="${c.id}">编辑</button>
-    <button class="btn btn-ghost" data-mem-sync="${c.id}">同步</button>
-    <button class="btn btn-danger" data-mem-del="${c.id}">删</button></div>`).join('')
-    : '<div class="session-empty">还没有记忆卡。点「让 Takagi 整理记忆」把她记住的拉过来，或粘贴导入。</div>';
+    ${c.superseded_by ? '' : `<button class="btn btn-ghost" data-mem-edit="${c.id}">${isPinnedCard(c) ? '改版' : '编辑'}</button>
+    <button class="btn btn-ghost" data-mem-sync="${c.id}">同步</button>`}
+    ${(c.superseded_by || c.supersedes) ? '' : `<button class="btn btn-danger" data-mem-del="${c.id}">删</button>`}</div>`).join('')
+    : '<div class="session-empty">还没有记忆卡。点「让 Takagi 整理记忆」把她记住的拉过来，或粘贴导入；聊天里点气泡下面的「📌 钉选」也能把一句话钉成决定/事实。</div>';
   openModal(`<h2>🌸 记忆同步中心</h2>
     <div class="sub">老公在 Takagi 那里聊出的记忆，她的原生记忆只在她自己账号里，墨璃小凛看不到。
     这里把记忆做成卡片：一键「同步给姐妹」= 发消息请她们各自记进长期记忆；
-    勾了「新对话自动带上」的卡片，还会在每个新对话开头自动附上，双保险。</div>
+    勾了「新对话自动带上」的卡片，还会在每个新对话开头自动附上，双保险。
+    聊天里钉选的决定/事实也在这里，改版不覆盖旧版，旧版可查。</div>
     <div class="tabs">
       <button class="tab active" data-tab="memory">记忆同步</button>
+      <button class="tab" data-tab="tasks">任务卡</button>
       <button class="tab" data-tab="notes">共享笔记</button>
       <button class="tab" data-tab="skills">共享技能</button>
     </div>
     <div class="mem-toolbar">
-      ${['全部', ...MEMORY_CATS].map(cat =>
+      ${['全部', '钉选', ...MEMORY_CATS].map(cat =>
         `<button class="mini-btn ${memoryFilter === cat ? 'on' : ''}" data-mem-filter="${cat}">${cat}</button>`).join('')}
+      ${supersededCount ? `<button class="mini-btn ${memoryShowSuperseded ? 'on' : ''}" id="mem-show-old">
+        ${memoryShowSuperseded ? '隐藏旧版' : `显示旧版（${supersededCount}）`}</button>` : ''}
     </div>
     <div id="memory-body">${cardsHtml}</div>
     <div class="modal-actions wrap">
@@ -2377,12 +2593,15 @@ async function openMemoryPanel() {
       <button class="btn btn-ghost" id="mem-import">粘贴导入</button>
       <button class="btn btn-ghost" id="mem-new">＋ 新建卡片</button>
       <span class="grow"></span>
-      <button class="btn btn-primary" id="mem-sync-all" ${memoryCards.length ? '' : 'disabled'}>全部同步给姐妹</button>
+      <button class="btn btn-primary" id="mem-sync-all" ${activeCards.length ? '' : 'disabled'}>全部同步给姐妹</button>
       <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
     </div>`);
   document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => openSharedPanel(b.dataset.tab));
   document.querySelectorAll('[data-mem-filter]').forEach(b => b.onclick = () => {
     memoryFilter = b.dataset.memFilter; openMemoryPanel();
+  });
+  $('mem-show-old')?.addEventListener('click', () => {
+    memoryShowSuperseded = !memoryShowSuperseded; openMemoryPanel();
   });
   document.querySelectorAll('[data-mem-inject]').forEach(cb => cb.onchange = async () => {
     const [cardId, sisterId] = cb.dataset.memInject.split(':');
@@ -2398,7 +2617,8 @@ async function openMemoryPanel() {
     editMemoryCard(memoryCards.find(c => c.id === b.dataset.memEdit)));
   document.querySelectorAll('[data-mem-del]').forEach(b => b.onclick = async () => {
     if (!confirm('删除这张记忆卡？（姐妹已经记住的不会被收回）')) return;
-    await api('/api/memory/cards/' + b.dataset.memDel, { method: 'DELETE' });
+    const r = await api('/api/memory/cards/' + b.dataset.memDel, { method: 'DELETE' });
+    if (!r.ok) toast('这张卡在版本链里，旧版要留着可查，不能删');
     openMemoryPanel();
   });
   document.querySelectorAll('[data-mem-sync]').forEach(b => b.onclick = () =>
@@ -2406,27 +2626,92 @@ async function openMemoryPanel() {
   $('mem-new').onclick = () => editMemoryCard(null);
   $('mem-import').onclick = openMemoryImport;
   $('mem-harvest').onclick = harvestMemory;
-  $('mem-sync-all').onclick = () => syncMemory(memoryCards.map(c => c.id));
+  $('mem-sync-all').onclick = () =>
+    syncMemory(memoryCards.filter(c => !c.superseded_by).map(c => c.id));
 }
 function editMemoryCard(card) {
-  openModal(`<h2>${card ? '编辑记忆卡' : '新建记忆卡'}</h2>
-    <div class="notify-key-row">
+  const pinned = isPinnedCard(card);
+  openModal(`<h2>${pinned ? '改版钉选卡（生成新版，旧版保留）' : card ? '编辑记忆卡' : '新建记忆卡'}</h2>
+    ${pinned ? `<div class="sub">${PIN_KIND_LABEL[card.kind]} · 当前 v${card.version || 1}
+      ${pinnedSourceText(card) ? ' · ' + escapeHtml(pinnedSourceText(card)) : ''}
+      。保存后旧版标记为已被取代，在同步中心「显示旧版 / 查旧版」里可查。</div>` : ''}
+    <div class="notify-key-row wrap">
       <select id="mem-cat" class="mode-select">${MEMORY_CATS.map(cat =>
         `<option ${card?.category === cat ? 'selected' : ''}>${cat}</option>`).join('')}</select>
+      ${pinned ? `<select id="mem-kind" class="mode-select" title="钉选类型">
+        ${Object.entries(PIN_KIND_LABEL).map(([v, label]) =>
+          `<option value="${v}" ${card.kind === v ? 'selected' : ''}>${label}</option>`).join('')}</select>
+      <select id="mem-trust" class="mode-select" title="可信度">
+        ${Object.entries(TRUST_LABEL).map(([v, label]) =>
+          `<option value="${v}" ${card.trust === v ? 'selected' : ''}>可信度${label}</option>`).join('')}</select>` : ''}
       <input id="mem-title" class="modal-input" placeholder="标题，如：称呼与语气" value="${escapeHtml(card?.title || '')}">
     </div>
     <textarea id="mem-content" rows="6" placeholder="要让姐妹们记住的内容，一条卡片一件事…">${escapeHtml(card?.content || '')}</textarea>
     <div class="modal-actions"><button class="btn btn-ghost" id="mem-back">返回</button>
-    <button class="btn btn-primary" id="mem-save">保存</button></div>`);
+    <button class="btn btn-primary" id="mem-save">${pinned ? '保存为新版' : '保存'}</button></div>`);
   $('mem-back').onclick = openMemoryPanel;
   $('mem-save').onclick = async () => {
     const body = { category: $('mem-cat').value, title: $('mem-title').value,
       content: $('mem-content').value };
+    if (pinned) { body.kind = $('mem-kind').value; body.trust = $('mem-trust').value; }
     try {
-      if (card) await api('/api/memory/cards/' + card.id, { method: 'PUT', body: JSON.stringify(body) });
-      else await api('/api/memory/cards', { method: 'POST', body: JSON.stringify(body) });
-      toast('记忆卡已保存'); openMemoryPanel();
+      if (pinned) {
+        const { card: fresh } = await api(`/api/memory/cards/${card.id}/revise`,
+          { method: 'POST', body: JSON.stringify(body) });
+        toast(fresh.id === card.id ? '内容没变，没有生成新版'
+          : `已生成 v${fresh.version}，旧版保留可查`);
+      } else if (card) {
+        await api('/api/memory/cards/' + card.id, { method: 'PUT', body: JSON.stringify(body) });
+        toast('记忆卡已保存');
+      } else {
+        await api('/api/memory/cards', { method: 'POST', body: JSON.stringify(body) });
+        toast('记忆卡已保存');
+      }
+      openMemoryPanel();
     } catch (e) { toast('保存失败：' + e.message); }
+  };
+}
+// 气泡钉选: pin one message as decision/fact/open_question into the
+// memory sync center, with source (message/channel/speaker/time) kept.
+function openPinModal({ who, name, text, wrap, btn }) {
+  const channel = view === 'group' ? 'group' : view;
+  const where = channel === 'group' ? '群聊' : '与' + sister(channel).name + '单聊';
+  const ts = Number(wrap?.dataset.ts) || Date.now();
+  const messageId = wrap?.dataset.messageId || wrap?.dataset.clientMsgId ||
+    wrap?.dataset.turnId || null;
+  openModal(`<h2>📌 钉选这条消息</h2>
+    <div class="sub">钉成决定/事实/待定问题，进「共享 → 记忆同步」，
+    带来源（${where} · ${escapeHtml(name)} · ${fmtTime(ts)}），以后改版不覆盖旧版。</div>
+    <div class="notify-key-row wrap">
+      <select id="pin-kind" class="mode-select" title="钉选类型">
+        <option value="decision">📌 决定</option>
+        <option value="fact">📌 事实</option>
+        <option value="open_question">📌 待定问题</option>
+      </select>
+      <select id="pin-trust" class="mode-select" title="可信度">
+        <option value="high" ${who === 'me' ? 'selected' : ''}>可信度高</option>
+        <option value="medium" ${who !== 'me' ? 'selected' : ''}>可信度中</option>
+        <option value="low">可信度低</option>
+      </select>
+      <input id="pin-title" class="modal-input" placeholder="标题（可改）"
+        value="${escapeHtml(text.split('\n')[0].slice(0, 40))}">
+    </div>
+    <textarea id="pin-content" rows="6">${escapeHtml(text.slice(0, 4000))}</textarea>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
+    <button class="btn btn-primary" id="pin-save">钉选保存</button></div>`);
+  $('pin-save').onclick = async e => {
+    e.target.disabled = true;
+    try {
+      await api('/api/memory/pin', { method: 'POST', body: JSON.stringify({
+        kind: $('pin-kind').value, trust: $('pin-trust').value,
+        title: $('pin-title').value, content: $('pin-content').value,
+        pinnedFrom: { messageId, channel,
+          sessionId: channel === 'group' ? null : (currentSession[channel] || null),
+          speaker: who, speakerName: name, ts } }) });
+      if (btn) btn.textContent = '📌 已钉选';
+      closeModal();
+      toast('钉好啦，在「共享 → 记忆同步」里看');
+    } catch (err) { e.target.disabled = false; toast('钉选失败：' + err.message); }
   };
 }
 function openMemoryImport(prefill = '', source = '粘贴导入') {
@@ -2734,8 +3019,9 @@ async function openStatusBoard() {
         <button class="btn btn-ghost" data-board-go="${b.id}">去聊天</button></div>`).join('')}</div>
       <div class="side-section">近 14 天小筑发送量（姐妹回复条数）</div>
       <div class="usage-chart">${bars}</div>
-      <div class="meta">记忆卡 ${data.memoryCards} 张 · 收藏 ${data.favorites} 条 · 定时消息 ${data.scheduled} 条启用中</div>
+      <div class="meta">记忆卡 ${data.memoryCards} 张 · 未完成任务卡 ${data.openTasks ?? 0} 张 · 收藏 ${data.favorites} 条 · 定时消息 ${data.scheduled} 条启用中</div>
       <div class="modal-actions wrap">
+        <button class="btn btn-ghost" id="board-tasks">📋 任务卡</button>
         <button class="btn btn-ghost" id="board-favorites">☆ 收藏</button>
         <button class="btn btn-ghost" id="board-scheduled">⏰ 定时消息</button>
         <button class="btn btn-ghost" id="board-prompts">⚡ 快捷指令</button>
@@ -2744,6 +3030,7 @@ async function openStatusBoard() {
     document.querySelectorAll('[data-board-go]').forEach(b => b.onclick = () => {
       closeModal(); selectView(b.dataset.boardGo);
     });
+    $('board-tasks').onclick = openTasksPanel;
     $('board-favorites').onclick = openFavorites;
     $('board-scheduled').onclick = openScheduled;
     $('board-prompts').onclick = openPromptPicker;
