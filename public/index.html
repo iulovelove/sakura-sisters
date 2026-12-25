@@ -6,7 +6,18 @@
 <title>樱璃小筑 · Sakura Sisters</title>
 <link rel="icon" href="/favicon.svg?v=__BUILD__" type="image/svg+xml">
 <link rel="manifest" href="/manifest.webmanifest?v=__BUILD__">
-<meta name="theme-color" content="#5b6cff">
+<meta name="theme-color" id="theme-color" content="#5b6cff">
+<script>
+/* Theme before first paint: no white flash for dark-mode users, and
+   theme-color follows. app.js keeps html/body/meta in sync after. */
+try {
+  if (localStorage.getItem('sisters-theme') === 'dark') {
+    document.documentElement.classList.add('dark');
+    document.documentElement.style.colorScheme = 'dark';
+    document.getElementById('theme-color').content = '#0d0f16';
+  }
+} catch (e) {}
+</script>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -24,7 +35,8 @@
     <div class="skeleton-input"></div>
     <div class="skeleton-button"></div>
   </div>
-  <div class="skeleton-text">正在打开小筑…</div>
+  <div class="skeleton-text" id="boot-text">正在打开小筑…</div>
+  <button id="boot-retry" class="btn btn-primary hidden" type="button">重试连接</button>
 </div>
 <div id="login" class="login hidden">
   <div class="login-blob blob-a"></div>
@@ -52,6 +64,7 @@
       <span class="chip"><span class="avatar av-xiaolin chip-av">凛<img class="avatar-img" src="/avatars/xiaolin.jpg" alt="小凛" width="26" height="26" decoding="async" onerror="this.remove()"></span>小凛</span>
     </div>
     <form id="login-form" novalidate>
+    <input class="visually-hidden" type="text" name="username" autocomplete="username" value="sisters" tabindex="-1" aria-hidden="true">
     <label class="login-label" for="login-password">访问密码</label>
     <div class="password-wrap">
       <input id="login-password" name="password" type="password" placeholder="请输入访问密码" autocomplete="current-password" aria-describedby="login-help login-error">
@@ -144,7 +157,6 @@
             <option value="xiaolin">小凛主持</option>
           </select>
         </span>
-        <button id="relay-btn" class="relay-toggle hidden" aria-hidden="true" tabindex="-1"><span class="relay-track"></span>接力聊天</button>
         <button id="distill-btn" class="btn btn-ghost hidden" title="把群聊结论存进共享知识库">沉淀结论</button>
         <button id="head-search" class="head-icon-btn" title="全文搜索">⌕</button>
         <button id="head-export" class="head-icon-btn" title="导出当前对话">⬇</button>

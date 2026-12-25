@@ -19,6 +19,15 @@
     const t = String(token || '').toLowerCase();
     if (ALL_ALIASES.includes(t)) return 'all';
     for (const s of SISTERS) if (s.aliases.includes(t)) return s.id;
+    // English alias glued to following letters (@TakagiX / @moliabc):
+    // longest sister-alias prefix still routes, like Chinese @墨璃你好.
+    if (/^[a-z]+$/.test(t)) {
+      let best = null;
+      for (const s of SISTERS) for (const a of s.aliases)
+        if (/^[a-z]{4,}$/.test(a) && t.startsWith(a) &&
+            (!best || a.length > best.alias.length)) best = { id: s.id, alias: a };
+      if (best) return best.id;
+    }
     return null;
   }
 
@@ -28,7 +37,9 @@
   function parseMentions(text) {
     const found = new Set();
     let all = false;
-    const src = String(text || '');
+    // Quoted lines (> @Takagi …) are references, not routing instructions.
+    const src = String(text || '').split('\n')
+      .filter(l => !/^\s*>/.test(l)).join('\n');
     for (const m of src.matchAll(MENTION_RE)) {
       // Chinese tokens may run into following words (@墨璃你好): try longest
       // alias prefix first so the mention still routes.

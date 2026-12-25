@@ -75,10 +75,10 @@ const msgs = [
 ];
 assert.strictEqual(search.searchMessages(msgs, '圣诞').length, 5, 'all types by default');
 assert.deepStrictEqual(search.searchMessages(msgs, '圣诞', { type: 'image' })
-  .map(h => h.mediaTypes), [['image']]);
+  .map(h => h.mediaTypes), [['image', 'text']]);
 assert.strictEqual(search.searchMessages(msgs, '圣诞', { type: 'audio' }).length, 1);
-assert.strictEqual(search.searchMessages(msgs, '圣诞', { type: 'text' }).length, 1,
-  'pure-text filter excludes attachment messages');
+assert.strictEqual(search.searchMessages(msgs, '圣诞', { type: 'text' }).length, 5,
+  'text filter includes captioned attachment messages');
 assert.strictEqual(search.searchMessages(msgs, '圣诞', { type: 'file' }).length, 2,
   'file bucket covers document + video');
 assert.strictEqual(search.searchMessages(msgs, '报告.pdf', { type: 'file' }).length, 1,
@@ -90,13 +90,13 @@ assert(srv.includes("type === 'all' || type === 'text'"), 'title hits only for a
 assert(app.includes("data-filter-sister") && app.includes("data-filter-type"),
   'search filter chips');
 assert(app.includes('全部姐姐') && app.includes('纯文本'), 'filter labels');
-assert(app.includes('highlightMessage(q)'), 'jump-back highlight kept');
+assert(app.includes('highlightMessage(q,'), 'jump-back highlight kept');
 
 // ---- 3) favorites by person / type ----
 const extras = new ExtrasStore(fs.mkdtempSync(path.join(os.tmpdir(), 'sisters-fav-')));
 const f1 = extras.addFavorite({ sisterId: 'moli', name: '墨璃', text: '图片消息',
   mediaTypes: ['image', 'bogus'] });
-assert.deepStrictEqual(f1.mediaTypes, ['image'], 'media types sanitized');
+assert.deepStrictEqual(f1.mediaTypes, ['image', 'text'], 'media types sanitized, caption adds text');
 const f2 = extras.addFavorite({ sisterId: 'xiaolin', name: '小凛', text: '纯文字' });
 assert.deepStrictEqual(f2.mediaTypes, ['text'], 'no media = pure text');
 assert(app.includes('data-filter-fav-sister') && app.includes('data-filter-fav-type'),

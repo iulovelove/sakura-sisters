@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const net = require('net');
 const muse = require('./lib/muse');
 const mediaLib = require('./lib/media');
 const { sanitizeCookie } = require('./lib/cookie');
@@ -37,6 +38,117 @@ const SISTERS = [
   { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结' },
 ];
 
+// ---- audit hardening helpers ----
+// Atomic JSON persistence: write tmp + fsync + rename, previous version
+// kept as .bak. A corrupt data file is isolated to <file>.corrupt-<ts>
+// (never overwritten in place) so startup migration cannot destroy it.
+const blockedWrites = new Set();
+function atomicWriteFile(file, data) {
+  if (blockedWrites.has(file)) {
+    console.error('[data] refusing to overwrite un-isolatable corrupt file:', path.basename(file));
+    return false;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  try {
+    const fd = fs.openSync(tmp, 'w', 0o600);
+    try { fs.writeSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    if (fs.existsSync(file)) { try { fs.copyFileSync(file, file + '.bak'); } catch {} }
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch {}
+    return true;
+  } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
+}
+const isPlainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
+function isolateCorrupt(file) {
+  try {
+    const dest = file + '.corrupt-' + new Date().toISOString().replace(/[:.]/g, '-');
+    fs.renameSync(file, dest);
+    console.error('[data] corrupt file isolated:', path.basename(dest));
+  } catch { blockedWrites.add(file); console.error('[data] corrupt file could not be isolated:', path.basename(file)); }
+}
+// validate(parsed) returns the normalized value, or null when the shape
+// is wrong (missing/wrong-typed fields must never 500 later).
+function readDataJson(file, fallback, validate) {
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { return fallback; }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { isolateCorrupt(file); return fallback; }
+  const normalized = validate ? validate(parsed) : parsed;
+  if (normalized == null) { isolateCorrupt(file); return fallback; }
+  return normalized;
+}
+const sha256hex = v => crypto.createHash('sha256').update(String(v)).digest('hex');
+const cookieFingerprint = cookie => cookie ? sha256hex(cookie).slice(0, 16) : null;
+// Trusted local reverse proxy (loopback / private docker bridge): only
+// then may X-Forwarded-For / X-Forwarded-Proto be believed.
+function isTrustedProxy(req) {
+  const ip = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  return !!net.isIP(ip) && muse.isBlockedIp(ip);
+}
+function clientIp(req) {
+  const remote = req.socket?.remoteAddress || '?';
+  if (isTrustedProxy(req)) {
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (xff && xff.length <= 64 && net.isIP(xff.replace(/^::ffff:/, ''))) return xff;
+  }
+  return remote;
+}
+// Byte-length-safe constant-time compare (hash both sides first, so a
+// multi-byte password of equal char length cannot throw / 500).
+function passwordMatches(input) {
+  if (typeof input !== 'string') return false;
+  const a = crypto.createHash('sha256').update(Buffer.from(input, 'utf8')).digest();
+  const b = crypto.createHash('sha256').update(Buffer.from(PASSWORD, 'utf8')).digest();
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function cookieSecureAttr(req) {
+  if (process.env.COOKIE_SECURE === '1') return '; Secure';
+  if (process.env.COOKIE_SECURE === '0') return '';
+  const proto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if ((proto === 'https' && req && isTrustedProxy(req)) || req?.socket?.encrypted) return '; Secure';
+  return '';
+}
+// Media MIME normalization + exact inline whitelist: variants like
+// 'IMAGE/SVG+XML; charset=x' or 'image/svg+xml ' must not bypass, and
+// only known-safe types render inline (SVG never does).
+const INLINE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp',
+  'image/avif', 'image/bmp', 'video/mp4', 'video/webm', 'video/quicktime',
+  'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'audio/webm',
+  'application/pdf']);
+function normalizeMime(mime) {
+  const m = String(mime || '').split(';')[0].trim().toLowerCase();
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(m) ? m : 'application/octet-stream';
+}
+function withDeadline(promise, ms, makeError) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(makeError()), ms); timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+const validClaimId = v => typeof v === 'string' && v.length >= 1 && v.length <= 128 &&
+  /^[A-Za-z0-9._:-]+$/.test(v);
+function parseOptionsBlock(text) {
+  const m = /【选项】([\s\S]*?)【\/选项】/.exec(String(text || ''));
+  if (!m) return [];
+  return m[1].split(/\r?\n/).map(l => l.replace(/^\s*[-*•]\s*/, '').trim())
+    .filter(l => l && l.length <= 80).slice(0, 6);
+}
+// Half-sentence judgement for retry: trailing connective punctuation,
+// dangling option block, or a very short reply with no terminal mark.
+function looksIncompleteReply(text) {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  if (/【选项】/.test(t) && !/【\/选项】/.test(t)) return true;
+  if (/[,，、;；:：]$/.test(t)) return true;
+  if (t.length < 30 && !/[。！？…~」』）.!?】]$/.test(t)) return true;
+  return false;
+}
+// Last-resort guards: log, never crash the whole site on a stray rejection.
+process.on('uncaughtException', e => console.error('[uncaughtException]', e?.stack || e));
+process.on('unhandledRejection', e => console.error('[unhandledRejection]', e?.stack || e));
+
 function encrypt(plain) {
   const iv = crypto.randomBytes(12);
   const c = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
@@ -49,15 +161,21 @@ function decrypt(enc) {
   return Buffer.concat([d.update(Buffer.from(enc.ct, 'base64')), d.final()]).toString('utf8');
 }
 
-let store = { accounts: {} };
-try { store = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8')); } catch {}
+let store = readDataJson(STORE_FILE, { accounts: {} }, v => {
+  if (!isPlainObject(v)) return null;
+  if (v.accounts != null && !isPlainObject(v.accounts)) return null;
+  if (v.notify != null && !isPlainObject(v.notify)) return null;
+  v.accounts ||= {};
+  for (const [id, a] of Object.entries(v.accounts))
+    if (!isPlainObject(a)) v.accounts[id] = {};
+  return v;
+});
 function saveStore() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(STORE_FILE, JSON.stringify(store, null, 2), { mode: 0o600 });
+  try { atomicWriteFile(STORE_FILE, JSON.stringify(store, null, 2)); } catch {}
 }
 function getCookie(id) {
-  const a = store.accounts[id];
-  if (!a?.cookieEnc) return null;
+  const a = isPlainObject(store.accounts) ? store.accounts[id] : null;
+  if (!isPlainObject(a) || !isPlainObject(a.cookieEnc)) return null;
   try { return decrypt(a.cookieEnc); } catch { return null; }
 }
 
@@ -66,20 +184,37 @@ function getCookie(id) {
 // restarts don't log the user out. Logout revokes via a persisted denylist.
 const loginAttempts = new Map();
 const REVOKE_FILE = path.join(DATA_DIR, 'revoked-sessions.json');
-let revoked = {};
-try { revoked = JSON.parse(fs.readFileSync(REVOKE_FILE, 'utf8')); } catch {}
+let revoked = readDataJson(REVOKE_FILE, {}, v => {
+  if (!isPlainObject(v)) return null;
+  for (const [h, exp] of Object.entries(v)) if (!Number.isFinite(exp)) delete v[h];
+  return v;
+});
 function saveRevoked() {
   const now = Date.now();
   for (const [h, exp] of Object.entries(revoked)) if (exp <= now) delete revoked[h];
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(REVOKE_FILE, JSON.stringify(revoked), { mode: 0o600 });
-  } catch {}
+  try { atomicWriteFile(REVOKE_FILE, JSON.stringify(revoked)); } catch {}
 }
-function newSession(res) {
+function pruneLoginAttempts(now = Date.now()) {
+  for (const [ip, arr] of loginAttempts) {
+    const kept = arr.filter(t => now - t < 10 * 60e3);
+    if (kept.length) loginAttempts.set(ip, kept); else loginAttempts.delete(ip);
+  }
+}
+setInterval(() => pruneLoginAttempts(), 5 * 60e3).unref?.();
+function sessionCookieHeader(req, token, maxAge) {
+  return `sisters_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}` +
+    cookieSecureAttr(req);
+}
+function newSession(req, res) {
   const token = sessionLib.createToken(SECRET);
-  res.setHeader('set-cookie', `sisters_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${7 * 86400}` +
-    (process.env.COOKIE_SECURE === '1' ? '; Secure' : ''));
+  res.setHeader('set-cookie', sessionCookieHeader(req, token, 7 * 86400));
+}
+// Sliding renewal: <2 days left -> reissue a fresh 7-day token.
+function maybeRenewSession(req, res) {
+  const token = sessionToken(req);
+  const m = token && /^v1\.(\d{10,16})\./.exec(token);
+  if (m && Number(m[1]) - Date.now() < 2 * 86400e3 && !res.headersSent)
+    newSession(req, res);
 }
 function sessionToken(req) {
   const m = /(?:^|;\s*)sisters_session=([A-Za-z0-9._-]+)/.exec(req.headers.cookie || '');
@@ -98,22 +233,41 @@ const sessionsCacheSrv = new Map(); // id -> {at, promise}
 function listSessionsCached(id, ttlMs = 10000) {
   const hit = sessionsCacheSrv.get(id);
   if (hit && Date.now() - hit.at < ttlMs) return hit.promise;
-  const promise = withConn(id, c => muse.listSessions(c))
+  const promise = withConn(id, c => muse.listSessions(c), { retry: true })
     .catch(e => { sessionsCacheSrv.delete(id); throw e; });
   sessionsCacheSrv.set(id, { at: Date.now(), promise });
   return promise;
 }
 // ---- muse conn cache ----
-const conns = new Map(); const connPending = new Map();
+const conns = new Map(); const connPending = new Map(); // id -> {fp, promise}
+// Connection cache is bound to the cookie fingerprint: a deleted or
+// replaced cookie must never keep serving through the old connection.
+function dropConn(id) {
+  try { conns.get(id)?.close(); } catch {}
+  conns.delete(id);
+  sessionsCacheSrv.delete(id);
+  quotaCache.delete(id); // quotaCache is initialized before any call
+}
 async function getConn(id) {
-  const existing = conns.get(id);
-  if (existing && !existing.closed) return existing;
-  if (connPending.has(id)) return connPending.get(id); // dedupe concurrent connects
   const cookie = getCookie(id);
-  if (!cookie) throw new muse.NeedsAuth('尚未导入 Cookie');
-  const pending = muse.connectNoise(cookie).then(conn => { conns.set(id, conn); return conn; })
-    .finally(() => connPending.delete(id));
-  connPending.set(id, pending);
+  if (!cookie) { dropConn(id); throw new muse.NeedsAuth('尚未导入 Cookie'); }
+  const fp = cookieFingerprint(cookie);
+  const existing = conns.get(id);
+  if (existing && !existing.closed && existing.__cookieFp === fp) return existing;
+  if (existing) dropConn(id); // stale-cookie or dead conn
+  const pend = connPending.get(id);
+  if (pend && pend.fp === fp) return pend.promise; // dedupe concurrent connects
+  const pending = muse.connectNoise(cookie).then(conn => {
+    // Cookie changed/deleted while connecting: do not cache (or use) it.
+    if (cookieFingerprint(getCookie(id)) !== fp) {
+      try { conn.close(); } catch {}
+      return getConn(id);
+    }
+    conn.__cookieFp = fp;
+    conns.set(id, conn);
+    return conn;
+  }).finally(() => { if (connPending.get(id)?.promise === pending) connPending.delete(id); });
+  connPending.set(id, { fp, promise: pending });
   return pending;
 }
 // Warm all imported sisters' Noise conns in background so first send does
@@ -127,7 +281,9 @@ function isTransportError(conn, e) {
   return !!(conn?.closed || /Noise (连接|解密)|WebSocket|ECONNRESET|ECONNREFUSED|EPIPE|socket/i
     .test(String(e?.message || e || '')));
 }
-async function withConn(id, fn, { retry = true } = {}) {
+// Retry is opt-in and only for idempotent reads; approvals decisions and
+// new-session creation must never be replayed implicitly.
+async function withConn(id, fn, { retry = false } = {}) {
   const conn = await getConn(id);
   try { return await fn(conn); }
   catch (e) {
@@ -149,38 +305,83 @@ async function withConn(id, fn, { retry = true } = {}) {
 // /chat/subscribe stream (id 1), so their deltas would cross. Serialize
 // sends per sister; different sisters still run in parallel.
 const sendQueues = new Map(); // sisterId -> tail promise
+const queueDepth = new Map(); // sisterId -> queued+running count
+const MAX_QUEUE_PER_SISTER = Number(process.env.SISTERS_MAX_QUEUE || 8);
+const MAX_QUEUE_WAIT_MS = Number(process.env.SISTERS_MAX_QUEUE_WAIT_MS || 10 * 60e3);
 function enqueueSend(id, fn, signal) {
+  const depth = queueDepth.get(id) || 0;
+  if (depth >= MAX_QUEUE_PER_SISTER)
+    return Promise.reject(Object.assign(new Error('排队消息太多，请稍后再发'),
+      { code: 'QUEUE_FULL', status: 429, sent: false }));
+  queueDepth.set(id, depth + 1);
   const tail = sendQueues.get(id) || Promise.resolve();
+  let started = false, waitTimer = null, waitExpired = false;
   const guarded = () => {
+    if (waitExpired) throw Object.assign(new Error('排队等待超时，未发送'),
+      { code: 'QUEUE_TIMEOUT', status: 503, sent: false });
+    started = true;
+    if (waitTimer) clearTimeout(waitTimer);
     if (signal?.aborted) { // cancelled while queued: never deliver
       const e = new Error('已取消'); e.name = 'AbortError'; e.code = 'ABORTED'; e.sent = false;
       throw e;
     }
     return fn();
   };
-  const run = tail.then(guarded, guarded);
+  const run0 = tail.then(guarded, guarded);
+  const run = new Promise((resolve, reject) => {
+    waitTimer = setTimeout(() => {
+      if (!started) { waitExpired = true;
+        reject(Object.assign(new Error('排队等待超时，未发送'),
+          { code: 'QUEUE_TIMEOUT', status: 503, sent: false })); }
+    }, MAX_QUEUE_WAIT_MS);
+    waitTimer.unref?.();
+    run0.then(v => { clearTimeout(waitTimer); resolve(v); },
+      e => { clearTimeout(waitTimer); reject(e); });
+  });
   const stored = run.catch(() => {});
   sendQueues.set(id, stored);
-  stored.finally(() => { if (sendQueues.get(id) === stored) sendQueues.delete(id); });
+  stored.finally(() => {
+    if (sendQueues.get(id) === stored) sendQueues.delete(id);
+    const d = (queueDepth.get(id) || 1) - 1;
+    if (d > 0) queueDepth.set(id, d); else queueDepth.delete(id);
+  });
   return run;
 }
-function sendChatQueued(id, sessionId, text, opts) {
-  return enqueueSend(id, () => {
+function sendChatQueued(id, sessionId, text, opts = {}) {
+  let dispatched = false;
+  const inner = enqueueSend(id, () => {
+    dispatched = true;
     opts?.onDispatch?.(); // 真正开始派发（不再是排队中）
     return withConn(id, c => muse.sendChat(c, sessionId, text, opts), { retry: false });
   }, opts?.signal);
+  // A late success (after our deadline) still records the own-reply hash
+  // so the notify poller does not push it as a proactive message.
+  inner.then(reply => { try { recordOwnReply(reply); } catch {} }, () => {});
+  // Overall deadline starts now, so queue wait AND attachment upload
+  // count against it (the lib deadline only starts after upload).
+  const deadlineMs = opts.timeoutMs || 360000;
+  return withDeadline(inner, deadlineMs, () => Object.assign(
+    new Error('回复超时'), { code: 'REPLY_TIMEOUT', sent: dispatched }));
 }
 // SSE with heartbeat so nginx/proxies don't cut long relay rounds at 60s.
 const liveSse = new Set();
 function startSse(res) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store',
     connection: 'keep-alive', 'x-accel-buffering': 'no' });
-  const send = (event, data) => { try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch {} };
+  let closed = false;
+  const send = (event, data) => {
+    if (closed) return;
+    // Backpressure: drop intermediate deltas (cumulative text; the final
+    // result carries the full reply) instead of buffering unboundedly.
+    if (event === 'delta' && res.writableLength > 1024 * 1024) return;
+    try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch {}
+  };
   const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
   ping.unref?.();
   liveSse.add(res);
-  res.on('close', () => liveSse.delete(res));
-  return { send, stop: () => { clearInterval(ping); liveSse.delete(res); } };
+  const stop = () => { closed = true; clearInterval(ping); liveSse.delete(res); };
+  res.on('close', stop); // client disconnect clears the heartbeat too
+  return { send, stop };
 }
 // Idempotency + reattach: one group round / chat message id is processed
 // at most once. A client whose SSE dropped mid-reply (deploy restart,
@@ -190,28 +391,64 @@ function startSse(res) {
 const rounds = new Map(); // key -> {at, events:[], done, listeners:Set, meta}
 const ROUND_TTL = 24 * 3600e3;
 const ROUNDS_FILE = path.join(DATA_DIR, 'round-claims.json');
+const ROUNDS_MAX_BYTES = Number(process.env.SISTERS_ROUNDS_MAX_BYTES || 2 * 1024 * 1024);
+// Meta persists hashes + session ids only — never prompt/prefix plaintext.
+function sanitizeRoundMeta(meta) {
+  if (!isPlainObject(meta)) return null;
+  const perSister = {};
+  if (isPlainObject(meta.perSister))
+    for (const [k, v] of Object.entries(meta.perSister))
+      if (isPlainObject(v)) perSister[k] = { sessionId: v.sessionId || null,
+        stage: v.stage || '', needleHash: v.needleHash || null };
+  return { turnId: meta.turnId || null, createdAt: meta.createdAt || null,
+    contentHash: meta.contentHash || null,
+    sessionIds: isPlainObject(meta.sessionIds) ? meta.sessionIds : {}, perSister };
+}
 function saveRounds() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const obj = {};
-    for (const [k, r] of rounds) obj[k] = { at: r.at, done: r.done, events: r.events, meta: r.meta || null };
-    fs.writeFileSync(ROUNDS_FILE, JSON.stringify(obj), { mode: 0o600 });
+    const build = () => {
+      const obj = {};
+      for (const [k, r] of rounds) obj[k] = { at: r.at, done: r.done,
+        events: r.events, meta: sanitizeRoundMeta(r.meta) };
+      return JSON.stringify(obj);
+    };
+    let body = build();
+    // Byte cap: evict oldest finished rounds first, then oldest overall.
+    while (Buffer.byteLength(body) > ROUNDS_MAX_BYTES && rounds.size > 1) {
+      const entries = [...rounds.entries()].sort((a, b) => a[1].at - b[1].at);
+      const victim = entries.find(([, r]) => r.done) || entries[0];
+      rounds.delete(victim[0]);
+      body = build();
+    }
+    if (Buffer.byteLength(body) > ROUNDS_MAX_BYTES) {
+      // Single oversized round: drop delta events (result/done remain).
+      for (const r of rounds.values())
+        r.events = r.events.filter(e => e.event !== 'delta' && e.event !== 'status');
+      body = build();
+    }
+    atomicWriteFile(ROUNDS_FILE, body);
   } catch {}
 }
-try {
-  const saved = JSON.parse(fs.readFileSync(ROUNDS_FILE, 'utf8'));
-  for (const [k, r] of Object.entries(saved || {}))
-    if (r && Date.now() - r.at < ROUND_TTL)
+{
+  const saved = readDataJson(ROUNDS_FILE, {}, v => isPlainObject(v) ? v : null);
+  for (const [k, r] of Object.entries(saved))
+    if (isPlainObject(r) && Date.now() - r.at < ROUND_TTL)
       rounds.set(k, { at: r.at, events: Array.isArray(r.events) ? r.events : [],
-        done: !!r.done, listeners: new Set(), meta: r.meta || null, restored: true });
-} catch {}
-function claimRound(key) {
+        done: !!r.done, listeners: new Set(), meta: sanitizeRoundMeta(r.meta), restored: true });
+}
+function claimRound(key, contentHash) {
   if (!key) return { fresh: true, record: null };
   const now = Date.now();
   for (const [k, r] of rounds) if (now - r.at > ROUND_TTL) rounds.delete(k);
   const existing = rounds.get(key);
-  if (existing) return { fresh: false, record: existing };
-  const record = { at: now, events: [], done: false, listeners: new Set(), meta: null };
+  if (existing) {
+    // Same claim id but different content: never replay the wrong round.
+    const conflict = !!(contentHash && existing.meta?.contentHash &&
+      existing.meta.contentHash !== contentHash);
+    return { fresh: false, record: existing, conflict };
+  }
+  const record = { at: now, events: [], done: false, listeners: new Set(),
+    meta: contentHash ? { contentHash } : null };
   rounds.set(key, record);
   saveRounds(); // claim persisted BEFORE delivery: restart cannot resend
   return { fresh: true, record };
@@ -227,7 +464,17 @@ function recordingSend(record, send) {
         e.data.id === data.id && e.data.stage === data.stage);
       if (i >= 0) record.events.splice(i, 1);
     }
-    if (record.events.length < 500) record.events.push({ event, data });
+    // result/done/error are never squeezed out by the 500-event cap:
+    // evict oldest non-critical events to make room for them.
+    const critical = event === 'result' || event === 'done' || event === 'error';
+    if (record.events.length >= 500 && critical) {
+      for (let i = 0; i < record.events.length && record.events.length >= 500;) {
+        const ev = record.events[i].event;
+        if (ev === 'result' || ev === 'done' || ev === 'error') i++;
+        else record.events.splice(i, 1);
+      }
+    }
+    if (record.events.length < 500 || critical) record.events.push({ event, data });
     for (const fn of record.listeners) { try { fn(event, data); } catch {} }
     send(event, data);
   };
@@ -294,24 +541,18 @@ if (store.notify?.enabled == null) {
 // VAPID keys generated once, persisted in DATA_DIR (0600, private key never
 // logged/returned). Subscriptions likewise; dedupe by endpoint, prune 404/410.
 const VAPID_FILE = path.join(DATA_DIR, 'vapid-keys.json');
-let vapidKeys = null;
-try { vapidKeys = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8')); } catch {}
-if (!vapidKeys?.publicKey || !vapidKeys?.privateJwk) {
+let vapidKeys = readDataJson(VAPID_FILE, null, v =>
+  isPlainObject(v) && typeof v.publicKey === 'string' && isPlainObject(v.privateJwk) ? v : null);
+if (!vapidKeys) {
   vapidKeys = webpushLib.generateVapidKeys();
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(VAPID_FILE, JSON.stringify(vapidKeys), { mode: 0o600 });
-  } catch {}
+  try { atomicWriteFile(VAPID_FILE, JSON.stringify(vapidKeys)); } catch {}
 }
 const PUSH_SUBS_FILE = path.join(DATA_DIR, 'push-subscriptions.json');
-let pushSubs = [];
-try { pushSubs = JSON.parse(fs.readFileSync(PUSH_SUBS_FILE, 'utf8')); } catch {}
-if (!Array.isArray(pushSubs)) pushSubs = [];
+const MAX_PUSH_SUBS = Number(process.env.SISTERS_MAX_PUSH_SUBS || 20);
+let pushSubs = readDataJson(PUSH_SUBS_FILE, [], v => Array.isArray(v)
+  ? v.filter(x => isPlainObject(x) && typeof x.endpoint === 'string') : null);
 function savePushSubs() {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(PUSH_SUBS_FILE, JSON.stringify(pushSubs), { mode: 0o600 });
-  } catch {}
+  try { atomicWriteFile(PUSH_SUBS_FILE, JSON.stringify(pushSubs)); } catch {}
 }
 function webPushSettings() {
   const explicit = store.notify?.webPushEnabled;
@@ -319,34 +560,67 @@ function webPushSettings() {
     subscriptions: pushSubs.length, publicKey: vapidKeys.publicKey };
 }
 async function sendWebPushAll(payload) {
-  if (!pushSubs.length) return { sent: 0, pruned: 0 };
-  let sent = 0, pruned = 0;
-  const keep = [];
-  for (const sub of pushSubs) {
+  const snapshot = [...pushSubs];
+  if (!snapshot.length) return { sent: 0, pruned: 0 };
+  let sent = 0;
+  const dead = new Set();
+  for (const sub of snapshot) {
     try {
       const r = await webpushLib.sendPush(vapidKeys, sub, payload, { subject: SITE_URL });
-      if (r.status === 404 || r.status === 410) { pruned++; continue; }
+      // 404/410 gone, 401/403 VAPID/auth rejected: mark subscription dead.
+      if ([401, 403, 404, 410].includes(r.status)) { dead.add(sub.endpoint); continue; }
       if (r.ok) sent++;
-      keep.push(sub);
-    } catch { keep.push(sub); } // transient network error: keep subscription
+    } catch {} // transient network error: keep subscription
   }
-  if (pruned) { pushSubs = keep; savePushSubs(); }
-  return { sent, pruned };
+  if (dead.size) {
+    // Remove by endpoint from the CURRENT list so subscriptions added
+    // concurrently during the send are never overwritten/lost.
+    pushSubs = pushSubs.filter(x => !dead.has(x.endpoint));
+    savePushSubs();
+  }
+  return { sent, pruned: dead.size };
+}
+// Approval reminder for non-interactive paths (sync / scheduled): push
+// instead of an SSE approval card, throttled per sister.
+const approvalNotifiedAt = new Map();
+function notifyApprovalNeeded(sis) {
+  const now = Date.now();
+  if (now - (approvalNotifiedAt.get(sis.id) || 0) < 5 * 60e3) return;
+  approvalNotifiedAt.set(sis.id, now);
+  const title = `${sis.name} 有操作需要审批`;
+  const body = '打开樱璃小筑查看并处理审批';
+  const settings = notifySettings();
+  if (settings.enabled && settings.hasKey)
+    notifyLib.sendBark(barkKey().key, title, body, SITE_URL).catch(() => {});
+  if (settings.webPush.enabled && settings.webPush.subscriptions > 0)
+    sendWebPushAll({ title, body, icon: `/avatars/${sis.id}.jpg`,
+      badge: '/icon-192.png', tag: 'approval-' + sis.id, url: `/?sister=${sis.id}` }).catch(() => {});
 }
 const NOTIFY_STATE_FILE = path.join(DATA_DIR, 'notify-state.json');
-let notifyState = { seen: {}, lastPushAt: {}, pushLog: [], initialized: {}, sessionUpdated: {} };
-try { notifyState = { ...notifyState, ...JSON.parse(fs.readFileSync(NOTIFY_STATE_FILE, 'utf8')) }; } catch {}
+let notifyState = readDataJson(NOTIFY_STATE_FILE,
+  { seen: {}, lastPushAt: {}, pushLog: [], initialized: {}, sessionUpdated: {} }, v => {
+    if (!isPlainObject(v)) return null;
+    return { seen: isPlainObject(v.seen) ? v.seen : {},
+      lastPushAt: isPlainObject(v.lastPushAt) ? v.lastPushAt : {},
+      pushLog: Array.isArray(v.pushLog) ? v.pushLog : [],
+      initialized: isPlainObject(v.initialized) ? v.initialized : {},
+      sessionUpdated: isPlainObject(v.sessionUpdated) ? v.sessionUpdated : {} };
+  });
 const notifyDecider = notifyLib.createDecider(notifyState);
 function saveNotifyState() {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(NOTIFY_STATE_FILE, JSON.stringify(notifyState), { mode: 0o600 });
-  } catch {}
+  try { atomicWriteFile(NOTIFY_STATE_FILE, JSON.stringify(notifyState)); } catch {}
 }
 // Presence: browser heartbeats while the tab is visible; don't push for
 // messages the user is already looking at.
-let presenceAt = 0, presenceVisible = false;
-const tabPresent = () => presenceVisible && Date.now() - presenceAt < 90000;
+const presenceByDevice = new Map(); // deviceId -> {at, visible}
+function notePresence(deviceId, visible) {
+  const id = String(deviceId || 'default').slice(0, 128);
+  presenceByDevice.set(id, { at: Date.now(), visible: visible !== false });
+  const cutoff = Date.now() - 10 * 60e3;
+  for (const [k, v] of presenceByDevice) if (v.at < cutoff) presenceByDevice.delete(k);
+}
+const tabPresent = () => [...presenceByDevice.values()]
+  .some(v => v.visible && Date.now() - v.at < 90000);
 // Replies to sends from this app must not push: remember their text hashes.
 const ownReplyHashes = new Map(); // hash -> ts
 function recordOwnReply(text) {
@@ -359,10 +633,36 @@ function recordOwnReply(text) {
 }
 function isOwnReply(text) {
   const clean = sanitizeInternalMarkers(text || '');
-  return ownReplyHashes.has(notifyLib.textHash(clean)) ||
-    ownReplyHashes.has(notifyLib.textHash(clean.slice(0, 120)));
+  const cutoff = Date.now() - 3600e3; // TTL enforced at query time too
+  for (const h of [notifyLib.textHash(clean), notifyLib.textHash(clean.slice(0, 120))]) {
+    const ts = ownReplyHashes.get(h);
+    if (ts == null) continue;
+    if (ts < cutoff) { ownReplyHashes.delete(h); continue; }
+    return true;
+  }
+  return false;
 }
 let notifyPolling = false;
+const notifyRetryQueue = []; // {sisId, key, title, body, attempts, nextAt}
+const notifyCursor = new Map(); // sisterId -> scan offset (rotating window)
+async function deliverNotify(sis, title, body) {
+  const settings = notifySettings();
+  const barkOn = settings.enabled && settings.hasKey;
+  const pushOn = settings.webPush.enabled && settings.webPush.subscriptions > 0;
+  let ok = false;
+  if (barkOn) {
+    try { await notifyLib.sendBark(barkKey().key, title, body, SITE_URL); ok = true; }
+    catch (e) { console.error('bark push failed:', e.message); }
+  }
+  if (pushOn) {
+    try {
+      const r = await sendWebPushAll({ title, body, icon: `/avatars/${sis.id}.jpg`,
+        badge: '/icon-192.png', tag: 'sister-' + sis.id, url: `/?sister=${sis.id}` });
+      if (r.sent > 0) ok = true;
+    } catch (e) { console.error('web push failed:', e.message); }
+  }
+  return ok;
+}
 async function pollProactiveMessages() {
   const settings = notifySettings();
   const barkOn = settings.enabled && settings.hasKey;
@@ -370,42 +670,70 @@ async function pollProactiveMessages() {
   if ((!barkOn && !pushOn) || notifyPolling) return;
   notifyPolling = true;
   try {
-    const { key } = barkKey();
+    // Failed deliveries retry from the queue (seen is only committed
+    // after a successful send, so nothing is silently swallowed).
+    const now = Date.now();
+    for (let i = notifyRetryQueue.length - 1; i >= 0; i--) {
+      const item = notifyRetryQueue[i];
+      if (item.nextAt > now) continue;
+      const sis = SISTERS.find(x => x.id === item.sisId);
+      if (!sis || await deliverNotify(sis, item.title, item.body)) {
+        notifyDecider.markSeen(item.key);
+        notifyRetryQueue.splice(i, 1);
+      } else if (++item.attempts >= 5) {
+        notifyDecider.markSeen(item.key); // give up after 5, don't loop forever
+        notifyRetryQueue.splice(i, 1);
+      } else item.nextAt = now + Math.min(30 * 60e3, 60e3 * 2 ** item.attempts);
+    }
     for (const sis of SISTERS) {
       if (!getCookie(sis.id)) continue;
       let sessions;
       try { sessions = await listSessionsCached(sis.id); }
       catch { continue; }
       const baseline = !notifyState.initialized[sis.id];
-      for (const sess of sessions.filter(x => !x.archived).slice(0, 5)) {
+      // Wider scan with a rotating cursor: 20 sessions per poll, window
+      // advances so older sessions are eventually covered too.
+      const activeSessions = sessions.filter(x => !x.archived);
+      const WINDOW = 20;
+      let offset = notifyCursor.get(sis.id) || 0;
+      if (offset >= activeSessions.length) offset = 0;
+      const windowSessions = activeSessions.slice(offset, offset + WINDOW);
+      notifyCursor.set(sis.id,
+        offset + WINDOW >= activeSessions.length ? 0 : offset + WINDOW);
+      for (const sess of windowSessions) {
         const updKey = sis.id + ':' + sess.id;
         const upd = JSON.stringify(sess.updatedAt ?? null);
         if (!baseline && sess.updatedAt != null && notifyState.sessionUpdated[updKey] === upd) continue;
         let messages;
-        try { messages = await withConn(sis.id, c => muse.fetchHistory(c, sess.id, 10)); }
+        try { messages = await withConn(sis.id, c => muse.fetchHistory(c, sess.id, 20), { retry: true }); }
         catch { continue; }
-        notifyState.sessionUpdated[updKey] = upd;
         for (const msg of messages) {
           if (msg.role === 'user' || !msg.text) continue;
           const mkey = notifyLib.messageKey(sis.id, sess.id, msg);
           if (baseline) { notifyDecider.markSeen(mkey); continue; }
-          // Ignore stale messages surfacing late (history reshuffles).
           if (msg.ts && Date.now() - msg.ts > 30 * 60e3 && !notifyDecider.isSeen(mkey)) {
             notifyDecider.markSeen(mkey); continue;
           }
+          const prevLastPush = notifyState.lastPushAt[sis.id];
           const decision = notifyDecider.consider({ key: mkey, sisterId: sis.id,
             present: tabPresent(), ownReply: isOwnReply(msg.text) });
-          if (decision.push) {
-            const title = `${sis.name}发来消息`;
-            const body = notifyLib.snippet(sanitizeInternalMarkers(msg.text));
-            if (barkOn) await notifyLib.sendBark(key, title, body, SITE_URL)
-              .catch(e => console.error('bark push failed:', e.message));
-            if (pushOn) await sendWebPushAll({ title, body,
-              icon: `/avatars/${sis.id}.jpg`, badge: '/icon-192.png',
-              tag: 'sister-' + sis.id, url: `/?sister=${sis.id}` })
-              .catch(e => console.error('web push failed:', e.message));
+          if (!decision.push) continue;
+          const title = `${sis.name}发来消息`;
+          const body = notifyLib.snippet(sanitizeInternalMarkers(msg.text));
+          if (await deliverNotify(sis, title, body)) {
+            notifyDecider.markSeen(mkey); // commit seen only after success
+          } else {
+            // Roll back seen/rate marks and queue a retry.
+            delete notifyState.seen[mkey];
+            if (prevLastPush == null) delete notifyState.lastPushAt[sis.id];
+            else notifyState.lastPushAt[sis.id] = prevLastPush;
+            if (notifyRetryQueue.length < 50 &&
+                !notifyRetryQueue.some(x => x.key === mkey))
+              notifyRetryQueue.push({ sisId: sis.id, key: mkey, title, body,
+                attempts: 0, nextAt: Date.now() + 60e3 });
           }
         }
+        notifyState.sessionUpdated[updKey] = upd;
       }
       notifyState.initialized[sis.id] = true;
     }
@@ -419,6 +747,9 @@ if (NOTIFY_POLL_MS > 0) {
 }
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_MB || 100) * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = Number(process.env.MAX_UPLOAD_TOTAL_MB || 500) * 1024 * 1024;
+const uploadsTotalBytes = () => [...uploads.values()]
+  .reduce((n, u) => n + (Number(u.size) || 0), 0);
 const UPLOAD_TTL_MS = 24 * 3600e3; // long compose / overnight draft still sends
 const UPLOADS_FILE = path.join(DATA_DIR, 'uploads.json');
 const uploads = new Map(); // id -> {name,mime,size,file,createdAt}
@@ -426,30 +757,37 @@ const uploads = new Map(); // id -> {name,mime,size,file,createdAt}
 // pending attachment the user already uploaded ('附件已过期' on send).
 function saveUploads() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
     const obj = {};
     for (const [id, u] of uploads) obj[id] = { name: u.name, mime: u.mime, size: u.size, createdAt: u.createdAt };
-    fs.writeFileSync(UPLOADS_FILE, JSON.stringify(obj), { mode: 0o600 });
+    atomicWriteFile(UPLOADS_FILE, JSON.stringify(obj));
   } catch {}
 }
-try {
-  const saved = JSON.parse(fs.readFileSync(UPLOADS_FILE, 'utf8'));
-  for (const [id, u] of Object.entries(saved || {})) {
+{
+  const saved = readDataJson(UPLOADS_FILE, {}, v => isPlainObject(v) ? v : null);
+  for (const [id, u] of Object.entries(saved)) {
     const file = path.join(UPLOAD_DIR, id);
-    if (/^[0-9a-f-]{36}$/.test(id) && u && Date.now() - u.createdAt < UPLOAD_TTL_MS &&
+    if (/^[0-9a-f-]{36}$/.test(id) && isPlainObject(u) &&
+        Number.isFinite(u.createdAt) && Date.now() - u.createdAt < UPLOAD_TTL_MS &&
         fs.existsSync(file))
-      uploads.set(id, { name: u.name, mime: u.mime, size: u.size, file, createdAt: u.createdAt });
+      uploads.set(id, { name: String(u.name || 'file'), mime: String(u.mime || ''),
+        size: Number(u.size) || 0, file, createdAt: u.createdAt });
   }
-} catch {}
+}
 function cleanupUploads() {
   const cutoff = Date.now() - UPLOAD_TTL_MS;
   let changed = false;
-  for (const [id, u] of uploads) if (u.createdAt < cutoff) { fs.rmSync(u.file, { force: true }); uploads.delete(id); changed = true; }
+  for (const [id, u] of [...uploads]) {
+    try {
+      if (u.createdAt < cutoff) { fs.rmSync(u.file, { force: true }); uploads.delete(id); changed = true; }
+    } catch {} // one racing delete must not abort the whole sweep
+  }
   try {
     for (const f of fs.readdirSync(UPLOAD_DIR)) {
       if (uploads.has(f)) continue;
-      const fp = path.join(UPLOAD_DIR, f);
-      if (fs.statSync(fp).mtimeMs < cutoff) fs.rmSync(fp, { force: true });
+      try {
+        const fp = path.join(UPLOAD_DIR, f);
+        if (fs.statSync(fp).mtimeMs < cutoff) fs.rmSync(fp, { force: true });
+      } catch {} // file vanished mid-sweep (concurrent send/drop)
     }
   } catch {}
   if (changed) saveUploads();
@@ -474,70 +812,116 @@ function dropUploads(list) {
 // never full-volume on every send, and never rely on the client
 // remembering sentSkillKeys (reload/new device used to re-inject all).
 const INJECTED_FILE = path.join(DATA_DIR, 'injected-context.json');
-let injectedKeys = {};
-try { injectedKeys = JSON.parse(fs.readFileSync(INJECTED_FILE, 'utf8')) || {}; } catch {}
+let injectedKeys = readDataJson(INJECTED_FILE, {}, v => {
+  if (!isPlainObject(v)) return null;
+  for (const [k, at] of Object.entries(v)) if (!Number.isFinite(at)) delete v[k];
+  return v;
+});
 function saveInjected() {
   try {
     const cutoff = Date.now() - 90 * 86400e3;
     for (const [k, at] of Object.entries(injectedKeys)) if (at < cutoff) delete injectedKeys[k];
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(INJECTED_FILE, JSON.stringify(injectedKeys), { mode: 0o600 });
+    atomicWriteFile(INJECTED_FILE, JSON.stringify(injectedKeys));
   } catch {}
 }
-function contextFor(sisterId, body) {
+// Keys reserved by in-flight sends (built prefix, not yet dispatched):
+// concurrent sends don't double-inject; rollback releases the reservation.
+const pendingInjected = new Set();
+// Without an explicit session id the send lands in her real current
+// session, so the injection ledger must key on that session, not a
+// synthetic 'default' bucket shared across conversations.
+async function resolveSessionKey(sisterId, body) {
+  const explicit = body?.sessionKey || body?.sessionId || body?.sessionIds?.[sisterId];
+  if (explicit) return String(explicit);
+  try {
+    const sessions = await listSessionsCached(sisterId);
+    const current = sessions.find(x => !x.archived) || sessions[0];
+    if (current?.id) return String(current.id);
+  } catch {}
+  return 'default';
+}
+async function contextFor(sisterId, body) {
   const noteIds = Array.isArray(body?.noteIds) ? body.noteIds : [];
   const notes = noteIds.map(id => shared.getNote(id)).filter(Boolean);
-  const sent = new Set(Array.isArray(body?.sentSkillKeys) ? body.sentSkillKeys : []);
-  const sessionKey = body?.sessionKey || body?.sessionId ||
-    body?.sessionIds?.[sisterId] || 'default';
+  const sent = new Set();
+  // Client-supplied keys are only trusted when sister-scoped
+  // ('<sisterId>|<key>'); unscoped legacy keys could pollute another
+  // sister's ledger, so they are ignored (server ledger is authoritative).
+  for (const k of Array.isArray(body?.sentSkillKeys) ? body.sentSkillKeys : [])
+    if (typeof k === 'string' && k.startsWith(sisterId + '|'))
+      sent.add(k.slice(sisterId.length + 1));
+  const sessionKey = await resolveSessionKey(sisterId, body);
   for (const k of Object.keys(injectedKeys))
+    if (k.startsWith(sisterId + '|')) sent.add(k.slice(sisterId.length + 1));
+  for (const k of pendingInjected)
     if (k.startsWith(sisterId + '|')) sent.add(k.slice(sisterId.length + 1));
   const base = buildContextPrefix({ sisterId, skills: shared.listSkills(), notes,
     sentSkillKeys: sent, sessionKey });
-  // 记忆同步中心: auto-inject enabled memory cards once per session.
   const mem = buildMemoryPrefix({ sisterId, cards: memoryStore.list(),
     sentKeys: sent, sessionKey });
-  const newlySent = [...mem.newlySent, ...base.newlySent];
-  // 选项卡片约定（每姐妹每会话注入一次）：小筑看不到 Muse 原生选项
-  // 工具的文案（消息里只有 hatch_widget token），姐妹改用【选项】块，
-  // 前端渲染成可点按钮。老公 2026-12-25 明确要选项卡片。
+  const newlySentRaw = [...mem.newlySent, ...base.newlySent];
   const optKey = 'options-card-v1:' + sessionKey;
   let optPrefix = '';
   if (!sent.has(optKey)) {
     optPrefix = '[小筑选项约定]给老公选项时不用原生选项工具，回复末尾写：\n' +
       '【选项】\n- 文案一\n- 文案二\n【/选项】\n' +
       '文案即老公点选发回的原话，1-4 个；不用选项就不写。[/小筑选项约定]\n\n';
-    newlySent.push(optKey);
+    newlySentRaw.push(optKey);
   }
-  if (newlySent.length) {
-    for (const k of newlySent) injectedKeys[sisterId + '|' + k] = Date.now();
-    saveInjected(); // recorded before delivery: retry/restart cannot re-inject
-  }
-  return { prefix: optPrefix + mem.prefix + base.prefix, newlySent };
+  for (const k of newlySentRaw) pendingInjected.add(sisterId + '|' + k);
+  let settled = false;
+  return { prefix: optPrefix + mem.prefix + base.prefix,
+    // Sister-scoped keys go back to the client for its local mirror.
+    newlySent: newlySentRaw.map(k => sisterId + '|' + k),
+    // Ledger is written only once the message is actually dispatched;
+    // a failed/queued-cancelled send rolls back so the next send
+    // re-injects instead of silently losing the context.
+    commit() {
+      if (settled) return; settled = true;
+      for (const k of newlySentRaw) {
+        pendingInjected.delete(sisterId + '|' + k);
+        injectedKeys[sisterId + '|' + k] = Date.now();
+      }
+      if (newlySentRaw.length) saveInjected();
+    },
+    rollback() {
+      if (settled) return; settled = true;
+      for (const k of newlySentRaw) pendingInjected.delete(sisterId + '|' + k);
+    } };
 }
 const quotaCache = new Map();
 async function accountState(id) {
-  const a = store.accounts[id] || {};
+  const a = isPlainObject(store.accounts?.[id]) ? store.accounts[id] : {};
+  const cached = quotaCache.get(id);
+  const quotaAt = cached?.at || (a.checkedAt ? Date.parse(a.checkedAt) : null);
   const base = { id, hasCookie: !!a.cookieEnc, status: a.status || (a.cookieEnc ? 'unknown' : 'no-cookie'),
-    quota: quotaCache.get(id)?.quota || a.quota || null, checkedAt: a.checkedAt || null, error: a.error || null, avatarVersion: avatarVersion(id) };
+    quota: cached?.quota || a.quota || null, checkedAt: a.checkedAt || null, error: a.error || null,
+    quotaCheckedAt: quotaAt ? new Date(quotaAt).toISOString() : null,
+    quotaStale: !!(cached?.quota || a.quota) && (!quotaAt || Date.now() - quotaAt > 30 * 60e3),
+    avatarVersion: avatarVersion(id) };
   return base;
 }
 async function validateAccount(id, { withQuota = true } = {}) {
   const cookie = getCookie(id);
-  const a = store.accounts[id] ||= {};
+  const fp = cookieFingerprint(cookie);
+  if (!isPlainObject(store.accounts)) store.accounts = {};
+  const a = isPlainObject(store.accounts[id]) ? store.accounts[id] : (store.accounts[id] = {});
   if (!cookie) { a.status = 'no-cookie'; saveStore(); return accountState(id); }
+  let status, error = null, quota = null;
   try {
     await muse.authCheck(cookie);
-    a.status = 'ok'; a.error = null;
+    status = 'ok';
     refreshAvatars(cookie).catch(() => {});
-    if (withQuota) {
-      const q = await muse.fetchQuota(cookie).catch(() => null);
-      if (q) { a.quota = q; quotaCache.set(id, { quota: q, at: Date.now() }); }
-    }
+    if (withQuota) quota = await muse.fetchQuota(cookie).catch(() => null);
   } catch (e) {
-    a.status = e instanceof muse.NeedsAuth ? 'expired' : 'error';
-    a.error = e.message;
+    status = e instanceof muse.NeedsAuth ? 'expired' : 'error';
+    error = e.message;
   }
+  // Cookie replaced/deleted while validating: never write the old
+  // account's status/quota over the new one.
+  if (cookieFingerprint(getCookie(id)) !== fp) return accountState(id);
+  a.status = status; a.error = error;
+  if (quota) { a.quota = quota; quotaCache.set(id, { quota, at: Date.now() }); }
   a.checkedAt = new Date().toISOString();
   saveStore();
   return accountState(id);
@@ -571,11 +955,15 @@ async function refreshAvatars(cookie, { force = false } = {}) {
         const url = profiles[sis.name];
         if (!url) continue;
         try {
-          // Signed CDN URL: download server-side, never expose; no cookie to CDN.
-          const r = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000) });
-          if (!r.ok) continue;
-          const bytes = Buffer.from(await r.arrayBuffer());
-          if (bytes.length < 100 || bytes.length > 5 * 1024 * 1024 || !sniffImageMime(bytes)) continue;
+          // Signed CDN URL: download server-side, never expose; no cookie
+          // to CDN. https-only + SSRF private-IP validation + streamed
+          // 5MB cap come from fetchHttpMedia.
+          if (!/^https:\/\//i.test(String(url))) continue;
+          const got = await withDeadline(
+            muse.fetchHttpMedia(null, url, 5 * 1024 * 1024), 20000,
+            () => new Error('avatar fetch timeout'));
+          const bytes = got?.bytes;
+          if (!bytes || bytes.length < 100 || bytes.length > 5 * 1024 * 1024 || !sniffImageMime(bytes)) continue;
           fs.mkdirSync(AVATAR_DIR, { recursive: true });
           const tmp = avatarFile(sis.id) + '.tmp';
           fs.writeFileSync(tmp, bytes, { mode: 0o600 });
@@ -598,13 +986,27 @@ function json(res, code, obj) {
 }
 function readBody(req, limit = 1 << 20) {
   return new Promise((resolve, reject) => {
-    let size = 0; const chunks = [];
-    req.on('data', c => { size += c.length; if (size > limit) { reject(new Error('body too large')); req.destroy(); } else chunks.push(c); });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString()));
-    req.on('error', reject);
+    let size = 0; const chunks = []; let settled = false;
+    req.on('data', c => {
+      if (settled) return; // discard the rest; destroying the socket
+      // would also destroy the 413 response
+      size += c.length;
+      if (size > limit) {
+        settled = true;
+        reject(Object.assign(new Error('请求内容太大了'), { status: 413, code: 'BODY_TOO_LARGE' }));
+      } else chunks.push(c);
+    });
+    req.on('end', () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString()); } });
+    req.on('error', e => { if (!settled) { settled = true; reject(e); } });
   });
 }
-async function readJson(req, limit) { const t = await readBody(req, limit); return t ? JSON.parse(t) : {}; }
+async function readJson(req, limit) {
+  const t = await readBody(req, limit);
+  if (!t) return {};
+  try { return JSON.parse(t); }
+  catch { throw Object.assign(new Error('请求格式不对（JSON 解析失败）'),
+    { status: 400, code: 'BAD_JSON' }); }
+}
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.zip': 'application/zip',
@@ -625,12 +1027,17 @@ const BUILD = (() => {
 })();
 function serveStatic(req, res, urlPath, version) {
   const rel = urlPath === '/' ? 'index.html' : urlPath.slice(1);
-  const file = path.join(__dirname, 'public', rel);
-  if (!file.startsWith(path.join(__dirname, 'public')) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+  const publicDir = path.join(__dirname, 'public');
+  const file = path.join(publicDir, rel);
+  // Separator-aware containment: 'public-evil' must not pass as 'public'.
+  if (!(file === publicDir || file.startsWith(publicDir + path.sep)) ||
+      !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     res.writeHead(404); return res.end('not found');
   }
   const headers = { 'content-type': MIME[path.extname(file)] || 'application/octet-stream',
-    'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
+    'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
+    ...(path.extname(file).toLowerCase() === '.svg'
+      ? { 'content-security-policy': "sandbox; default-src 'none'" } : {}) };
   if (rel === 'index.html' || rel === 'sw.js' || rel === 'manifest.webmanifest') {
     // Shell entry points must always revalidate, or phones keep an old shell.
     headers['cache-control'] = 'no-cache, must-revalidate';
@@ -664,21 +1071,20 @@ const server = http.createServer(async (req, res) => {
       console.log(`[req] ${req.method} ${p} ${res.statusCode} ${ms}ms`);
   });
   try {
-    if (p === '/healthz') return json(res, 200, { ok: true,
-      uptimeSec: Math.round((Date.now() - bootAt) / 1000),
-      conns: [...conns.entries()].filter(([, c]) => !c.closed).map(([id]) => id),
-      liveSse: liveSse.size });
+    if (p === '/healthz') return json(res, 200, { ok: true }); // no internals
     if (p === '/api/login' && req.method === 'POST') {
-      const ip = req.socket.remoteAddress || '?';
+      pruneLoginAttempts();
+      const ip = clientIp(req); // per-client bucket behind local reverse proxy
       const now = Date.now();
       const att = (loginAttempts.get(ip) || []).filter(t => now - t < 10 * 60e3);
       if (att.length >= 10) return json(res, 429, { error: '尝试次数过多，10 分钟后再试' });
-      const { password } = await readJson(req);
-      const ok = typeof password === 'string' && password.length === PASSWORD.length &&
-        crypto.timingSafeEqual(Buffer.from(password), Buffer.from(PASSWORD));
-      if (!ok) { att.push(now); loginAttempts.set(ip, att); return json(res, 401, { error: '密码不对' }); }
+      const { password } = await readJson(req); // malformed JSON -> 400
+      if (!passwordMatches(password)) {
+        att.push(now); loginAttempts.set(ip, att);
+        return json(res, 401, { error: '密码不对' });
+      }
       loginAttempts.delete(ip);
-      newSession(res);
+      newSession(req, res);
       return json(res, 200, { ok: true });
     }
 
@@ -689,14 +1095,14 @@ const server = http.createServer(async (req, res) => {
         'access-control-allow-headers': 'content-type' };
       if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
       if (req.method !== 'POST') { res.writeHead(405, cors); return res.end(); }
-      const ip = req.socket.remoteAddress || '?';
+      pruneLoginAttempts();
+      const ip = clientIp(req);
       const now = Date.now();
       const att = (loginAttempts.get('ext:' + ip) || []).filter(t => now - t < 10 * 60e3);
       const reply = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...cors }); res.end(JSON.stringify(obj)); };
       if (att.length >= 10) return reply(429, { error: '尝试次数过多，10 分钟后再试' });
       let body; try { body = await readJson(req, 1 << 20); } catch { return reply(400, { error: '请求格式不对' }); }
-      const pw = typeof body.password === 'string' ? body.password : '';
-      const pwOk = pw.length === PASSWORD.length && crypto.timingSafeEqual(Buffer.from(pw), Buffer.from(PASSWORD));
+      const pwOk = passwordMatches(body.password);
       if (!pwOk) { att.push(now); loginAttempts.set('ext:' + ip, att); return reply(401, { error: '樱璃小筑密码不对' }); }
       const sister = SISTERS.find(x => x.id === body.sister);
       if (!sister) return reply(400, { error: '请选择要导入的姐姐' });
@@ -705,8 +1111,9 @@ const server = http.createServer(async (req, res) => {
         : body.cookie;
       const clean = sanitizeCookie(raw);
       if (!clean.ok) return reply(400, { error: clean.error });
+      if (!isPlainObject(store.accounts)) store.accounts = {};
       store.accounts[sister.id] = { cookieEnc: encrypt(clean.cookie), status: 'unknown', quota: null };
-      conns.get(sister.id)?.close(); conns.delete(sister.id);
+      dropConn(sister.id);
       saveStore();
       await refreshAvatars(clean.cookie, { force: true }).catch(() => false);
       const state = await validateAccount(sister.id);
@@ -718,9 +1125,11 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/logout' && req.method === 'POST') {
         const token = sessionToken(req);
         if (token) { revoked[sessionLib.tokenHash(token)] = Date.now() + sessionLib.TTL_MS; saveRevoked(); }
-        res.setHeader('set-cookie', 'sisters_session=; HttpOnly; Path=/; Max-Age=0');
+        // Clear with exactly the attributes it was set with.
+        res.setHeader('set-cookie', sessionCookieHeader(req, '', 0));
         return json(res, 200, { ok: true });
       }
+      maybeRenewSession(req, res); // sliding renewal (<2d left)
       if (p === '/api/state') {
         const accounts = [];
         for (const s of SISTERS) accounts.push({ ...s, ...(await accountState(s.id)) });
@@ -729,8 +1138,9 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/presence' && req.method === 'POST') {
         const body = await readJson(req).catch(() => ({}));
-        presenceAt = Date.now();
-        presenceVisible = body.visible !== false;
+        const deviceId = body.deviceId ||
+          sha256hex(clientIp(req) + '|' + (req.headers['user-agent'] || '')).slice(0, 16);
+        notePresence(deviceId, body.visible);
         return json(res, 200, { ok: true });
       }
       if (p === '/api/notify' && req.method === 'GET') return json(res, 200, notifySettings());
@@ -763,6 +1173,10 @@ const server = http.createServer(async (req, res) => {
         if (!sub) return json(res, 400, { error: '订阅信息不对' });
         pushSubs = pushSubs.filter(s => s.endpoint !== sub.endpoint);
         pushSubs.push({ ...sub, createdAt: Date.now() });
+        // Subscription cap: evict oldest beyond the limit.
+        if (pushSubs.length > MAX_PUSH_SUBS)
+          pushSubs = [...pushSubs].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+            .slice(-MAX_PUSH_SUBS);
         savePushSubs();
         store.notify ||= {};
         if (store.notify.webPushEnabled == null) store.notify.webPushEnabled = true;
@@ -791,9 +1205,22 @@ const server = http.createServer(async (req, res) => {
         fs.mkdirSync(UPLOAD_DIR, { recursive: true });
         const id = crypto.randomUUID();
         const file = path.join(UPLOAD_DIR, id);
+        const existingTotal = uploadsTotalBytes();
+        if (existingTotal >= MAX_UPLOAD_TOTAL_BYTES)
+          return json(res, 413, { error: '附件总容量已满，请先发送或删除旧附件', code: 'UPLOAD_QUOTA' });
         const size = await new Promise((resolve, reject) => {
           let n = 0; const ws = fs.createWriteStream(file, { mode: 0o600 });
-          req.on('data', c => { n += c.length; if (n > MAX_UPLOAD_BYTES) { ws.destroy(); fs.rmSync(file, { force: true }); reject(Object.assign(new Error(`文件超过 ${Math.round(MAX_UPLOAD_BYTES / 1048576)}MB 上限`), { code: 413 })); req.destroy(); } else ws.write(c); });
+          let rejected = false;
+          req.on('data', c => { if (rejected) return; n += c.length;
+            if (n > MAX_UPLOAD_BYTES || existingTotal + n > MAX_UPLOAD_TOTAL_BYTES) {
+              rejected = true;
+              ws.destroy(); fs.rmSync(file, { force: true });
+              reject(Object.assign(new Error(n > MAX_UPLOAD_BYTES
+                ? `文件超过 ${Math.round(MAX_UPLOAD_BYTES / 1048576)}MB 上限`
+                : '附件总容量已满，请先发送或删除旧附件'), { status: 413, code: 'UPLOAD_QUOTA' }));
+              // drain remaining bytes instead of destroying the socket,
+              // so the 413 response actually reaches the client
+            } else ws.write(c); });
           req.on('end', () => ws.end(() => resolve(n)));
           req.on('error', reject); ws.on('error', reject);
         });
@@ -858,15 +1285,18 @@ const server = http.createServer(async (req, res) => {
         if (!note) return json(res, 404, { error: '笔记不存在' });
         const text = rememberRequestText(note);
         const { send, stop } = startSse(res);
-        await Promise.all(SISTERS.map(async sis => {
-          if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
-          try {
-            const reply = await sendChatQueued(sis.id, null, text, {});
-            recordOwnReply(reply);
-            send('result', { id: sis.id, text: reply });
-          } catch (e) { send('result', { id: sis.id, error: e.message }); }
-        }));
-        send('done', {}); stop();
+        try {
+          await Promise.all(SISTERS.map(async sis => {
+            if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
+            try {
+              const reply = await sendChatQueued(sis.id, null, text,
+                { onApproval: () => notifyApprovalNeeded(sis) });
+              recordOwnReply(reply);
+              send('result', { id: sis.id, text: reply });
+            } catch (e) { send('result', { id: sis.id, error: e.message }); }
+          }));
+          send('done', {});
+        } finally { stop(); }
         return res.end();
       }
       const m = /^\/api\/accounts\/(takagi|moli|xiaolin)\/(cookie|validate|sessions|history|chat|new-session|media|approvals|avatar|export)$/.exec(p);
@@ -876,14 +1306,16 @@ const server = http.createServer(async (req, res) => {
           const { cookie } = await readJson(req);
           const clean = sanitizeCookie(cookie);
           if (!clean.ok) return json(res, 400, { error: clean.error });
+          if (!isPlainObject(store.accounts)) store.accounts = {};
           store.accounts[id] = { cookieEnc: encrypt(clean.cookie), status: 'unknown', quota: null };
-          conns.get(id)?.close(); conns.delete(id);
+          dropConn(id); // also clears quota/session caches for the old cookie
           saveStore();
           await refreshAvatars(clean.cookie, { force: true }).catch(() => false);
           return json(res, 200, await validateAccount(id));
         }
         if (action === 'cookie' && req.method === 'DELETE') {
-          delete store.accounts[id]; conns.get(id)?.close(); conns.delete(id); saveStore();
+          if (isPlainObject(store.accounts)) delete store.accounts[id];
+          dropConn(id); saveStore();
           return json(res, 200, await accountState(id));
         }
         if (action === 'avatar' && req.method === 'GET') {
@@ -900,7 +1332,8 @@ const server = http.createServer(async (req, res) => {
           if (!bytes?.length) { res.writeHead(404); return res.end('no avatar'); }
           res.writeHead(200, { 'content-type': sniffImageMime(bytes) || 'image/jpeg',
             'content-length': bytes.length, 'cache-control': 'private, max-age=3600',
-            'x-content-type-options': 'nosniff' });
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "sandbox; default-src 'none'" });
           return res.end(bytes);
         }
         if (action === 'validate' && req.method === 'POST') return json(res, 200, await validateAccount(id));
@@ -909,13 +1342,13 @@ const server = http.createServer(async (req, res) => {
         }
         if (action === 'new-session' && req.method === 'POST') {
           const { title } = await readJson(req).catch(() => ({}));
-          const sid = await withConn(id, c => muse.startSession(c, title || '樱璃小筑'));
+          const sid = await withConn(id, c => muse.startSession(c, title || '樱璃小筑'), { retry: false });
           return json(res, 200, { sessionId: sid });
         }
         if (action === 'history' && req.method === 'GET') {
           const sid = url.searchParams.get('session_id') || null;
           const afterSeq = Number(url.searchParams.get('after_seq'));
-          let messages = await withConn(id, c => muse.fetchHistory(c, sid, 40));
+          let messages = await withConn(id, c => muse.fetchHistory(c, sid, 40), { retry: true });
           const seqs = messages.map(m => m.seq).filter(Number.isFinite);
           const cursor = seqs.length ? Math.max(...seqs) : null;
           // Incremental sync: only messages past the client's cursor.
@@ -927,54 +1360,80 @@ const server = http.createServer(async (req, res) => {
           const daemonPath = url.searchParams.get('path');
           const httpUrl = url.searchParams.get('url');
           const wantName = url.searchParams.get('name') || 'file';
-          let got = null;
-          if (daemonPath) got = await withConn(id, c => muse.fetchDaemonFile(c, daemonPath));
-          else if (httpUrl) got = await muse.fetchHttpMedia(getCookie(id), httpUrl);
-          else return json(res, 400, { error: '缺少 path 或 url' });
+          const preview = !!url.searchParams.get('preview');
+          const maxBytes = preview ? 30 * 1024 * 1024 : 200 * 1024 * 1024;
+          const fetchPrimary = () => daemonPath
+            ? withConn(id, c => muse.fetchDaemonFile(c, daemonPath, maxBytes), { retry: true })
+            : muse.fetchHttpMedia(getCookie(id), httpUrl, maxBytes);
+          let got = null, primaryError = null;
+          if (!daemonPath && !httpUrl) return json(res, 400, { error: '缺少 path 或 url' });
+          const mediaDeadline = Date.now() + 60000; // total, incl. fallback
+          const mediaTimeout = () => Object.assign(new Error('媒体拉取超时'), { status: 504 });
+          try {
+            got = await withDeadline(fetchPrimary(),
+              Math.max(1, mediaDeadline - Date.now()), mediaTimeout);
+          } catch (e) { primaryError = e; }
+          // Fallback runs on throw as well as on empty results, inside
+          // the same overall deadline budget.
           if (!got?.bytes?.length) {
             const fallback = url.searchParams.get('fallback');
             if (fallback && /^https?:\/\//.test(fallback)) {
-              got = await muse.fetchHttpMedia(getCookie(id), fallback).catch(() => null);
+              try {
+                got = await withDeadline(
+                  muse.fetchHttpMedia(getCookie(id), fallback, maxBytes),
+                  Math.max(1, mediaDeadline - Date.now()), mediaTimeout);
+              } catch { got = null; }
             }
           }
-          if (!got?.bytes?.length) return json(res, 404, { error: '媒体不存在或拉取失败' });
-          const mime = got.mime || mediaLib.inferMime(wantName) || 'application/octet-stream';
-          if (url.searchParams.get('preview')) {
+          if (!got?.bytes?.length) {
+            if (primaryError && !url.searchParams.get('fallback')) throw primaryError;
+            return json(res, 404, { error: '媒体不存在或拉取失败' });
+          }
+          const mime = normalizeMime(got.mime || mediaLib.inferMime(wantName));
+          if (preview) {
             if (!docPreview) return json(res, 501, { error: '文档预览暂不可用，请下载查看' });
             if (got.bytes.length > 30 * 1024 * 1024)
               return json(res, 413, { error: '文件太大，下载后查看吧' });
             try {
-              const out = docPreview.extractDocumentText(got.bytes, wantName, mime);
+              const out = docPreview.extractDocumentText(got.bytes, wantName, mime,
+                { maxBytes: 30 * 1024 * 1024 });
               return json(res, 200, { ok: true, ...out });
             } catch (e) { return json(res, 422, { error: e.message || '这个文件预览不了，下载查看吧' }); }
           }
           const isSvg = mime === 'image/svg+xml' || /\.svg$/i.test(wantName);
-          const inline = (/^(image|video|audio)\//.test(mime) || mime === 'application/pdf') && !isSvg;
+          const inline = INLINE_MIMES.has(mime) && !isSvg;
           res.writeHead(200, { 'content-type': isSvg ? 'image/svg+xml' : mime,
             'content-length': got.bytes.length,
             'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff',
-            // F: SVG can carry script; served same-origin it must never run
-            // in the site origin. Force download disposition AND sandbox CSP
-            // (defense in depth if a client ignores disposition).
-            ...(isSvg ? { 'content-security-policy': "sandbox; default-src 'none'" } : {}),
+            // Every media response is sandboxed: SVG (or a mislabelled
+            // payload) must never run script in the site origin.
+            'content-security-policy': "sandbox; default-src 'none'",
             'content-disposition': `${inline && !url.searchParams.get('download') ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(wantName)}` });
           return res.end(got.bytes);
         }
         if (action === 'approvals' && req.method === 'GET') {
           if (!getCookie(id)) return json(res, 200, { approvals: [] });
-          const approvals = await withConn(id, c => muse.fetchApprovals(c)).catch(() => []);
-          return json(res, 200, { approvals });
+          try {
+            const approvals = await withConn(id, c => muse.fetchApprovals(c), { retry: true });
+            return json(res, 200, { approvals });
+          } catch (e) {
+            // Surface the failure; an empty array would mask it as
+            // 'nothing to approve'.
+            return json(res, e instanceof muse.NeedsAuth ? 409 : 502,
+              { error: '审批拉取失败：' + e.message,
+                code: e instanceof muse.NeedsAuth ? 'account_auth' : 'APPROVALS_FETCH_FAILED' });
+          }
         }
         if (action === 'approvals' && req.method === 'POST') {
           const { approvalId, decision, messageRevision, allowAlwaysScope } = await readJson(req);
-          const result = await withConn(id, c => muse.decideApproval(c, approvalId, decision, messageRevision, allowAlwaysScope));
+          const result = await withConn(id, c => muse.decideApproval(c, approvalId, decision, messageRevision, allowAlwaysScope), { retry: false });
           return json(res, 200, result);
         }
         if (action === 'export' && req.method === 'GET') {
           const sid = url.searchParams.get('session_id') || null;
           const fmt = url.searchParams.get('format') || 'md';
           const title = url.searchParams.get('title') || '对话';
-          const messages = await withConn(id, c => muse.fetchHistory(c, sid, 200));
+          const messages = await withConn(id, c => muse.fetchHistory(c, sid, 200), { retry: true });
           const sis = SISTERS.find(x => x.id === id);
           const stamp = new Date().toISOString().slice(0, 10);
           if (fmt === 'json') {
@@ -990,23 +1449,37 @@ const server = http.createServer(async (req, res) => {
         if (action === 'chat' && req.method === 'POST') {
           const body = await readJson(req);
           const text = String(body.text || '');
+          if (body.clientMsgId != null && !validClaimId(body.clientMsgId))
+            return json(res, 400, { error: '消息 id 不合法' });
           const atts = takeUploads(body.attachmentIds);
           if (!text.trim() && !atts.length) return json(res, 400, { error: '消息为空' });
-          const ctx = contextFor(id, { ...body, sessionId: body.sessionId });
+          const contentHash = sha256hex(text.trim() + '|' +
+            (Array.isArray(body.attachmentIds) ? body.attachmentIds.join(',') : ''));
           const sse0 = startSse(res);
-          const claim = claimRound(body.clientMsgId && `chat:${id}:${body.clientMsgId}`);
+          const claim = claimRound(body.clientMsgId && `chat:${id}:${body.clientMsgId}`, contentHash);
           if (!claim.fresh) { // reattach: replay, never double-send
             dropUploads(atts);
-            await replayRound(claim.record, sse0.send);
-            sse0.stop(); return res.end();
+            try {
+              if (claim.conflict)
+                sse0.send('error', { error: '这条消息 id 已用于另一条消息，请重新发送',
+                  code: 'CLAIM_CONFLICT' });
+              else await replayRound(claim.record, sse0.send);
+            } finally { sse0.stop(); }
+            return res.end();
           }
           routerGuard.humanSpoke(); // 真人发言：取消排队中的群聊自动续聊
+          const ctx = await contextFor(id, { ...body, sessionId: body.sessionId });
           const { send, finish } = recordingSend(claim.record, sse0.send);
-          const stop = () => { finish(); sse0.stop(); };
           let incomplete = false, replyOptions = [];
+          let dispatched = false, finished = false;
+          const ac = new AbortController();
+          // Client disconnect cancels a still-queued send (never a
+          // dispatched one, which reattach/replay handles instead).
+          res.on('close', () => { if (!dispatched && !finished) ac.abort(); });
           try {
             const reply = await sendChatQueued(id, body.sessionId || null, ctx.prefix + text.trim(), {
-              attachments: atts, timeoutMs: 360000,
+              attachments: atts, timeoutMs: 360000, signal: ac.signal,
+              onDispatch: () => { dispatched = true; },
               onStatus: st => send('status', { state: st }),
               onDelta: t => send('delta', { text: t }),
               onMedia: mItem => send('media', { media: mItem }),
@@ -1018,43 +1491,67 @@ const server = http.createServer(async (req, res) => {
               finalReply = '（还在处理中，成果还没完整返回）';
               incomplete = true; replaced = true;
             }
+            ctx.commit(); // delivered: ledger commit after dispatch success
             recordOwnReply(finalReply);
             extras.recordUsage(id, finalReply.length);
             send('done', { text: finalReply, incomplete, replaced, options: replyOptions, clientMsgId: body.clientMsgId || null,
               sentSkillKeys: ctx.newlySent });
-          } catch (e) { send('error', { error: e.message, code: e.code }); }
-          finally { dropUploads(atts); stop(); }
+          } catch (e) {
+            if (e.sent) ctx.commit(); else ctx.rollback(); // undelivered: re-inject next time
+            send('error', { error: e.message, code: e.code });
+          } finally { finished = true; dropUploads(atts); finish(); sse0.stop(); }
           return res.end();
         }
       }
       if ((p === '/api/broadcast' || p === '/api/group') && req.method === 'POST') {
         const body = await readJson(req);
         const text = String(body.text || '');
+        if ((body.roundId != null && !validClaimId(body.roundId)) ||
+            (body.turnId != null && !validClaimId(body.turnId)))
+          return json(res, 400, { error: '消息 id 不合法' });
         const atts = takeUploads(body.attachmentIds);
         if (!text.trim() && !atts.length) { dropUploads(atts); return json(res, 400, { error: '消息为空' }); }
+        const contentHash = sha256hex(text.trim() + '|' +
+          (Array.isArray(body.attachmentIds) ? body.attachmentIds.join(',') : '') +
+          '|' + JSON.stringify(body.targets || null) + '|' + (body.mode || ''));
         const sse0 = startSse(res);
-        const claim = claimRound(body.roundId && `group:${body.roundId}`);
+        const claim = claimRound(body.roundId && `group:${body.roundId}`, contentHash);
         if (!claim.fresh) {
           dropUploads(atts);
-          await replayRound(claim.record, sse0.send);
-          sse0.stop(); return res.end();
+          try {
+            if (claim.conflict)
+              sse0.send('error', { error: '这条消息 id 已用于另一条消息，请重新发送',
+                code: 'CLAIM_CONFLICT' });
+            else await replayRound(claim.record, sse0.send);
+          } finally { sse0.stop(); }
+          return res.end();
         }
         const { send, finish } = recordingSend(claim.record, sse0.send);
-        const stop = () => { finish(); sse0.stop(); };
+        // Client disconnect cancels sends still queued (not dispatched).
+        let clientGone = false;
+        const queuedAborters = new Set();
+        res.on('close', () => {
+          clientGone = true;
+          for (const ac of queuedAborters) { try { ac.abort(); } catch {} }
+        });
         // 真人发言：取消上一轮排队中的自动续聊；本轮续聊带新 generation。
         const { generation: roundGeneration } = routerGuard.humanSpoke();
         const roundKey = body.roundId || body.turnId || crypto.randomUUID();
         const sentSkillKeys = {};
         const turnId = body.turnId || body.roundId || null;
-        if (claim.record) claim.record.meta = { turnId, createdAt: Date.now(), text: text.trim(),
-          sessionIds: body.sessionIds || {}, perSister: {} };
+        if (claim.record) claim.record.meta = { turnId, createdAt: Date.now(),
+          contentHash, sessionIds: body.sessionIds || {}, perSister: {} };
         // Modes: parallel （同时回） / relay （接力） / review （评审流） /
         // commander （指挥官）. @mention targets still apply; review and
         // commander need all three, otherwise degrade to relay among targets.
         let mode = groupModes.sanitizeMode(body);
         const targetIds = mentionLib.sanitizeTargets(body.targets);
         const targetSisters = targetIds ? SISTERS.filter(s => targetIds.includes(s.id)) : SISTERS;
-        if ((mode === 'review' || mode === 'commander') && targetSisters.length < 3) mode = 'relay';
+        if ((mode === 'review' || mode === 'commander') && targetSisters.length < 3) {
+          send('phase', { mode: 'relay',
+            text: `${mode === 'review' ? '评审流' : '指挥官'}需要三位姐姐都在，@ 的人数不够，先降级为接力啦` });
+          mode = 'relay';
+        }
         const lead = groupModes.pickLead(targetSisters, body.leadId);
         const workers = targetSisters.filter(s => s.id !== lead?.id);
         const priorReplies = []; // {name, text} this round, relay only
@@ -1092,23 +1589,36 @@ const server = http.createServer(async (req, res) => {
             send('result', { id: sis.id, stage, error: '尚未导入 Cookie' });
             return null;
           }
-          const ctx = contextFor(sis.id, body); // sessionKey = her actual session id
+          const ctx = await contextFor(sis.id, body); // sessionKey = her actual session id
           sentSkillKeys[sis.id] = [...(sentSkillKeys[sis.id] || []), ...ctx.newlySent];
           send('status', { id: sis.id, stage, state: 'thinking', turnId });
           if (claim.record?.meta) {
-            claim.record.meta.perSister[sis.id + ':' + stage] =
-              { sessionId: body.sessionIds?.[sis.id] || null, prompt: ctx.prefix + promptText, stage };
+            // Hash only: retry matches history by needle hash, the
+            // prompt/prefix plaintext never touches disk.
+            claim.record.meta.perSister[sis.id + ':' + stage] = {
+              sessionId: body.sessionIds?.[sis.id] || null, stage,
+              needleHash: sha256hex(muse.turnNeedle(ctx.prefix + promptText)) };
             saveRounds();
           }
           let incomplete = false, replyOptions = [];
-          // 自动续聊排队期间可被老公新发言取消；真正派发后注销，不再取消。
-          const ac = guard.trigger === 'auto' ? new AbortController() : null;
-          const unregister = ac ? routerGuard.registerPending(decision.key, ac) : null;
+          let dispatched = false;
+          // 排队期间可被老公新发言（自动续聊）或客户端断开取消；
+          // 真正派发后注销，不再取消。
+          const ac = new AbortController();
+          queuedAborters.add(ac);
+          if (clientGone) ac.abort();
+          const unregister = guard.trigger === 'auto'
+            ? routerGuard.registerPending(decision.key, ac) : null;
           try {
             const reply = await sendChatQueued(sis.id, body.sessionIds?.[sis.id] || null, ctx.prefix + promptText, {
-              attachments: atts, timeoutMs: 360000,
-              signal: ac?.signal,
-              onDispatch: () => { unregister?.(); if (ac) routerGuard.noteAutoDispatch(sis.id); },
+              // Summary/review stages work from sisters' replies; do not
+              // re-upload 老公's attachments for them.
+              attachments: (stage === 'summary' || stage === 'review') ? [] : atts,
+              timeoutMs: 360000,
+              signal: ac.signal,
+              onDispatch: () => { dispatched = true; queuedAborters.delete(ac);
+                unregister?.();
+                if (guard.trigger === 'auto') routerGuard.noteAutoDispatch(sis.id); },
               onStatus: st => send('status', { id: sis.id, stage, state: st, turnId }),
               onDelta: t => send('delta', { id: sis.id, stage, text: t, turnId }),
               onMedia: mItem => send('media', { id: sis.id, stage, media: mItem, turnId }),
@@ -1126,6 +1636,7 @@ const server = http.createServer(async (req, res) => {
                 guard.results || [], stage === 'review' ? 'review' : guard.kind === 'relay' ? 'relay' : 'summary');
               if (guarded.replaced) { finalReply = guarded.text; replaced = true; }
             }
+            ctx.commit();
             incompleteByKey[sis.id + ':' + stage] = incomplete;
             send('status', { id: sis.id, stage, state: incomplete ? 'incomplete' : 'replied', turnId });
             recordOwnReply(finalReply);
@@ -1134,7 +1645,8 @@ const server = http.createServer(async (req, res) => {
               options: replyOptions, turnId });
             return sanitizeInternalMarkers(finalReply);
           } catch (e) {
-            if (e.code === 'ABORTED' && !e.sent) { // 排队中被老公新发言取消，未送达
+            if (e.sent) ctx.commit(); else ctx.rollback();
+            if (e.code === 'ABORTED' && !e.sent) { // 排队中被取消，未送达
               send('status', { id: sis.id, stage, state: 'error', turnId });
               send('result', { id: sis.id, stage, turnId, code: 'AUTO_CANCELLED',
                 error: '老公发了新消息，这条自动续聊已取消' });
@@ -1146,7 +1658,7 @@ const server = http.createServer(async (req, res) => {
               error: timeout ? `${sis.name} 回复超时（消息已发送，不会重复发送；可单独重试查历史补全）` : e.message,
               code: e.code, sent: !!e.sent, retryable: timeout });
             return null;
-          } finally { unregister?.(); }
+          } finally { queuedAborters.delete(ac); unregister?.(); }
         };
         try {
           if (mode === 'parallel') {
@@ -1199,8 +1711,10 @@ const server = http.createServer(async (req, res) => {
                 planText: plan, results,
                 sourceSisterIds: workers.map(w => w.id) });
           }
-        } finally { dropUploads(atts); }
-        send('done', { sentSkillKeys, mode, turnId, targets: targetSisters.map(s => s.id) }); stop();
+          send('done', { sentSkillKeys, mode, turnId, targets: targetSisters.map(s => s.id) });
+        } catch (e) {
+          send('error', { error: e.message, code: e.code });
+        } finally { dropUploads(atts); finish(); sse0.stop(); }
         return res.end();
       }
 
@@ -1210,19 +1724,42 @@ const server = http.createServer(async (req, res) => {
         const sis = SISTERS.find(x => x.id === body.sisterId);
         if (!sis) return json(res, 400, { error: '请选择姐姐' });
         if (!getCookie(sis.id)) return json(res, 409, { error: sis.name + ' 尚未导入 Cookie', code: 'account_auth' });
+        if (body.turnId != null && !validClaimId(body.turnId))
+          return json(res, 400, { error: '消息 id 不合法' });
         const record = body.turnId ? rounds.get('group:' + body.turnId) : null;
         const meta = record?.meta?.perSister?.[sis.id + ':' + (body.stage || '')]
           || record?.meta?.perSister?.[sis.id + ':'];
         const sessionId = meta?.sessionId || body.sessionId || null;
-        const prompt = meta?.prompt || body.prompt || '';
-        const reply = await withConn(sis.id, c =>
-          muse.tryHistoryReply(c, sessionId, prompt, { afterTs: record?.meta?.createdAt || 0 })).catch(() => null);
-        if (reply && !muse.isToolTitleText(reply)) {
+        const afterTs = record?.meta?.createdAt || 0;
+        let turn = null;
+        try {
+          turn = await withConn(sis.id, async c => {
+            if (body.prompt) // client still holds the prompt text
+              return muse.tryHistoryTurn(c, sessionId, body.prompt, { afterTs });
+            if (!meta?.needleHash) return null;
+            // Meta stores only the needle hash: find the matching user
+            // message in history by hashing each candidate's needle.
+            const msgs = await muse.fetchHistory(c, sessionId, 30);
+            let matched = null;
+            for (const m of msgs) {
+              if (m.role !== 'user' || !m.text) continue;
+              if (afterTs && m.ts && m.ts < afterTs - 120000) continue;
+              if (sha256hex(muse.turnNeedle(m.text)) === meta.needleHash) matched = m;
+            }
+            return matched ? muse.findTurnInHistory(msgs, matched.text, { afterTs }) : null;
+          }, { retry: true });
+        } catch { turn = null; }
+        const reply = turn?.text || '';
+        if (turn && (reply || turn.media?.length) && !muse.isToolTitleText(reply)) {
           recordOwnReply(reply);
           return json(res, 200, { ok: true, found: true, id: sis.id, stage: body.stage || '',
-            text: reply, turnId: body.turnId || null });
+            text: reply, media: turn.media || [],
+            options: parseOptionsBlock(reply),
+            incomplete: looksIncompleteReply(reply),
+            turnId: body.turnId || null });
         }
         return json(res, 200, { ok: true, found: false, id: sis.id, stage: body.stage || '',
+          media: [], options: [], incomplete: true,
           turnId: body.turnId || null,
           message: sis.name + ' 还没回复（原消息已发送，没有重复发送），稍后再点重试查一次' });
       }
@@ -1233,39 +1770,25 @@ const server = http.createServer(async (req, res) => {
         const only = url.searchParams.get('sister');
         const typeParam = url.searchParams.get('type') || 'all';
         const type = searchLib.SEARCH_TYPES.includes(typeParam) ? typeParam : 'all';
-        const active = SISTERS.filter(sis => (!only || only === sis.id) && getCookie(sis.id));
-        // Session lists in parallel; scan round-robin across sisters and
-        // merge with per-sister quota so one sister cannot crowd out others.
-        const lists = await Promise.all(active.map(async sis => {
-          try { return (await listSessionsCached(sis.id)).slice(0, 60); }
-          catch { return []; }
-        }));
-        const perSister = active.map(() => []);
-        let scannedSessions = 0;
-        for (const { sisterIndex, item: sess } of searchLib.roundRobin(lists)) {
-          const sis = active[sisterIndex];
-          scannedSessions++;
-          if ((type === 'all' || type === 'text') && searchLib.titleMatches(sess.title, q))
-            perSister[sisterIndex].push({ sisterId: sis.id, sisterName: sis.name, sessionId: sess.id,
-              title: sess.title, role: 'title', mediaTypes: ['text'],
-              snippet: '对话标题：' + sess.title, ts: sess.updatedAt || null });
-          let messages = historyCacheGet(sis.id, sess);
-          if (!messages) {
-            try { messages = await withConn(sis.id, c => muse.fetchHistory(c, sess.id, 60)); }
-            catch { continue; }
-            historyCacheSet(sis.id, sess, messages);
-          }
-          for (const hit of searchLib.searchMessages(
-            messages.map(mm => ({ ...mm, text: sanitizeInternalMarkers(mm.text) })), q, { type }))
-            perSister[sisterIndex].push({ sisterId: sis.id, sisterName: sis.name, sessionId: sess.id,
-              title: sess.title, ...hit });
+        // Identical in-flight queries coalesce onto one scan; the scan
+        // stops at a total deadline or when every waiter disconnected.
+        const coalesceKey = q + '|' + type + '|' + (only || 'all');
+        let job = searchInflight.get(coalesceKey);
+        if (!job) {
+          job = { waiters: 0, cancelled: false, promise: null };
+          job.promise = runSearch(q, type, only, job)
+            .finally(() => { if (searchInflight.get(coalesceKey) === job) searchInflight.delete(coalesceKey); });
+          searchInflight.set(coalesceKey, job);
         }
-        const results = searchLib.fairMerge(perSister, 80);
-        return json(res, 200, { q, type, sister: only || 'all', results, scannedSessions,
-          scannedSisters: active.length,
-          perSisterCounts: Object.fromEntries(active.map((sis, i) =>
-            [sis.id, results.filter(r => r.sisterId === sis.id).length])),
-          scope: '每位姐姐最近 60 个对话、每对话最近 60 条，结果按姐姐公平配额' });
+        job.waiters++;
+        let gone = false;
+        const onClose = () => { gone = true; if (--job.waiters <= 0) job.cancelled = true; };
+        res.on('close', onClose);
+        try {
+          const result = await job.promise;
+          if (!gone && !res.writableEnded) return json(res, 200, result);
+          return;
+        } finally { res.off?.('close', onClose); }
       }
       // ---- 记忆同步中心 (incl. 气泡钉选 + 版本链) ----
       if (p === '/api/memory' && req.method === 'GET')
@@ -1323,16 +1846,19 @@ const server = http.createServer(async (req, res) => {
           !Array.isArray(body.targets) || body.targets.includes(sis.id));
         const text = memorySyncText(cards);
         const { send, stop } = startSse(res);
-        await Promise.all(targets.map(async sis => {
-          if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
-          try {
-            const reply = await sendChatQueued(sis.id, null, text, {});
-            recordOwnReply(reply);
-            memoryStore.markSynced(cards.map(c => c.id), sis.id);
-            send('result', { id: sis.id, text: reply });
-          } catch (e) { send('result', { id: sis.id, error: e.message }); }
-        }));
-        send('done', { cards: memoryStore.list({ includeSuperseded: true }) }); stop();
+        try {
+          await Promise.all(targets.map(async sis => {
+            if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
+            try {
+              const reply = await sendChatQueued(sis.id, null, text,
+                { onApproval: () => notifyApprovalNeeded(sis) });
+              recordOwnReply(reply);
+              memoryStore.markSynced(cards.map(c => c.id), sis.id);
+              send('result', { id: sis.id, text: reply });
+            } catch (e) { send('result', { id: sis.id, error: e.message }); }
+          }));
+          send('done', { cards: memoryStore.list({ includeSuperseded: true }) });
+        } finally { stop(); }
         return res.end();
       }
       if (p === '/api/memory/harvest' && req.method === 'POST') {
@@ -1346,6 +1872,7 @@ const server = http.createServer(async (req, res) => {
         try {
           const reply = await sendChatQueued(sis.id, null, harvestPrompt(), {
             signal: ac.signal,
+            onApproval: () => notifyApprovalNeeded(sis),
             onDelta: t => send('delta', { text: t }),
           });
           recordOwnReply(reply);
@@ -1354,8 +1881,7 @@ const server = http.createServer(async (req, res) => {
         } catch (e) {
           if (e.code !== 'ABORTED') send('error', { error: e.message });
           else console.log('[harvest] cancelled by client, server work aborted');
-        }
-        stop();
+        } finally { stop(); }
         return res.end();
       }
       // ---- 轻量任务卡 (login-gated like everything under /api/) ----
@@ -1438,6 +1964,61 @@ const server = http.createServer(async (req, res) => {
 });
 
 
+// ---- search: bounded concurrency + total deadline + coalescing ----
+const searchInflight = new Map();
+const SEARCH_DEADLINE_MS = Number(process.env.SISTERS_SEARCH_DEADLINE_MS || 25000);
+const SEARCH_CONCURRENCY = Number(process.env.SISTERS_SEARCH_CONCURRENCY || 6);
+async function runSearch(q, type, only, job) {
+  const deadline = Date.now() + SEARCH_DEADLINE_MS;
+  const active = SISTERS.filter(sis => (!only || only === sis.id) && getCookie(sis.id));
+  const lists = await Promise.all(active.map(async sis => {
+    try { return (await listSessionsCached(sis.id)).slice(0, 60); }
+    catch { return []; }
+  }));
+  const tasks = searchLib.roundRobin(lists)
+    .map((t, seq) => ({ ...t, seq }));
+  const hitsBySister = active.map(() => []); // {seq, hit}
+  let scannedSessions = 0, truncated = false;
+  let next = 0;
+  async function worker() {
+    while (next < tasks.length) {
+      if (job.cancelled) { truncated = true; return; }
+      if (Date.now() > deadline) { truncated = true; return; }
+      const { sisterIndex, item: sess, seq } = tasks[next++];
+      const sis = active[sisterIndex];
+      scannedSessions++;
+      if ((type === 'all' || type === 'text') && searchLib.titleMatches(sess.title, q))
+        hitsBySister[sisterIndex].push({ seq, hit: { sisterId: sis.id, sisterName: sis.name,
+          sessionId: sess.id, title: sess.title, role: 'title', mediaTypes: ['text'],
+          snippet: '对话标题：' + sess.title, ts: sess.updatedAt || null } });
+      let messages = historyCacheGet(sis.id, sess);
+      if (!messages) {
+        try {
+          messages = await withDeadline(
+            withConn(sis.id, c => muse.fetchHistory(c, sess.id, 60), { retry: true }),
+            Math.max(1, deadline - Date.now()),
+            () => Object.assign(new Error('search deadline'), { code: 'SEARCH_DEADLINE' }));
+        } catch { continue; }
+        historyCacheSet(sis.id, sess, messages);
+      }
+      for (const hit of searchLib.searchMessages(
+        messages.map(mm => ({ ...mm, text: sanitizeInternalMarkers(mm.text) })), q, { type }))
+        hitsBySister[sisterIndex].push({ seq, hit: { sisterId: sis.id, sisterName: sis.name,
+          sessionId: sess.id, title: sess.title, ...hit } });
+    }
+  }
+  await Promise.all(Array.from(
+    { length: Math.min(SEARCH_CONCURRENCY, Math.max(1, tasks.length)) }, worker));
+  const perSister = hitsBySister.map(list =>
+    list.sort((a, b) => a.seq - b.seq).map(x => x.hit));
+  const results = searchLib.fairMerge(perSister, 80);
+  return { q, type, sister: only || 'all', results, scannedSessions, truncated,
+    scannedSisters: active.length,
+    perSisterCounts: Object.fromEntries(active.map((sis, i) =>
+      [sis.id, results.filter(r => r.sisterId === sis.id).length])),
+    scope: '每位姐姐最近 60 个对话、每对话最近 60 条，结果按姐姐公平配额' };
+}
+
 // ---- search history cache (keyed by session updatedAt, 10min TTL) ----
 const historyCache = new Map();
 function historyCacheGet(sisterId, sess) {
@@ -1469,7 +2050,14 @@ async function runScheduled() {
         : SISTERS.filter(sis => sis.id === item.target);
       const outcomes = []; let anyFailed = false;
       for (const sis of targets) {
-        const prior = item.progress?.[sis.id];
+        // Recheck existence/enabled before EACH target: a delete or
+        // disable mid-run stops the remaining sends.
+        const current = extras.listScheduled().find(x => x.id === item.id);
+        if (!current || !current.enabled) {
+          outcomes.push('已取消（定时消息被删除或停用）');
+          break;
+        }
+        const prior = current.progress?.[sis.id] || item.progress?.[sis.id];
         if (prior?.status === 'sent') { outcomes.push(sis.name + ' 已回复'); continue; }
         if (prior?.status === 'unknown') {
           outcomes.push(sis.name + ' 结果未知（不重发）'); continue;
@@ -1480,14 +2068,20 @@ async function runScheduled() {
         }
         // Persist per-target claim before the send itself.
         extras.markScheduledTarget(item.id, sis.id, 'claimed');
+        let ctx = null, dispatched = false;
         try {
-          const ctx = contextFor(sis.id, { sessionKey: 'scheduled-' + sis.id });
-          const reply = await sendChatQueued(sis.id, null, ctx.prefix + item.text, {});
+          ctx = await contextFor(sis.id, {}); // real current session key
+          const reply = await sendChatQueued(sis.id, null, ctx.prefix + item.text, {
+            onDispatch: () => { dispatched = true; },
+            onApproval: () => notifyApprovalNeeded(sis),
+          });
+          ctx.commit();
           extras.markScheduledTarget(item.id, sis.id, 'sent');
           recordOwnReply(reply);
           extras.recordUsage(sis.id, reply.length);
           outcomes.push(sis.name + ' 已回复');
         } catch (e) {
+          if (ctx) { if (e.sent) ctx.commit(); else ctx.rollback(); }
           // REPLY_TIMEOUT means delivered-but-unanswered: never resend.
           const delivered = e.sent || e.code === 'REPLY_TIMEOUT';
           extras.markScheduledTarget(item.id, sis.id,

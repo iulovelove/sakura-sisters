@@ -9,14 +9,22 @@ const SHELL = [
   '/style.css?v=' + BUILD, '/app.js?v=' + BUILD, '/markdown.js?v=' + BUILD,
   '/cache.js?v=' + BUILD, '/mention.js?v=' + BUILD, '/dockind.js?v=' + BUILD,
   '/favicon.svg?v=' + BUILD, '/manifest.webmanifest?v=' + BUILD,
-  '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png?v=' + BUILD,
+  '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png',
+  '/apple-touch-icon.png?v=' + BUILD,
   '/avatars/group.jpg', '/avatars/takagi.jpg', '/avatars/moli.jpg', '/avatars/xiaolin.jpg',
 ];
 
+const CORE = SHELL.filter(u => !u.startsWith('/avatars/'));
+const OPTIONAL = SHELL.filter(u => u.startsWith('/avatars/'));
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE)
-    .then(c => Promise.allSettled(SHELL.map(u => c.add(u))))
-    .then(() => self.skipWaiting()));
+  // Core shell must precache completely before this worker may take
+  // over (and activation deletes the old cache): a partial shell must
+  // never replace a working one. Avatars are optional decoration.
+  e.waitUntil(caches.open(CACHE).then(async c => {
+    await Promise.all(CORE.map(u => c.add(u)));
+    await Promise.allSettled(OPTIONAL.map(u => c.add(u)));
+    await self.skipWaiting();
+  }));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys()
@@ -31,8 +39,12 @@ self.addEventListener('fetch', e => {
   if (e.request.mode === 'navigate') {
     e.respondWith(fetch(e.request.url, { cache: 'no-store', credentials: 'same-origin' })
       .then(res => {
-        const copy = res.clone();
-        caches.open(CACHE).then(c => c.put('/index.html', copy));
+        // Only a successful navigation may replace the cached shell;
+        // a 401/5xx error page must not become the offline app.
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then(c => c.put('/index.html', copy));
+        }
         return res;
       })
       .catch(() => caches.match('/index.html')));
@@ -95,5 +107,33 @@ self.addEventListener('notificationclick', e => {
       }
     }
     await self.clients.openWindow(target);
+  })());
+});
+
+// Browser rotated/expired the push subscription: re-register the new
+// one with the server (and drop the old endpoint) so notifications
+// keep flowing without the user revisiting settings.
+self.addEventListener('pushsubscriptionchange', e => {
+  e.waitUntil((async () => {
+    try {
+      let sub = e.newSubscription || null;
+      if (!sub) {
+        const key = e.oldSubscription?.options?.applicationServerKey;
+        sub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          ...(key ? { applicationServerKey: key } : {}),
+        });
+      }
+      await fetch('/api/push/subscribe', { method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ subscription: sub.toJSON() }) });
+      const oldEndpoint = e.oldSubscription?.endpoint;
+      if (oldEndpoint && oldEndpoint !== sub.endpoint)
+        await fetch('/api/push/unsubscribe', { method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ endpoint: oldEndpoint }) }).catch(() => {});
+    } catch {}
   })());
 });

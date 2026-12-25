@@ -112,7 +112,7 @@ const muse = require('../lib/muse');
     app.includes("roundId: turnId"), 'client_msg_id/turn_id sent');
   assert(srv.includes('round-claims.json') && srv.includes('saveRounds()'),
     'claims persisted across restarts');
-  assert(srv.includes("p === '/api/group/retry'") && srv.includes('tryHistoryReply'),
+  assert(srv.includes("p === '/api/group/retry'") && srv.includes('tryHistoryTurn'),
     'retry checks history only');
   assert(app.includes('单独重试（不重复发送）') && app.includes('typing-dots'),
     'timeout labelled + single-sister retry');

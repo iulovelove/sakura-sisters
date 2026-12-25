@@ -61,5 +61,5 @@ assert(css.includes('.msg{max-width:96%;min-width:0;gap:8px}') &&
 assert(app.includes('composerFocused') && app.includes("addEventListener('focusin'") &&
   app.includes("addEventListener('focusout'"),
   'composer focusin/focusout recalc kb-open');
-assert(app.includes('composerFocused || (vv && vv.height < window.innerHeight * 0.78)'),
-  'focus counts as keyboard open, ratio kept as fallback');
+assert(app.includes('const kb = isMobile() && composerFocused && shrunk;'),
+  'kb-open requires focus plus real viewport shrink (external keyboard safe)');

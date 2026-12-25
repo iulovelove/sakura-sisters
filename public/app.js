@@ -5,9 +5,31 @@ const SISTERS = [
   { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', av: 'av-xiaolin', initial: '凛', img: '/avatars/xiaolin.jpg' },
 ];
 let accounts = {};
+// All localStorage access goes through safeStore: private mode / quota /
+// disabled storage must never throw into the UI.
+const safeStore = {
+  get(k, d = null) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch { return false; } },
+  remove(k) { try { localStorage.removeItem(k); } catch {} },
+};
+const safeSession = {
+  get(k, d = null) { try { const v = sessionStorage.getItem(k); return v == null ? d : v; } catch { return d; } },
+  set(k, v) { try { sessionStorage.setItem(k, v); } catch {} },
+};
+const deviceId = (() => {
+  let id = safeStore.get('sisters-device-id');
+  if (!id) {
+    id = (crypto.randomUUID ? crypto.randomUUID()
+      : 'dev-' + Date.now().toString(36) + Math.random().toString(36).slice(2));
+    safeStore.set('sisters-device-id', id);
+  }
+  return id;
+})();
 // Instant-render cache: session lists + histories + group chat in localStorage.
 // Render cached first, refresh in background; never blank on switch.
-const chatCache = SistersCache.createCache(window.localStorage);
+const chatCache = SistersCache.createCache((() => {
+  try { return window.localStorage; } catch { return null; }
+})());
 let view = chatCache.getView() || 'takagi'; // sister id or 'group'
 let currentSession = { ...chatCache.getCurrent() }; // sisterId -> sessionId
 let sessionsCache = {};
@@ -21,11 +43,13 @@ let renderedKey = null; // view/session currently painted in #messages (incremen
 let followBottom = true; // pinned to bottom; user scrolling up unpins
 let followRaf = 0;
 let busy = false;
+let nextSendForceTargetsNull = false; // broadcast: ignore @ routing once
 let sharedData = { notes: [], skills: [] };
-function loadStoredSet(key){try{const v=JSON.parse(localStorage.getItem(key)||'[]');return new Set(Array.isArray(v)?v.filter(x=>typeof x==='string'):[])}catch{return new Set()}}
+function loadStoredSet(key){try{const v=JSON.parse(safeStore.get(key)||'[]');return new Set(Array.isArray(v)?v.filter(x=>typeof x==='string'):[])}catch{return new Set()}}
 let attachedNoteIds = loadStoredSet('sisters-attached-notes');
 let sentSkillKeys = loadStoredSet('sisters-sent-skills');
-let pendingAttachments = []; // {localId,id,name,mime,size,kind,url,progress,error}
+let pendingAttachments = []; // current view's {localId,id,name,mime,size,kind,url,progress,error}
+const attachmentsByView = { takagi: [], moli: [], xiaolin: [], group: [] }; // per-view isolation
 // Send is enabled with text OR any ready attachment (image-only counts);
 // disabled while busy or while an attachment is still uploading.
 function canSend(text, atts, isBusy) {
@@ -46,11 +70,11 @@ function updateSendState() {
 let unread = { takagi: 0, moli: 0, xiaolin: 0, group: 0 };
 let approvalCounts = {};
 let lastGroupReplies = {};
-let ttsOn = localStorage.getItem('sisters-tts') === '1';
-let groupMode = localStorage.getItem('sisters-group-mode') ||
-  (localStorage.getItem('sisters-relay') === '1' ? 'relay' : 'parallel');
+let ttsOn = safeStore.get('sisters-tts') === '1';
+let groupMode = safeStore.get('sisters-group-mode') ||
+  (safeStore.get('sisters-relay') === '1' ? 'relay' : 'parallel');
 if (!['parallel','relay','review','commander'].includes(groupMode)) groupMode = 'parallel';
-let groupLead = localStorage.getItem('sisters-group-lead') || 'takagi';
+let groupLead = safeStore.get('sisters-group-lead') || 'takagi';
 if (!SISTERS.some(s => s.id === groupLead)) groupLead = 'takagi';
 let relayOn = groupMode === 'relay'; // legacy flag kept in sync
 const GROUP_MODE_LABEL = { parallel: '并行：三位姐姐同时回', relay: '接力：依次回复，能互相接话',
@@ -66,8 +90,55 @@ function friendlyNetError(e) {
   return m;
 }
 const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+let authExpired = false, appBooted = false, preservedDraft = null;
+function resetPasswordField() {
+  const input = $('login-password'), eye = $('login-eye');
+  if (input) { input.value = ''; input.type = 'password'; }
+  if (eye) {
+    eye.querySelector('.eye-open')?.classList.remove('hidden');
+    eye.querySelector('.eye-closed')?.classList.add('hidden');
+    eye.setAttribute('aria-pressed', 'false');
+    eye.title = '显示密码'; eye.setAttribute('aria-label', '显示密码');
+  }
+  $('caps-hint')?.classList.add('hidden');
+}
+// Logout / 401: wipe cached chats, stored drafts and message DOM so the
+// next person at this browser sees nothing. A 401 keeps the in-progress
+// composer draft in memory only, restored after re-login.
+function clearSessionUi({ preserveDraft = false } = {}) {
+  const box = $('composer');
+  preservedDraft = preserveDraft && box?.value
+    ? { view, text: box.value } : null;
+  resetPasswordField();
+  try { chatCache.clearAll(); } catch {}
+  for (const v of [...SISTERS.map(x => x.id), 'group']) safeStore.remove(draftKey(v));
+  sessionsCache = {}; currentSession = {};
+  unread = { takagi: 0, moli: 0, xiaolin: 0, group: 0 };
+  approvalCards = {}; approvalCounts = {}; approvalStale = {};
+  for (const list of Object.values(attachmentsByView))
+    for (const a of list) { try { a.xhr?.abort(); } catch {} }
+  for (const v of Object.keys(attachmentsByView)) attachmentsByView[v] = [];
+  pendingAttachments = [];
+  if (box) { box.value = ''; delete box.dataset.draftView; }
+  const msgs = $('messages'); if (msgs) msgs.innerHTML = '';
+  renderedKey = null;
+  $('approval-area')?.classList.add('hidden');
+  if ($('approval-area')) $('approval-area').innerHTML = '';
+  sharedData = { notes: [], skills: [] };
+  stopSpeak();
+  closeAllOverlays({ fromPop: true });
+  appBooted = false;
+  showLogin();
+}
+function handleUnauthorized() {
+  if (authExpired) return;
+  authExpired = true;
+  clearSessionUi({ preserveDraft: true });
+  const err = $('login-error');
+  if (err) err.textContent = '登录已过期，请重新输入密码（草稿已保留）';
+}
 async function api(path, opts = {}) {
-  const { timeoutMs = 20000, retries, ...fetchOpts } = opts;
+  const { timeoutMs = 20000, retries, skipAuthRedirect, ...fetchOpts } = opts;
   const method = (fetchOpts.method || 'GET').toUpperCase();
   // Only idempotent reads auto-retry; writes rely on their own idempotency
   // keys (chat/group SSE) or explicit user action.
@@ -80,7 +151,7 @@ async function api(path, opts = {}) {
         signal: AbortSignal.timeout(timeoutMs), ...fetchOpts });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (res.status === 401 && path === '/api/state') showLogin();
+        if (res.status === 401 && !skipAuthRedirect) handleUnauthorized();
         const err = new Error(data.error || ('HTTP ' + res.status));
         err.status = res.status; err.code = data.code;
         if (![502, 503, 504].includes(res.status)) throw err;
@@ -98,7 +169,22 @@ async function api(path, opts = {}) {
   throw err;
 }
 function hideBootSkeleton() { $('boot-skeleton')?.classList.add('hidden'); }
-function showLogin() { hideBootSkeleton(); $('login').classList.remove('hidden'); $('app').classList.add('hidden'); setTimeout(() => $('login-password')?.focus(), 60); }
+function showLogin() { hideBootSkeleton(); resetPasswordField();
+  $('login').classList.remove('hidden'); $('app').classList.add('hidden');
+  setTimeout(() => $('login-password')?.focus(), 60); }
+function showBootOffline(message) {
+  // Network / 5xx at boot is NOT a password problem: say so, offer retry,
+  // and do not dump the user on the login form.
+  $('login').classList.add('hidden'); $('app').classList.add('hidden');
+  const sk = $('boot-skeleton'); sk?.classList.remove('hidden');
+  const text = $('boot-text');
+  if (text) text.textContent = message || '连不上小筑服务器（网络或服务器更新中），不是密码问题';
+  const retry = $('boot-retry');
+  if (retry) { retry.classList.remove('hidden');
+    retry.onclick = () => { retry.classList.add('hidden');
+      if (text) text.textContent = '正在打开小筑…';
+      boot().catch(() => {}); }; }
+}
 function showApp() { hideBootSkeleton(); $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
 
 let loginBusy = false;
@@ -136,7 +222,8 @@ async function login() {
   $('login-btn-text').textContent = '正在进入…';
   $('login-error').textContent = '';
   try {
-    await api('/api/login', { method: 'POST', body: JSON.stringify({ password }) });
+    await api('/api/login', { method: 'POST', skipAuthRedirect: true, body: JSON.stringify({ password }) });
+    resetPasswordField(); authExpired = false;
     await boot();
   } catch (e) {
     $('login-error').textContent = e.status === 401
@@ -156,10 +243,27 @@ async function boot() {
   const deepSister = new URLSearchParams(location.search).get('sister');
   if (deepSister && SISTERS.some(s => s.id === deepSister)) view = deepSister;
   if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
-  const state = await api('/api/state');
+  let state;
+  try {
+    state = await api('/api/state');
+  } catch (e) {
+    if (e.status === 401) { handleUnauthorized(); return; }
+    if (appBooted) { toast('网络暂时连不上，先看缓存'); return; }
+    showBootOffline(e.status >= 500
+      ? '小筑服务器暂时不可用（' + e.status + '），稍后重试，不是密码问题'
+      : '连不上小筑服务器（网络问题），不是密码问题');
+    return;
+  }
+  authExpired = false; appBooted = true;
   accounts = Object.fromEntries(state.accounts.map(a => [a.id, a]));
   if (state.notify) notifyState = state.notify;
   showApp(); renderRail(); selectView(view);
+  if (preservedDraft) {
+    const { view: dv, text } = preservedDraft; preservedDraft = null;
+    safeStore.set(draftKey(dv), text);
+    if (dv === view) restoreDraft(view);
+    toast('草稿已恢复');
+  }
   if (location.hash === '#tasks') openTasksPanel(); // task-card bubble link
   startPresence();
   loadShared(); pollApprovals(); updateTtsBtn();
@@ -291,7 +395,18 @@ function groupAvatarHtml(extra = '') {
 async function selectView(v) {
   closeAllOverlays();
   followBottom = true; hideNewMsgPill();
+  // Draft + attachments are per-view: stash the old view's, restore the
+  // new view's, never carry one sister's files into another's chat.
+  if (v !== view) {
+    const box = $('composer');
+    if (box && box.dataset.draftView === view) saveDraft();
+    attachmentsByView[view] = pendingAttachments;
+    if (pendingAttachments.length)
+      toast('附件先留在' + (view === 'group' ? '群聊' : sister(view).name) + '，回来还在');
+    pendingAttachments = attachmentsByView[v] || [];
+  }
   view = v; unread[v] = 0; chatCache.setView(v);
+  renderAttachTray();
   const seq = ++renderSeq;
   renderRail(); renderSide();
   $('distill-btn').classList.toggle('hidden', v !== 'group');
@@ -685,7 +800,7 @@ function optionPickKey(raw) {
   return h.toString(36) + ':' + s.length;
 }
 function loadOptionPicks() {
-  try { return JSON.parse(localStorage.getItem('sisters-option-picks') || '{}'); } catch { return {}; }
+  try { return JSON.parse(safeStore.get('sisters-option-picks') || '{}'); } catch { return {}; }
 }
 function applyOptionStates() {
   const picks = loadOptionPicks();
@@ -726,7 +841,7 @@ $('messages').addEventListener('click', e => {
   picks[optionPickKey(raw)] = label;
   const keys = Object.keys(picks);
   if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete picks[k];
-  try { localStorage.setItem('sisters-option-picks', JSON.stringify(picks)); } catch {}
+  safeStore.set('sisters-option-picks', JSON.stringify(picks));
   applyOptionStates();
   send({ overrideText: label, consumeDraft: false });
 });
@@ -856,9 +971,13 @@ function addMsg(who, text, opts = {}) {
   wrap.querySelector('.act-copy')?.addEventListener('click', () => {
     navigator.clipboard?.writeText(SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '')); toast('已复制');
   });
-  wrap.querySelector('.act-tts')?.addEventListener('click', () => speak(bubble.dataset.raw || ''));
+  wrap.querySelector('.act-tts')?.addEventListener('click', () => {
+    if (ttsSpeaking || ttsQueue.length) { stopSpeak(); toast('已停止朗读'); return; }
+    speak(bubble.dataset.raw || '');
+  });
   wrap.querySelector('.act-fav')?.addEventListener('click', async e => {
-    const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim();
+    const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim() ||
+      mediaPlaceholderText(area);
     if (!text) { toast('这条还没有内容'); return; }
     try {
       const mediaTypes = [...new Set([...area.querySelectorAll('.media-item')]
@@ -871,22 +990,38 @@ function addMsg(who, text, opts = {}) {
     } catch (err) { toast('收藏失败：' + err.message); }
   });
   wrap.querySelector('.act-pin')?.addEventListener('click', e => {
-    const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim();
+    const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim() ||
+      mediaPlaceholderText(area);
     if (!text) { toast('这条还没有内容，钉不了'); return; }
     openPinModal({ who, name, text, wrap, btn: e.currentTarget });
   });
   wrap.querySelector('.act-quote')?.addEventListener('click', () => {
-    const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim();
-    if (!text) return;
-    const quoted = text.split('\n').slice(0, 6).map(l => '> ' + l).join('\n');
+    const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim() ||
+      mediaPlaceholderText(area);
+    if (!text) { toast('这条还没有内容，引用不了'); return; }
+    const allLines = text.split('\n');
+    const lines = allLines.slice(0, 6).map(l =>
+      // Neutralize @ inside the quote so it can't trigger mention routing.
+      '> ' + (l.length > 200 ? l.slice(0, 200) + '…' : l).replace(/@/g, '@\u200b'));
+    if (allLines.length > 6) lines.push('> …');
     const box = $('composer');
-    box.value = quoted + '\n\n' + box.value;
+    box.value = lines.join('\n') + '\n\n' + box.value;
     autoGrow(); saveDraft(); updateSendState(); updateMentionHint(); box.focus();
   });
   $('messages').appendChild(wrap);
   if (!opts.noScroll) { if (who === 'me') scrollBottom({ force: true }); else scheduleFollow(); }
   bubble._mediaArea = area; bubble._wrap = wrap;
   return bubble;
+}
+function mediaPlaceholderText(area) {
+  if (!area) return '';
+  const labels = [...area.querySelectorAll('.media-item')].map(el => {
+    const kind = el.dataset.kind || 'file';
+    const name = el.dataset.name || '';
+    return kind === 'image' ? '[图片]' : kind === 'video' ? '[视频]'
+      : kind === 'audio' ? '[语音]' : '[文件' + (name ? '：' + name : '') + ']';
+  });
+  return labels.join(' ');
 }
 function appendMedia(bubble, mediaItem, sisterId) {
   if (!bubble?._mediaArea || !mediaItem) return;
@@ -993,6 +1128,7 @@ async function sse(path, body, handlers, opts = {}) {
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
         const err = new Error(d.error || 'HTTP ' + res.status); err.status = res.status; err.code = d.code;
+        if (res.status === 401) handleUnauthorized();
         if (![502, 503, 504].includes(res.status)) throw err;
         lastErr = err; continue;
       }
@@ -1082,6 +1218,7 @@ async function ensureAttachments(atts) {
     let alive = false;
     try {
       const r = await fetch('/api/uploads/' + att.id);
+      if (r.status === 401) { handleUnauthorized(); throw new Error('登录已过期'); }
       alive = r.ok;
     } catch { alive = true; } // network hiccup: let the send itself decide
     if (alive) { ready.push(att); continue; }
@@ -1094,51 +1231,109 @@ async function ensureAttachments(atts) {
   return { ready, dropped, reuploaded };
 }
 
-// D: broadcast passes overrideText + consumeDraft:false so it never eats
-// the composer's pending attachments or draft text.
+// Persistable copy of 老公's own attachments for the chat cache:
+// upload ref always; small images also as data: so they still render
+// after a refresh (blob: URLs die with the page).
+function persistMediaOf(atts) {
+  return atts.map(a => ({ kind: a.kind, mime: a.mime, name: a.name, size: a.size,
+    source: { type: 'upload', id: a.id } }));
+}
+function enrichPersistMedia(atts, apply) {
+  for (const a of atts) {
+    if (a.kind !== 'image' || !a.file || a.file.size > 600 * 1024) continue;
+    const reader = new FileReader();
+    reader.onload = () => apply({ kind: a.kind, mime: a.mime, name: a.name,
+      size: a.size, source: { type: 'data', url: String(reader.result || '') } });
+    try { reader.readAsDataURL(a.file); } catch {}
+  }
+}
+
+// D: broadcast passes overrideText + consumeDraft:false + forceTargets:null
+// so it never eats the composer's draft/attachments and never routes by
+// an @ typed in the broadcast text. Entry freezes view/session/draft/
+// attachments/mode: switching views mid-send cannot reroute the message.
 async function send(opts = {}) {
-  const consumeDraft = opts.consumeDraft !== false;
-  const text = (opts.overrideText !== undefined ? opts.overrideText : $('composer').value).trim();
-  let atts = consumeDraft ? pendingAttachments.filter(a => a.id && !a.error) : [];
-  if (busy) return;
-  if (consumeDraft && pendingAttachments.some(a => !a.id && !a.error)) { toast('附件还在上传，等它变成「已就绪」再发送'); return; }
+  const sentView = opts.targetView || view;
+  const sentSession = opts.targetSession !== undefined
+    ? opts.targetSession : currentSession[sentView];
+  const consumeDraft = opts.consumeDraft !== false && sentView === view;
+  const draftSnapshot = consumeDraft ? $('composer').value : '';
+  const text = (opts.overrideText !== undefined ? opts.overrideText : draftSnapshot).trim();
+  const attsSnapshot = opts._atts ? [...opts._atts]
+    : consumeDraft ? [...pendingAttachments] : [];
+  let atts = consumeDraft ? pendingAttachments.filter(a => a.id && !a.error)
+    : attsSnapshot.filter(a => a.id && !a.error);
+  const forceTargets = opts.forceTargets !== undefined ? opts.forceTargets
+    : nextSendForceTargetsNull ? null : undefined;
+  nextSendForceTargetsNull = false;
+  const modeSnapshot = groupMode, leadSnapshot = groupLead;
+  const sessionIdsSnapshot = { ...currentSession };
+  const sharedPayload = { noteIds: [...attachedNoteIds], sentSkillKeys: [...sentSkillKeys] };
+  if (busy) {
+    toast(opts.busyMessage || '上一条还在发送，等姐姐回完再发（文字已保留，不会丢）');
+    return false;
+  }
+  if (consumeDraft && attsSnapshot.some(a => !a.id && !a.error)) {
+    toast('附件还在上传，等它变成「已就绪」再发送'); return false;
+  }
   if (!text && !atts.length) {
-    if (consumeDraft && pendingAttachments.some(a => a.error)) toast('附件上传失败，点 ✕ 删掉后重新选择');
-    return;
+    if (consumeDraft && attsSnapshot.some(a => a.error))
+      toast('附件上传失败，点 ✕ 删掉后重新选择');
+    return false;
   }
   busy = true; updateSendState();
+  opts.onAccepted?.();
   if (atts.length) {
     const checked = await ensureAttachments(atts);
     atts = checked.ready;
     if (checked.dropped) {
-      pendingAttachments = pendingAttachments.filter(a => atts.includes(a) || a.error);
-      renderAttachTray();
+      const keep = a => atts.includes(a) || a.error;
+      attachmentsByView[sentView] = (attachmentsByView[sentView] || []).filter(keep);
+      if (view === sentView) { pendingAttachments = attachmentsByView[sentView]; renderAttachTray(); }
       if (!text && !atts.length) {
         busy = false; updateSendState();
         toast('附件已过期且无法恢复，请重新选择文件');
-        return;
+        return false;
       }
       toast('有个附件已过期无法恢复，已移除，先把文字发出去');
     }
   }
-  if (consumeDraft) { $('composer').value = ''; autoGrow(); clearDraft(view); updateMentionHint(); }
+  // Consume only the frozen snapshot: text typed / files added while the
+  // attachment check ran belong to the next message, not this one.
+  if (consumeDraft && view === sentView) {
+    const box = $('composer');
+    if (box.value === draftSnapshot) box.value = '';
+    else if (draftSnapshot && box.value.startsWith(draftSnapshot))
+      box.value = box.value.slice(draftSnapshot.length).replace(/^\n+/, '');
+    autoGrow();
+    if (box.value) saveDraft(); else clearDraft(sentView);
+    updateMentionHint();
+  } else if (consumeDraft) {
+    clearDraft(sentView);
+  }
   const attIds = atts.map(a => a.id);
   const localMedia = atts.map(a => ({ kind: a.kind, mime: a.mime, name: a.name, source: { type: 'local', url: a.url } }));
-  if (consumeDraft) { pendingAttachments = []; renderAttachTray(); }
+  const persistMedia = persistMediaOf(atts);
+  if (atts.length) {
+    attachmentsByView[sentView] = (attachmentsByView[sentView] || [])
+      .filter(a => !attsSnapshot.includes(a));
+    if (view === sentView) { pendingAttachments = attachmentsByView[sentView]; renderAttachTray(); }
+  }
   const clientMsgId = opts._clientMsgId || crypto.randomUUID(); // client_msg_id: idempotency key end-to-end
   const turnId = clientMsgId; // relay/group turn_id reuses it: retry reattaches, never resends
-  addMsg('me', text, { media: localMedia, clientMsgId });
-  const sharedPayload = { noteIds: [...attachedNoteIds], sentSkillKeys: [...sentSkillKeys] };
-  const sentView = view, sentSession = currentSession[view];
   const stillHere = viewGuard(sentView, sentSession);
+  if (stillHere()) addMsg('me', text, { media: localMedia, clientMsgId });
   try {
-    if (view === 'group') {
+    if (sentView === 'group') {
       const bubbles = {}; lastGroupReplies = {};
       const groupMedia = {};
       const mention = SistersMention.parseMentions(text);
-      if (mention.targets)
-        addSys(`点名 ${mention.mentioned.join('、')}：这条只发给${mention.targets.length > 1 ? '她们' : '她'}`);
-      chatCache.appendGroup([{ who: 'me', text, ts: Date.now(), clientMsgId }]);
+      const targets = forceTargets !== undefined ? forceTargets : mention.targets;
+      if (targets && stillHere())
+        addSys(`点名 ${mention.mentioned.join('、')}：这条只发给${targets.length > 1 ? '她们' : '她'}`);
+      chatCache.appendGroup([{ who: 'me', text, ts: Date.now(), clientMsgId, media: persistMedia }]);
+      enrichPersistMedia(atts, m => chatCache.appendGroup(
+        [{ who: 'me', text, ts: Date.now(), clientMsgId, media: [m] }]));
       const bubbleFor = d => {
         const key = d.id + ':' + (d.stage || '');
         if (!bubbles[key]) {
@@ -1147,9 +1342,9 @@ async function send(opts = {}) {
         }
         return bubbles[key];
       };
-      await sse('/api/group', { text, sessionIds: currentSession, attachmentIds: attIds,
-        mode: groupMode, leadId: groupLead, relay: groupMode === 'relay',
-        targets: mention.targets, roundId: turnId, turnId, clientMsgId, ...sharedPayload }, {
+      await sse('/api/group', { text, sessionIds: sessionIdsSnapshot, attachmentIds: attIds,
+        mode: modeSnapshot, leadId: leadSnapshot, relay: modeSnapshot === 'relay',
+        targets, roundId: turnId, turnId, clientMsgId, ...sharedPayload }, {
         phase: d => { if (stillHere()) addSys(d.text); },
         status: d => { bubbleFor(d); if (stillHere()) scheduleFollow(); },
         // Buffer only: dots stay until the complete reply lands.
@@ -1181,7 +1376,7 @@ async function send(opts = {}) {
             lastGroupReplies[d.id] = finalText;
             appendOptionCard(b, d.options);
             chatCache.appendGroup([{ who: d.id, text: finalText, ts: Date.now(), media: groupMedia[d.id + ':' + (d.stage || '')], options: d.options, turnId, stage: d.stage || '' }]);
-            if (ttsOn) speak(finalText);
+            if (ttsOn) speak(finalText, { queue: true });
           }
           if (stillHere()) scheduleFollow();
         },
@@ -1190,10 +1385,10 @@ async function send(opts = {}) {
       // Their own session histories changed too; refresh lists in background.
       for (const s of SISTERS) if (accounts[s.id]?.hasCookie) loadSessions(s.id, undefined, { quiet: true, markRead: true });
     } else {
-      const bubble = addMsg(view, '', { turnId: clientMsgId });
+      const bubble = stillHere() ? addMsg(sentView, '', { turnId: clientMsgId }) : detachedBubble();
       if (stillHere()) setTyping(bubble);
       let replyText = null, timedOut = false, replyOptions = []; const replyMedia = [];
-      await sse(`/api/accounts/${view}/chat`, { sessionId: currentSession[view] || null, text, attachmentIds: attIds, clientMsgId, ...sharedPayload }, {
+      await sse(`/api/accounts/${sentView}/chat`, { sessionId: sentSession || null, text, attachmentIds: attIds, clientMsgId, ...sharedPayload }, {
         status: () => {},
         delta: () => {}, // buffered server-side; full reply renders once on done
         media: d => { pushMediaUnique(replyMedia, d.media); },
@@ -1202,7 +1397,7 @@ async function send(opts = {}) {
           setBubble(bubble, d.text + (d.incomplete ? '\n\n（这条可能还没说完，稍后刷新历史可看完整版）' : ''));
           if (stillHere()) for (const mItem of replyMedia) appendMedia(bubble, mItem, sentView);
           appendOptionCard(bubble, replyOptions);
-          mergeSentSkillKeys({ [sentView]: d.sentSkillKeys }); if (ttsOn) speak(d.text); if (stillHere()) scheduleFollow(); },
+          mergeSentSkillKeys({ [sentView]: d.sentSkillKeys }); if (ttsOn) speak(d.text, { queue: true }); if (stillHere()) scheduleFollow(); },
         error: d => {
           if (d.code === 'REPLY_TIMEOUT') {
             // Delivered, just slow: waiting state, not 发送失败. The
@@ -1221,14 +1416,14 @@ async function send(opts = {}) {
       });
       if (replyText != null && sentSession)
         chatCache.appendHistory(sentView, sentSession, [
-          { role: 'user', text, ts: Date.now(), clientMsgId },
+          { role: 'user', text, ts: Date.now(), clientMsgId, media: persistMedia },
           { role: 'assistant', who: sentView, text: replyText, ts: Date.now(), media: replyMedia, options: replyOptions, turnId: clientMsgId },
         ]);
       else if (timedOut && sentSession) {
         // Persist the placeholder so reopening still shows 等待中, and
         // the history merge swaps it for her real reply when it lands.
         chatCache.appendHistory(sentView, sentSession, [
-          { role: 'user', text, ts: Date.now(), clientMsgId },
+          { role: 'user', text, ts: Date.now(), clientMsgId, media: persistMedia },
           { role: 'assistant', who: sentView, text: '', pendingReply: true,
             ts: Date.now(), turnId: clientMsgId },
         ]);
@@ -1238,35 +1433,48 @@ async function send(opts = {}) {
               loadHistory(sentView, undefined, { quiet: true });
           }, delay);
       }
+      if (sentSession) enrichPersistMedia(atts, m => chatCache.appendHistory(
+        sentView, sentSession, [{ role: 'user', text, ts: Date.now(), clientMsgId, media: [m] }]));
       loadSessions(sentView);
       if (sentSession && stillHere()) loadHistory(sentView); // reconcile with server copy
     }
   } catch (e) {
-    if (e.code === 'ATTACHMENT_EXPIRED' && consumeDraft && !opts._attRetry && atts.some(a => a.file)) {
+    if (e.code === 'ATTACHMENT_EXPIRED' && !opts._attRetry && atts.some(a => a.file)) {
       // Lost the race (expired between check and send): re-upload the
-      // files we still hold and resend automatically, no reselecting.
+      // files we still hold and resend to the SAME frozen view/session.
       busy = false;
       toast('附件过期了，正在自动重新上传并重发…');
       for (const a of atts) if (a.file) { try { uploadFile(a.file, a); await a._done; } catch {} }
-      pendingAttachments = atts.filter(a => a.id && !a.error);
-      if (text) $('composer').value = text;
-      renderAttachTray(); autoGrow();
-      return send({ ...opts, _attRetry: true, _clientMsgId: clientMsgId });
+      return send({ ...opts, _attRetry: true, _clientMsgId: clientMsgId,
+        targetView: sentView, targetSession: sentSession,
+        overrideText: text, consumeDraft: false,
+        _atts: atts.filter(a => a.id && !a.error) });
     }
     const msg = e.code === 'ATTACHMENT_EXPIRED'
       ? '附件已过期，请重新选择文件（文字已保留在输入框）' : friendlyNetError(e);
-    if (stillHere()) addSys('发送失败：' + msg + '。草稿已保留在输入框，点发送可重试');
+    if (stillHere()) addSys('发送失败：' + msg + '。草稿已保留，点发送可重试');
     toast('发送失败：' + msg);
-    if (consumeDraft && text && !$('composer').value) { $('composer').value = text; autoGrow(); saveDraft(); }
+    if (text && consumeDraft) {
+      if (view === sentView) {
+        const box = $('composer');
+        if (!box.value) box.value = text;
+        else if (!box.value.includes(text)) box.value = text + '\n' + box.value;
+        autoGrow(); saveDraft(); updateSendState();
+      } else {
+        const prev = safeStore.get(draftKey(sentView)) || '';
+        safeStore.set(draftKey(sentView), prev && !prev.includes(text) ? text + '\n' + prev : text);
+      }
+    }
   }
   busy = false; updateSendState();
   if (sentView === 'group') healGroupMedia(true);
   if (stillHere()) $('composer').focus();
+  return true;
 }
 function mergeSentSkillKeys(byId) {
   if (!byId) return;
   for (const keys of Object.values(byId)) for (const k of keys || []) sentSkillKeys.add(k);
-  localStorage.setItem('sisters-sent-skills', JSON.stringify([...sentSkillKeys].slice(-500)));
+  safeStore.set('sisters-sent-skills', JSON.stringify([...sentSkillKeys].slice(-500)));
 }
 $('send-btn').onclick = send;
 updateSendState();
@@ -1282,7 +1490,11 @@ $('composer').addEventListener('keydown', e => {
     }
     if (e.key === 'Escape') { hideMentionPopup(); return; }
   }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    // Phone: Enter = newline, send via button (setting can opt back in).
+    if (isMobile() && safeStore.get('sisters-enter-send') !== '1') return;
+    e.preventDefault(); send();
+  }
 });
 function autoGrow() {
   const t = $('composer');
@@ -1361,7 +1573,7 @@ function pickMention(i) {
 // ---- presence heartbeat (suppress Bark while tab is in front of user) ----
 function startPresence() {
   const beat = () => api('/api/presence', { method: 'POST',
-    body: JSON.stringify({ visible: document.visibilityState === 'visible' }) }).catch(() => {});
+    body: JSON.stringify({ visible: document.visibilityState === 'visible', deviceId }) }).catch(() => {});
   beat();
   if (!window.__presenceTimer) window.__presenceTimer = setInterval(beat, 30000);
   if (!window.__presenceVis) {
@@ -1376,16 +1588,30 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
   // fresh shell (guarded so it can never loop; first install doesn't reload).
   const hadController = !!navigator.serviceWorker.controller;
   let swReloading = false;
+  const isEditing = () => {
+    const el = document.activeElement;
+    if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ||
+        el.isContentEditable)) return true;
+    if ($('composer')?.value) return true;
+    return [...document.querySelectorAll('#modal-box textarea, #modal-box input')]
+      .some(x => x.value);
+  };
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || swReloading) return;
-    const last = Number(sessionStorage.getItem('yingli-sw-reloaded') || 0);
-    if (Date.now() - last < 30000) return; // loop guard, still allows later deploys
-    // Never reload mid-send: that kills the in-flight fetch ('Load
-    // failed'). Wait until idle, then pick up the new shell.
     const tryReload = () => {
+      if (swReloading) return;
+      const last = Number(safeSession.get('yingli-sw-reloaded') || 0);
+      const wait = 30000 - (Date.now() - last);
+      if (last && wait > 0) return setTimeout(tryReload, wait + 50); // guard expiry: retry, don't drop
+      // Never reload mid-send or mid-edit: that loses in-flight work.
       if (busy) return setTimeout(tryReload, 2000);
+      if (isEditing()) {
+        if (!tryReload._noted) { tryReload._noted = true;
+          toast('新版本已就绪，编辑/发送完会自动刷新'); }
+        return setTimeout(tryReload, 2000);
+      }
       swReloading = true;
-      sessionStorage.setItem('yingli-sw-reloaded', String(Date.now()));
+      safeSession.set('yingli-sw-reloaded', String(Date.now()));
       location.reload();
     };
     tryReload();
@@ -1425,6 +1651,8 @@ async function currentPushSub() {
   return reg.pushManager.getSubscription();
 }
 async function refreshPushUi() {
+  // Server registration is the truth, not local subscription state.
+  try { notifyState = await api('/api/notify'); } catch {}
   const status = $('push-status'), btn = $('push-toggle'),
     test = $('push-test'), unsub = $('push-unsubscribe');
   if (!status) return;
@@ -1434,7 +1662,7 @@ async function refreshPushUi() {
     test.classList.toggle('hidden', !showTest);
     unsub.classList.toggle('hidden', !showUnsub);
   };
-  if (isIOS() && !isStandalone()) {
+  if (isIOS && !isStandalone()) {
     set('iPhone 要先把小筑添加到主屏幕：在 Safari 里点分享 →「添加到主屏幕」，' +
       '然后从主屏幕图标打开小筑，再来这里开启（iOS 16.4+）。', { toggleLabel: '开启 App 通知' });
     return;
@@ -1450,7 +1678,11 @@ async function refreshPushUi() {
   }
   const sub = await currentPushSub().catch(() => null);
   const serverOn = notifyState.webPush?.enabled !== false;
-  if (sub && serverOn) {
+  const serverSubs = notifyState.webPush?.subscriptions || 0;
+  if (sub && serverOn && serverSubs === 0) {
+    set('这台设备有订阅，但服务器上没有登记（可能被清理过），点重新同步就能恢复。',
+      { toggle: true, toggleLabel: '重新同步这台设备', showUnsub: true });
+  } else if (sub && serverOn) {
     set(`已开启 ✅ 这台设备会收到姐妹的新消息通知（共 ${notifyState.webPush?.subscriptions || 1} 台设备）。`,
       { showTest: true, showUnsub: true, toggleLabel: '已开启' });
   } else if (sub && !serverOn) {
@@ -1461,14 +1693,33 @@ async function refreshPushUi() {
       { toggle: true, toggleLabel: '开启 App 通知' });
   }
 }
+function pushKeyOf(sub) {
+  const buf = sub?.options?.applicationServerKey;
+  if (!buf) return null;
+  const bytes = new Uint8Array(buf);
+  let bin = ''; for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
 async function enablePush() {
-  const perm = await Notification.requestPermission();
-  if (perm !== 'granted') { toast('没有拿到通知权限🥺'); return refreshPushUi(); }
+  if (Notification.permission !== 'granted') {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { toast('没有拿到通知权限🥺'); return refreshPushUi(); }
+  }
   const reg = await navigator.serviceWorker.ready;
   let publicKey = notifyState.webPush?.publicKey;
   if (!publicKey) publicKey = (await api('/api/push/vapid-public-key')).publicKey;
-  const sub = await reg.pushManager.subscribe({
+  let sub = await reg.pushManager.getSubscription().catch(() => null);
+  if (sub && pushKeyOf(sub) && pushKeyOf(sub) !== publicKey.replace(/=+$/, '')) {
+    // VAPID key rotated: old subscription can never receive again.
+    const oldEndpoint = sub.endpoint;
+    await sub.unsubscribe().catch(() => {});
+    await api('/api/push/unsubscribe', { method: 'POST',
+      body: JSON.stringify({ endpoint: oldEndpoint }) }).catch(() => {});
+    sub = null;
+  }
+  if (!sub) sub = await reg.pushManager.subscribe({
     userVisibleOnly: true, applicationServerKey: urlB64ToUint8(publicKey) });
+  // (Re-)register with the server every time: covers server-side loss.
   const r = await api('/api/push/subscribe', { method: 'POST',
     body: JSON.stringify({ subscription: sub.toJSON() }) });
   if (r.webPush) notifyState.webPush = r.webPush;
@@ -1522,41 +1773,48 @@ window.addEventListener('orientationchange', () => setTimeout(() => {
 // while typing on a phone.
 (function trackViewport() {
   const vv = window.visualViewport;
-  // PWA standalone: innerHeight shrinks together with the keyboard, so
-  // the height-ratio test alone misses kb-open (tab bar stays, gap above
-  // keyboard). Composer focus counts as keyboard open too (墨璃 fix).
-  let composerFocused = false;
+  let maxH = window.innerHeight;
+  const isFormEl = el => el && (el.tagName === 'TEXTAREA' ||
+    el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.isContentEditable);
   const apply = () => {
     const h = vv ? vv.height : window.innerHeight;
+    if (!isFormEl(document.activeElement)) maxH = Math.max(maxH, window.innerHeight, h);
     document.documentElement.style.setProperty('--app-h', h + 'px');
-    // iOS pans the visual viewport (offsetTop > 0) to reveal the focused
-    // composer; anchor the fixed app to it so the composer hugs the
-    // keyboard instead of floating detached above it.
-    const kb = isMobile() && (composerFocused || (vv && vv.height < window.innerHeight * 0.78));
-    // offsetTop pans with iOS scroll/keyboard; applying it without the
-    // keyboard shoved the whole app (incl. group top bar) down/squeezed.
+    // kb-open requires a real visual-viewport shrink: an external
+    // keyboard (focus but no shrink) must not hide the tab bar.
+    // Baseline maxH covers PWA standalone, where innerHeight shrinks too.
+    const shrunk = (maxH - h > 80) || (vv && vv.height < window.innerHeight * 0.78);
+    const composerFocused = isFormEl(document.activeElement);
+    const kb = isMobile() && composerFocused && shrunk;
     document.documentElement.style.setProperty('--app-top', (kb && vv ? vv.offsetTop : 0) + 'px');
     const wasKb = document.body.classList.contains('kb-open');
     document.body.classList.toggle('kb-open', !!kb);
     if (kb && !wasKb) { autoGrow(); scrollBottom(); }
+    const wrap = document.querySelector('.composer-wrap');
+    if (wrap) document.documentElement.style.setProperty(
+      '--composer-h', wrap.offsetHeight + 'px');
   };
-  const composerEl = $('composer');
-  if (composerEl) {
-    composerEl.addEventListener('focusin', () => { composerFocused = true; apply(); setTimeout(apply, 120); setTimeout(apply, 350); });
-    composerEl.addEventListener('focusout', () => setTimeout(() => {
-      composerFocused = document.activeElement === composerEl; apply();
-    }, 60));
-  }
+  document.addEventListener('focusin', () => { apply(); setTimeout(apply, 120); setTimeout(apply, 350); });
+  document.addEventListener('focusout', () => setTimeout(apply, 60));
   if (vv) { vv.addEventListener('resize', apply); vv.addEventListener('scroll', apply); }
   window.addEventListener('resize', apply);
-  window.addEventListener('orientationchange', () => setTimeout(apply, 60));
+  window.addEventListener('orientationchange', () => setTimeout(() => { maxH = window.innerHeight; apply(); }, 60));
+  const wrap = document.querySelector('.composer-wrap');
+  if (wrap && 'ResizeObserver' in window) new ResizeObserver(apply).observe(wrap);
   apply();
 })();
-$('rail-theme').onclick = () => {
-  document.body.classList.toggle('dark');
-  localStorage.setItem('sisters-theme', document.body.classList.contains('dark') ? 'dark' : 'light');
-};
-if (localStorage.getItem('sisters-theme') === 'dark') document.body.classList.add('dark');
+function applyTheme(dark) {
+  document.documentElement.classList.toggle('dark', dark);
+  document.body.classList.toggle('dark', dark);
+  document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+  const meta = document.getElementById('theme-color');
+  if (meta) meta.content = dark ? '#0d0f16' : '#5b6cff';
+  safeStore.set('sisters-theme', dark ? 'dark' : 'light');
+}
+$('rail-theme').onclick = () =>
+  applyTheme(!document.documentElement.classList.contains('dark'));
+applyTheme(safeStore.get('sisters-theme') === 'dark' ||
+  document.documentElement.classList.contains('dark'));
 
 // ---- modals ----
 function openModal(html) {
@@ -1572,17 +1830,40 @@ $('rail-broadcast').onclick = () => {
     <textarea id="bc-text" rows="4" placeholder="要群发的内容…"></textarea>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
     <button class="btn btn-primary" id="bc-send">群发给她们</button></div>`);
-  $('bc-send').onclick = async () => {
+  $('bc-send').onclick = async e => {
     const text = $('bc-text').value.trim();
     if (!text) return;
-    closeModal();
+    if (busy) { toast('上一条还在发送，群发文字已保留，等回完再点群发'); return; }
+    e.target.disabled = true;
     await selectView('group');
-    // Independent of the composer: pending attachments/draft stay untouched.
+    // Independent of the composer; targets forced null (an @ in the
+    // broadcast text must not narrow a broadcast to one sister).
+    nextSendForceTargetsNull = true;
     send({ overrideText: text, consumeDraft: false });
   };
 };
 
-$('rail-settings').onclick = () => {
+// Anti double-submit for save buttons: disable + busy label while the
+// request runs, always restore (success paths usually re-render anyway).
+async function guardSave(btn, label, fn) {
+  if (!btn || btn.disabled) return;
+  const old = btn.textContent;
+  btn.disabled = true; btn.setAttribute('aria-busy', 'true');
+  if (label) btn.textContent = label;
+  try { return await fn(); }
+  finally { btn.disabled = false; btn.removeAttribute('aria-busy'); btn.textContent = old; }
+}
+let settingsSeq = 0;
+$('rail-settings').onclick = async () => {
+  // Refresh accounts + notify state on open; cached render is fallback.
+  const seq = ++settingsSeq;
+  try {
+    const [state, notify] = await Promise.all([
+      api('/api/state'), api('/api/notify').catch(() => null)]);
+    if (seq !== settingsSeq) return;
+    accounts = Object.fromEntries(state.accounts.map(a => [a.id, a]));
+    notifyState = notify || state.notify || notifyState;
+  } catch (e) { if (e.status === 401) return; }
   const rows = SISTERS.map(s => {
     const a = accounts[s.id] || {};
     return `<div class="account-row">${avatarHtml(s)}
@@ -1624,7 +1905,12 @@ $('rail-settings').onclick = () => {
           placeholder="${notifyState.hasKey ? '已配置（留空不改，填新 Key 则替换）' : '粘贴 Bark Key'}">
         <button class="btn btn-ghost" id="notify-save">保存</button>
         <button class="btn btn-ghost" id="notify-test" ${notifyState.hasKey ? '' : 'disabled'}>发测试</button>
-      </div></div></div>
+        ${notifyState.hasKey ? '<button class="btn btn-danger" id="notify-clear">清除 Key</button>' : ''}
+      </div>
+      <label class="check-row"><input type="checkbox" id="enter-send"
+        ${safeStore.get('sisters-enter-send') === '1' ? 'checked' : ''}>
+      手机回车发送（默认关：回车换行，点「发送」按钮发）</label>
+      </div></div>
     <div class="account-row"><div class="grow"><div class="name">📱 安装到手机 / 电脑（PWA）</div>
       <div class="meta">iPhone：Safari 打开本站 → 分享 → 「添加到主屏幕」，之后像 App 一样全屏打开。
       Android / Chrome：菜单 → 「安装应用 / 添加到主屏幕」。装好后打开更快，离线也能看到界面。</div></div>
@@ -1652,6 +1938,7 @@ $('rail-settings').onclick = () => {
   document.querySelectorAll('[data-import]').forEach(b => b.onclick = () =>
     $('cookie-box-' + b.dataset.import).classList.toggle('hidden'));
   document.querySelectorAll('[data-save]').forEach(b => b.onclick = async () => {
+    if (b.disabled) return;
     const id = b.dataset.save;
     b.disabled = true; b.textContent = '验证中…';
     try {
@@ -1667,34 +1954,66 @@ $('rail-settings').onclick = () => {
     } catch (e) { alert(e.message); b.disabled = false; b.textContent = '保存并验证'; }
   });
   document.querySelectorAll('[data-remove]').forEach(b => b.onclick = async () => {
-    if (!confirm('移除 ' + sister(b.dataset.remove).name + ' 的 Cookie？')) return;
-    const a = await api(`/api/accounts/${b.dataset.remove}/cookie`, { method: 'DELETE' });
+    if (b.disabled || !confirm('移除 ' + sister(b.dataset.remove).name + ' 的 Cookie？')) return;
+    b.disabled = true;
+    const a = await api(`/api/accounts/${b.dataset.remove}/cookie`, { method: 'DELETE' })
+      .catch(err => { b.disabled = false; toast(err.message); throw err; });
     accounts[b.dataset.remove] = { ...accounts[b.dataset.remove], ...a, quota: null };
     delete sessionsCache[b.dataset.remove]; delete currentSession[b.dataset.remove];
     chatCache.clearAccount(b.dataset.remove);
     renderRail(); renderSide(); $('rail-settings').click();
   });
-  $('logout-btn').onclick = async () => { await api('/api/logout', { method: 'POST', body: '{}' }); closeModal(); showLogin(); };
+  $('logout-btn').onclick = async e => {
+    await guardSave(e.target, '退出中…', async () => {
+      try { await api('/api/logout', { method: 'POST', skipAuthRedirect: true, body: '{}' }); }
+      catch {}
+    });
+    authExpired = true;
+    clearSessionUi({ preserveDraft: false });
+  };
+  $('enter-send').onchange = e =>
+    safeStore.set('sisters-enter-send', e.target.checked ? '1' : '0');
   $('notify-enabled').onchange = async e => {
+    const wanted = e.target.checked;
+    e.target.disabled = true;
     try {
       notifyState = await api('/api/notify', { method: 'POST',
-        body: JSON.stringify({ enabled: e.target.checked }) });
+        body: JSON.stringify({ enabled: wanted }) });
       toast(notifyState.enabled ? '已开启 Bark 新消息通知' : '已关闭 Bark 通知');
     } catch (err) { toast(err.message); e.target.checked = notifyState.enabled; }
+    finally { e.target.disabled = false; }
   };
-  $('notify-save').onclick = async () => {
+  $('notify-save').onclick = async e => {
     const key = $('notify-key').value.trim();
     if (!key) { toast('先粘贴 Bark Key 再保存'); return; }
-    try {
-      notifyState = await api('/api/notify', { method: 'POST',
-        body: JSON.stringify({ barkKey: key, enabled: true }) });
-      toast('Bark Key 已保存并开启通知');
-      $('rail-settings').click();
-    } catch (err) { toast(err.message); }
+    await guardSave(e.target, '保存中…', async () => {
+      try {
+        notifyState = await api('/api/notify', { method: 'POST',
+          body: JSON.stringify({ barkKey: key, enabled: true }) });
+        toast('Bark Key 已保存并开启通知');
+        $('rail-settings').click();
+      } catch (err) { toast(err.message); }
+    });
   };
-  $('notify-test').onclick = async () => {
-    try { await api('/api/notify/test', { method: 'POST', body: '{}' }); toast('测试通知已发，看手机 Bark'); }
-    catch (err) { toast('发送失败：' + err.message); }
+  const notifyClear = $('notify-clear');
+  if (notifyClear) notifyClear.onclick = async e => {
+    if (!confirm('清除已保存的 Bark Key 并关闭 Bark 通知？')) return;
+    await guardSave(e.target, '清除中…', async () => {
+      try {
+        notifyState = await api('/api/notify', { method: 'POST',
+          body: JSON.stringify({ barkKey: '', enabled: false }) });
+        toast(notifyState.hasKey
+          ? '已清除保存的 Key（服务器环境里还有一个，仍会显示已配置）'
+          : 'Bark Key 已清除');
+        $('rail-settings').click();
+      } catch (err) { toast(err.message); }
+    });
+  };
+  $('notify-test').onclick = async e => {
+    await guardSave(e.target, '发送中…', async () => {
+      try { await api('/api/notify/test', { method: 'POST', body: '{}' }); toast('测试通知已发，看手机 Bark'); }
+      catch (err) { toast('发送失败：' + err.message); }
+    });
   };
   refreshPushUi().catch(() => {});
   $('push-toggle').onclick = async e => {
@@ -1738,7 +2057,7 @@ $('rail-settings').onclick = () => {
 };
 window.closeModal = closeModal;
 
-boot().catch(() => showLogin());
+boot().catch(() => showBootOffline());
 
 // ---- toasts / lightbox / tts ----
 function toast(msg) {
@@ -1749,15 +2068,45 @@ function toast(msg) {
 }
 function openLightbox(src) { $('lightbox-img').src = src; $('lightbox').classList.remove('hidden'); noteOverlayOpened(); }
 $('lightbox').onclick = () => closeAllOverlays();
-function speak(text) {
-  const clean = SistersMarkdown.stripMarkdown(text || '');
-  if (!clean || !('speechSynthesis' in window)) return;
-  speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(clean.slice(0, 1200));
+// TTS: chunked queue, never truncated. Auto replies (group: several
+// sisters in a row) queue in order instead of cancelling each other;
+// manual 朗读 replaces the queue, tapping again / toggling off stops.
+let ttsQueue = [], ttsSpeaking = false;
+function ttsChunks(clean) {
+  const chunks = [];
+  let rest = clean;
+  while (rest.length > 180) {
+    let cut = Math.max(rest.lastIndexOf('。', 180), rest.lastIndexOf('！', 180),
+      rest.lastIndexOf('？', 180), rest.lastIndexOf('\n', 180),
+      rest.lastIndexOf('，', 180));
+    if (cut < 60) cut = 180;
+    chunks.push(rest.slice(0, cut + 1));
+    rest = rest.slice(cut + 1);
+  }
+  if (rest.trim()) chunks.push(rest);
+  return chunks;
+}
+function stopSpeak() {
+  ttsQueue = []; ttsSpeaking = false;
+  try { speechSynthesis?.cancel(); } catch {}
+}
+function speakNext() {
+  const chunk = ttsQueue.shift();
+  if (!chunk) { ttsSpeaking = false; return; }
+  ttsSpeaking = true;
+  const u = new SpeechSynthesisUtterance(chunk);
   u.lang = 'zh-CN'; u.rate = 1.02;
   const voice = speechSynthesis.getVoices().find(v => v.lang.startsWith('zh'));
   if (voice) u.voice = voice;
+  u.onend = u.onerror = () => speakNext();
   speechSynthesis.speak(u);
+}
+function speak(text, { queue = false } = {}) {
+  const clean = SistersMarkdown.stripMarkdown(text || '');
+  if (!clean || !('speechSynthesis' in window)) return;
+  if (!queue) stopSpeak();
+  ttsQueue.push(...ttsChunks(clean));
+  if (!ttsSpeaking) speakNext();
 }
 function updateTtsBtn() {
   $('rail-tts').classList.toggle('active', ttsOn);
@@ -1765,8 +2114,8 @@ function updateTtsBtn() {
   if (lbl) lbl.textContent = ttsOn ? '语音朗读回复（已开）' : '语音朗读回复';
 }
 $('rail-tts').onclick = () => {
-  ttsOn = !ttsOn; localStorage.setItem('sisters-tts', ttsOn ? '1' : '0'); updateTtsBtn();
-  if (!ttsOn) speechSynthesis?.cancel();
+  ttsOn = !ttsOn; safeStore.set('sisters-tts', ttsOn ? '1' : '0'); updateTtsBtn();
+  if (!ttsOn) stopSpeak();
   toast(ttsOn ? '已开启语音朗读回复' : '已关闭语音朗读');
 };
 window.addEventListener('offline', () => toast('网络断了，恢复后会自动重连'));
@@ -1776,6 +2125,7 @@ window.addEventListener('online', () => { toast('网络已恢复'); boot().catch
 function mediaUrl(m, sisterId) {
   if (!m?.source) return '';
   if (m.source.type === 'data' || m.source.type === 'local') return m.source.url;
+  if (m.source.type === 'upload') return ''; // own attachment: no serve endpoint, placeholder card
   const q = new URLSearchParams({ name: m.name || 'file' });
   if (m.source.type === 'daemon') q.set('path', m.source.path);
   else q.set('url', m.source.url);
@@ -1793,6 +2143,8 @@ function renderMedia(m, sisterId) {
   wrap.className = 'media-item media-' + (m.kind || 'file');
   wrap.dataset.mediaKey = SistersCache.mediaKey(m) || '';
   wrap.dataset.mediaKeys = SistersCache.mediaKeys(m).join('|');
+  wrap.dataset.kind = m.kind || 'file';
+  wrap.dataset.name = m.name || '';
   const url = mediaUrl(m, sisterId);
   if (m.kind === 'image') {
     wrap.innerHTML = `<img class="media-img" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`;
@@ -1835,9 +2187,9 @@ function isPreviewableDoc(m) {
 function fileCardHtml(m, url) {
   const icon = m.kind === 'document' ? '📄' : m.kind === 'video' ? '🎬' : m.kind === 'audio' ? '🎵' : '📎';
   const localUrl = /^(blob:|data:)/i.test(url || '');
-  const dl = localUrl ? url : url + (url.includes('?') ? '&' : '?') + 'download=1';
+  const dl = !url ? '' : localUrl ? url : url + (url.includes('?') ? '&' : '?') + 'download=1';
   const canPreview = url && !localUrl && isPreviewableDoc(m);
-  return `<span class="file-card-wrap"><a class="file-card" href="${escapeHtml(dl)}" download="${escapeHtml(m.name || 'file')}">
+  return `<span class="file-card-wrap"><a class="file-card" ${dl ? `href="${escapeHtml(dl)}" download="${escapeHtml(m.name || 'file')}"` : 'aria-disabled="true"'}>
     <span class="file-icon">${icon}</span>
     <span class="file-meta"><span class="file-name">${escapeHtml(m.name || '文件')}</span>
     <span class="file-sub">${escapeHtml(m.mime || '')} ${m.size ? '· ' + fmtSize(m.size) : ''} · 点击下载</span></span></a>
@@ -1861,7 +2213,7 @@ function addFiles(fileList) {
     const att = { localId: crypto.randomUUID(), id: null, name: file.name || '粘贴的图片.png',
       mime: file.type || 'application/octet-stream', size: file.size, kind: kindOf(file),
       url: URL.createObjectURL(file), progress: 0, error: null, file, xhr: null };
-    pendingAttachments.push(att); renderAttachTray();
+    pendingAttachments.push(att); attachmentsByView[view] = pendingAttachments; renderAttachTray();
     uploadFile(file, att);
   }
 }
@@ -1878,7 +2230,8 @@ function uploadFile(file, att) {
   xhr.onload = () => {
     try {
       const data = JSON.parse(xhr.responseText);
-      if (xhr.status === 200) { att.id = data.id; att.progress = 100; att.uploadedAt = Date.now(); att._resolve?.(att); }
+      if (xhr.status === 401) { handleUnauthorized(); att.error = '登录已过期'; att._reject?.(new Error(att.error)); }
+      else if (xhr.status === 200) { att.id = data.id; att.progress = 100; att.uploadedAt = Date.now(); att._resolve?.(att); }
       else { att.error = data.error || '上传失败'; toast('上传失败：' + att.error); att._reject?.(new Error(att.error)); }
     } catch { att.error = '上传失败'; att._reject?.(new Error(att.error)); }
     renderAttachTray();
@@ -1903,8 +2256,10 @@ function renderAttachTray() {
   tray.querySelectorAll('[data-remove]').forEach(b => b.onclick = () => {
     const att = pendingAttachments.find(x => x.localId === b.dataset.remove);
     if (att?.xhr && !att.id) { att.cancelled = true; att.xhr.abort(); }
-    if (att?.id) fetch('/api/uploads/' + att.id, { method: 'DELETE' }).catch(() => {});
+    if (att?.id) fetch('/api/uploads/' + att.id, { method: 'DELETE' })
+      .then(r => { if (r.status === 401) handleUnauthorized(); }).catch(() => {});
     pendingAttachments = pendingAttachments.filter(x => x.localId !== b.dataset.remove);
+    attachmentsByView[view] = pendingAttachments;
     renderAttachTray();
   });
   tray.querySelectorAll('[data-retry]').forEach(b => b.onclick = () => {
@@ -1969,27 +2324,71 @@ $('record-cancel').onclick = () => { recordCancelled = true; if (recorder) recor
 
 // ---- approvals ----
 let approvalCards = {}; // sisterId -> [approval]
+let approvalStale = {}; // sisterId -> true when last poll failed (old cards kept)
+let approvalPolling = false, approvalPollSeq = 0;
 async function pollApprovals() {
-  if (document.visibilityState !== 'visible') return; // pause when hidden
-  for (const s of SISTERS) {
-    if (!accounts[s.id]?.hasCookie) continue;
-    try {
-      const { approvals } = await api(`/api/accounts/${s.id}/approvals`);
-      const prev = approvalCounts[s.id] || 0;
-      approvalCards[s.id] = approvals;
-      approvalCounts[s.id] = approvals.length;
-      if (approvals.length > prev && view !== s.id) toast(`${s.name} 有 ${approvals.length} 个待审批请求`);
-    } catch {}
-  }
+  if (document.visibilityState !== 'visible' || approvalPolling) return;
+  approvalPolling = true;
+  const seq = ++approvalPollSeq;
+  try {
+    for (const s of SISTERS) {
+      if (!accounts[s.id]?.hasCookie) continue;
+      const prevIds = new Set((approvalCards[s.id] || []).map(a => a.approvalId));
+      try {
+        const { approvals } = await api(`/api/accounts/${s.id}/approvals`);
+        if (seq !== approvalPollSeq) return;
+        // Keep cards that arrived live (SSE) during this poll.
+        const fetchedIds = new Set(approvals.map(a => a.approvalId));
+        const liveExtras = (approvalCards[s.id] || [])
+          .filter(a => !prevIds.has(a.approvalId) && !fetchedIds.has(a.approvalId));
+        const prev = approvalCounts[s.id] || 0;
+        approvalCards[s.id] = [...approvals, ...liveExtras];
+        approvalCounts[s.id] = approvalCards[s.id].length;
+        delete approvalStale[s.id];
+        if (approvals.length > prev && view !== s.id)
+          toast(`${s.name} 有 ${approvals.length} 个待审批请求`);
+      } catch {
+        // Fetch failed: keep the old cards, mark them stale, never blank.
+        if ((approvalCards[s.id] || []).length) approvalStale[s.id] = true;
+      }
+    }
+  } finally { approvalPolling = false; }
   renderRail(); renderApprovals();
 }
 function renderApprovals() {
   const area = $('approval-area');
   const ids = view === 'group' ? SISTERS.map(s => s.id) : [view];
   const cards = ids.flatMap(id => (approvalCards[id] || []).map(a => ({ sisterId: id, approval: a })));
-  area.classList.toggle('hidden', !cards.length);
-  area.innerHTML = '';
-  for (const c of cards) area.appendChild(approvalCardEl(c.sisterId, c.approval));
+  const stale = ids.some(id => approvalStale[id]);
+  area.classList.toggle('hidden', !cards.length && !stale);
+  // DOM diff by key: reuse nodes so a submitting card (buttons disabled,
+  // request in flight) is never rebuilt under the user's finger.
+  const existing = new Map([...area.querySelectorAll('.approval-card')]
+    .map(el => [el.dataset.key, el]));
+  const wanted = new Set();
+  let banner = area.querySelector('.approval-stale');
+  if (stale) {
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.className = 'approval-stale';
+      banner.textContent = '审批状态刷新失败，先保留下面的旧卡片，稍后会自动重试';
+    }
+    area.appendChild(banner);
+  } else banner?.remove();
+  for (const c of cards) {
+    const key = c.sisterId + ':' + c.approval.approvalId;
+    wanted.add(key);
+    let el = existing.get(key);
+    if (!el) el = approvalCardEl(c.sisterId, c.approval);
+    else if (!el.dataset.submitting) {
+      const sum = el.querySelector('.approval-summary');
+      if (sum && sum.textContent !== c.approval.summary)
+        sum.textContent = c.approval.summary;
+    }
+    area.appendChild(el); // moves into order, keeps node identity
+  }
+  for (const [key, el] of existing)
+    if (!wanted.has(key) && !el.dataset.submitting) el.remove();
 }
 function showApprovalCard(sisterId, approval) {
   approvalCards[sisterId] ??= [];
@@ -2002,6 +2401,7 @@ function showApprovalCard(sisterId, approval) {
 function approvalCardEl(sisterId, approval) {
   const card = document.createElement('div');
   card.className = 'approval-card';
+  card.dataset.key = sisterId + ':' + approval.approvalId;
   card.innerHTML = `<div class="approval-head">${avatarHtml(sister(sisterId))}
     <div><div class="approval-title">${sister(sisterId).name} 请求授权</div>
     <div class="approval-summary">${escapeHtml(approval.summary)}</div>
@@ -2013,6 +2413,8 @@ function approvalCardEl(sisterId, approval) {
     btn.className = 'btn ' + (opt.destructive ? 'btn-danger' : 'btn-primary');
     btn.textContent = opt.label;
     btn.onclick = async () => {
+      if (card.dataset.submitting) return;
+      card.dataset.submitting = '1';
       actions.querySelectorAll('button').forEach(b => b.disabled = true);
       try {
         await api(`/api/accounts/${sisterId}/approvals`, { method: 'POST', body: JSON.stringify({
@@ -2021,8 +2423,13 @@ function approvalCardEl(sisterId, approval) {
         approvalCards[sisterId] = (approvalCards[sisterId] || []).filter(a => a.approvalId !== approval.approvalId);
         approvalCounts[sisterId] = approvalCards[sisterId].length;
         toast('已' + opt.label);
+        delete card.dataset.submitting;
         renderRail(); renderApprovals();
-      } catch (e) { toast('审批失败：' + e.message); actions.querySelectorAll('button').forEach(b => b.disabled = false); }
+      } catch (e) {
+        toast('审批失败：' + e.message);
+        delete card.dataset.submitting;
+        actions.querySelectorAll('button').forEach(b => b.disabled = false);
+      }
     };
     actions.appendChild(btn);
   }
@@ -2034,7 +2441,7 @@ async function loadShared() {
   try { sharedData = await api('/api/shared'); } catch {}
 }
 function saveAttachedNotes() {
-  localStorage.setItem('sisters-attached-notes', JSON.stringify([...attachedNoteIds]));
+  safeStore.set('sisters-attached-notes', JSON.stringify([...attachedNoteIds]));
 }
 $('rail-shared').onclick = () => openSharedPanel('memory');
 function openSharedPanel(tab) {
@@ -2105,10 +2512,14 @@ function openSharedPanel(tab) {
     const skill = sharedData.skills.find(s => s.id === skillId);
     const enabledFor = new Set(skill.enabledFor);
     cb.checked ? enabledFor.add(sisterId) : enabledFor.delete(sisterId);
-    const { skill: updated } = await api('/api/shared/skills/' + skillId,
-      { method: 'PUT', body: JSON.stringify({ enabledFor: [...enabledFor] }) });
-    Object.assign(skill, updated);
-    toast(`${skill.name} 已${cb.checked ? '对 ' + sister(sisterId).name + ' 开启' : '对 ' + sister(sisterId).name + ' 关闭'}`);
+    cb.disabled = true;
+    try {
+      const { skill: updated } = await api('/api/shared/skills/' + skillId,
+        { method: 'PUT', body: JSON.stringify({ enabledFor: [...enabledFor] }) });
+      Object.assign(skill, updated);
+      toast(`${skill.name} 已${cb.checked ? '对 ' + sister(sisterId).name + ' 开启' : '对 ' + sister(sisterId).name + ' 关闭'}`);
+    } catch (e) { cb.checked = !cb.checked; toast('开关失败，已恢复：' + e.message); }
+    finally { cb.disabled = false; }
   });
   $('note-new')?.addEventListener('click', () => editNote(null));
   $('skill-new')?.addEventListener('click', () => editSkill(null));
@@ -2133,10 +2544,13 @@ function editNote(note) {
     <div class="modal-actions"><button class="btn btn-ghost" id="note-back">返回</button>
     <button class="btn btn-primary" id="note-save">保存</button></div>`);
   $('note-back').onclick = () => openSharedPanel('notes');
-  $('note-save').onclick = async () => {
+  $('note-save').onclick = async e => {
+    if (e.target.disabled) return; e.target.disabled = true;
     const body = { title: $('note-title').value, content: $('note-content').value };
-    if (note) await api('/api/shared/notes/' + note.id, { method: 'PUT', body: JSON.stringify(body) });
-    else await api('/api/shared/notes', { method: 'POST', body: JSON.stringify(body) });
+    try {
+      if (note) await api('/api/shared/notes/' + note.id, { method: 'PUT', body: JSON.stringify(body) });
+      else await api('/api/shared/notes', { method: 'POST', body: JSON.stringify(body) });
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); return; }
     await loadShared(); openSharedPanel('notes'); toast('笔记已保存');
   };
 }
@@ -2150,11 +2564,14 @@ function editSkill(skill) {
     <div class="modal-actions"><button class="btn btn-ghost" id="skill-back">返回</button>
     <button class="btn btn-primary" id="skill-save">保存</button></div>`);
   $('skill-back').onclick = () => openSharedPanel('skills');
-  $('skill-save').onclick = async () => {
+  $('skill-save').onclick = async e => {
+    if (e.target.disabled) return; e.target.disabled = true;
     const body = { name: $('skill-name').value, content: $('skill-content').value,
       enabledFor: SISTERS.filter(s => $('skill-for-' + s.id).checked).map(s => s.id) };
-    if (skill) await api('/api/shared/skills/' + skill.id, { method: 'PUT', body: JSON.stringify(body) });
-    else await api('/api/shared/skills', { method: 'POST', body: JSON.stringify(body) });
+    try {
+      if (skill) await api('/api/shared/skills/' + skill.id, { method: 'PUT', body: JSON.stringify(body) });
+      else await api('/api/shared/skills', { method: 'POST', body: JSON.stringify(body) });
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); return; }
     await loadShared(); openSharedPanel('skills'); toast('技能已保存');
   };
 }
@@ -2292,11 +2709,13 @@ async function openTasksPanel() {
   document.querySelectorAll('[data-task-send]').forEach(b => b.onclick = async () => {
     const task = taskCards.find(t => t.id === b.dataset.taskSend);
     if (!task) return;
+    if (busy) { toast('上一条还在发送，任务卡先保留在这里，等回完再发'); return; }
     const who = task.assignee ? sister(task.assignee)?.name : '姐妹们';
     if (!confirm(`把任务卡「${task.title}」发到群聊？${task.assignee ? '只点名 ' + who : '姐妹们都会看到并回复'}。`)) return;
     closeModal();
     await selectView('group');
-    await send({ overrideText: taskCardText(task), consumeDraft: false });
+    await send({ overrideText: taskCardText(task), consumeDraft: false,
+      busyMessage: '上一条还在发送，任务卡没有发出去' });
   });
   $('task-new').onclick = () => editTaskCard(null);
 }
@@ -2350,8 +2769,8 @@ function updateGroupModeUi() {
 $('group-mode').onchange = e => {
   groupMode = e.target.value;
   relayOn = groupMode === 'relay';
-  localStorage.setItem('sisters-group-mode', groupMode);
-  localStorage.setItem('sisters-relay', relayOn ? '1' : '0');
+  safeStore.set('sisters-group-mode', groupMode);
+  safeStore.set('sisters-relay', relayOn ? '1' : '0');
   updateGroupModeUi();
   if (view === 'group') {
     $('main-subtitle').textContent = GROUP_MODE_LABEL[groupMode] + ' · 输入 @ 可点名';
@@ -2360,32 +2779,36 @@ $('group-mode').onchange = e => {
 };
 $('group-lead').onchange = e => {
   groupLead = e.target.value;
-  localStorage.setItem('sisters-group-lead', groupLead);
+  safeStore.set('sisters-group-lead', groupLead);
   toast('主持换成 ' + sister(groupLead).name + ' 啦');
 };
-$('distill-btn').onclick = async () => {
+$('distill-btn').onclick = async e => {
+  if (e.target.disabled) return;
   const entries = Object.entries(lastGroupReplies);
   if (!entries.length) { toast('先在群聊里聊一轮，再沉淀结论'); return; }
   const content = entries.map(([id, text]) => `### ${sister(id).name}\n\n${SistersMarkdown.sanitizeInternalMarkers(text)}`).join('\n\n');
   const title = '群聊结论 ' + new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  await api('/api/shared/notes', { method: 'POST', body: JSON.stringify({ title, content, tags: ['群聊结论'] }) });
-  await loadShared();
-  toast('已沉淀到共享知识库');
+  e.target.disabled = true;
+  try {
+    await api('/api/shared/notes', { method: 'POST', body: JSON.stringify({ title, content, tags: ['群聊结论'] }) });
+    await loadShared();
+    toast('已沉淀到共享知识库');
+  } catch (err) { toast('沉淀失败：' + err.message); }
+  finally { e.target.disabled = false; }
 };
 
 // ================= 大功能轮：搜索/导出/记忆同步/收藏/指令/定时/状态/预览/草稿 =================
 
 // ---- 草稿自动保存（按视图）----
 function draftKey(v) { return 'sisters-draft-' + v; }
-function saveDraft() {
-  try { localStorage.setItem(draftKey(view), $('composer').value); } catch {}
-}
-function clearDraft(v) { try { localStorage.removeItem(draftKey(v)); } catch {} }
+function saveDraft() { safeStore.set(draftKey(view), $('composer').value); }
+function clearDraft(v) { safeStore.remove(draftKey(v)); }
 function restoreDraft(v) {
   const box = $('composer');
   if (!box) return;
-  const draft = localStorage.getItem(draftKey(v)) || '';
+  const draft = safeStore.get(draftKey(v)) || '';
   if (box.value !== draft) { box.value = draft; autoGrow(); }
+  box.dataset.draftView = v;
   updateSendState();
 }
 
@@ -2398,13 +2821,18 @@ async function openDocPreview(url, name, mime) {
       <a class="btn btn-ghost" href="${escapeHtml(url + (url.includes('?') ? '&' : '?') + 'download=1')}" download="${escapeHtml(name || 'file')}">下载原文件</a>
       <button class="btn btn-primary" onclick="closeModal()">关闭</button></div>`);
   const body = $('doc-preview-body');
-  if (isPdf) {
-    body.innerHTML = `<iframe class="doc-frame" src="${escapeHtml(url)}" title="PDF 预览"></iframe>
-      <div class="meta">手机上若不显示，点「下载原文件」用系统查看器打开。</div>`;
-    return;
-  }
   try {
+    if (isPdf) {
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (res.status === 401) { handleUnauthorized(); return; }
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blobUrl = URL.createObjectURL(await res.blob());
+      body.innerHTML = `<iframe class="doc-frame" src="${blobUrl}" title="PDF 预览"></iframe>
+        <div class="meta">手机上若不显示，点「下载原文件」用系统查看器打开。</div>`;
+      return;
+    }
     const res = await fetch(url + (url.includes('?') ? '&' : '?') + 'preview=1');
+    if (res.status === 401) { handleUnauthorized(); return; }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
     body.innerHTML = `<pre class="doc-text">${escapeHtml(data.text || '（没有可预览的文字）')}</pre>` +
@@ -2443,7 +2871,7 @@ function openSearch() {
     try {
       const params = new URLSearchParams({ q, type: searchType });
       if (searchSister !== 'all') params.set('sister', searchSister);
-      const data = await api('/api/search?' + params);
+      const data = await api('/api/search?' + params, { timeoutMs: 60000, retries: 1 });
       if (seq !== searchSeq || !$('search-results')) return;
       if (!data.results.length) {
         $('search-results').innerHTML = `<div class="session-empty">没找到「${escapeHtml(q)}」（已扫 ${data.scannedSisters} 位姐姐、${data.scannedSessions} 个对话${searchType !== 'all' ? '，类型筛选：' + TYPE_LABEL[searchType] : ''}）</div>`;
@@ -2463,7 +2891,7 @@ function openSearch() {
         currentSession[r.sisterId] = r.sessionId;
         chatCache.setCurrent(r.sisterId, r.sessionId);
         await selectView(r.sisterId);
-        highlightMessage(q);
+        highlightMessage(q, r);
       });
     } catch (e) {
       if (seq !== searchSeq || !$('search-results')) return;
@@ -2486,10 +2914,29 @@ function openSearch() {
   $('search-q').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) run(); });
   setTimeout(() => $('search-q')?.focus(), 60);
 }
-function highlightMessage(q) {
-  const bubbles = [...document.querySelectorAll('#messages .bubble')];
-  const hit = bubbles.find(b => (b.dataset.raw || '').toLowerCase().includes(q.toLowerCase()));
-  if (!hit) return;
+async function highlightMessage(q, hitInfo) {
+  const find = () => [...document.querySelectorAll('#messages .bubble')]
+    .find(b => (b.dataset.raw || '').toLowerCase().includes(q.toLowerCase()));
+  let hit = find();
+  if (!hit && hitInfo?.sisterId && hitInfo?.sessionId) {
+    // Old hit beyond the incremental window: load the full recent
+    // history once and look again before giving up.
+    try {
+      const { messages } = await api(
+        `/api/accounts/${hitInfo.sisterId}/history?session_id=${encodeURIComponent(hitInfo.sessionId)}`,
+        { timeoutMs: 30000, retries: 1 });
+      const cached = chatCache.getHistory(hitInfo.sisterId, hitInfo.sessionId) || [];
+      const merged = SistersCache.mergeMessages(cached, messages);
+      chatCache.setHistory(hitInfo.sisterId, hitInfo.sessionId, merged);
+      if (view === hitInfo.sisterId && currentSession[view] === hitInfo.sessionId)
+        renderHistoryMessages(view, merged, { preserveScroll: true });
+      hit = find();
+    } catch {}
+  }
+  if (!hit) {
+    toast('这条比较旧，当前对话里没定位到（只加载了最近一段），搜索结果里的摘要就是原文片段');
+    return;
+  }
   hit.scrollIntoView({ behavior: 'smooth', block: 'center' });
   hit.classList.add('flash');
   setTimeout(() => hit.classList.remove('flash'), 2400);
@@ -2513,6 +2960,7 @@ async function downloadExport(url, filename, btn) {
   if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
   try {
     const res = await fetch(url, { credentials: 'same-origin' });
+    if (res.status === 401) { handleUnauthorized(); throw new Error('登录已过期'); }
     if (!res.ok) {
       const d = await res.json().catch(() => ({}));
       throw new Error(d.error || 'HTTP ' + res.status);
@@ -2538,13 +2986,24 @@ function openExport() {
         <button class="btn btn-ghost" id="export-group-json">JSON</button>
         <button class="btn btn-ghost" onclick="closeModal()">取消</button></div>`);
     const download = (name, text, type) => { saveBlob(name, new Blob([text], { type })); closeModal(); };
+    const mediaLine = m => (m.media || []).map(x => {
+      const src = x.source || {};
+      const ref = src.path || src.url || (src.id ? 'upload:' + src.id : '') || x.fallbackUrl || '';
+      return `- [${x.kind || 'file'}] ${x.name || ''}${ref ? ' · ' + ref : ''}`;
+    }).join('\n');
     $('export-group-md').onclick = () => {
-      const rows = chatCache.getGroup().map(m =>
-        `## ${m.who === 'me' ? '老公' : sister(m.who)?.name || m.who} · ${fmtTime(m.ts)}\n\n${SistersMarkdown.sanitizeInternalMarkers(m.text || '')}\n`);
+      const rows = chatCache.getGroup().map(m => {
+        const stage = STAGE_LABEL[m.stage] ? `（阶段：${STAGE_LABEL[m.stage].replace(' · ', '')}）` : '';
+        const media = mediaLine(m);
+        return `## ${m.who === 'me' ? '老公' : sister(m.who)?.name || m.who}${stage} · ${fmtTime(m.ts)}\n\n${SistersMarkdown.sanitizeInternalMarkers(m.text || '')}${media ? '\n\n附件：\n' + media : ''}\n`;
+      });
       download('樱璃小筑-群聊.md', '# 小筑群聊\n\n' + rows.join('\n'), 'text/markdown');
     };
     $('export-group-json').onclick = () =>
-      download('樱璃小筑-群聊.json', JSON.stringify({ app: 'sisters-web', group: chatCache.getGroup() }, null, 2), 'application/json');
+      download('樱璃小筑-群聊.json', JSON.stringify({ app: 'sisters-web',
+        group: chatCache.getGroup().map(m => ({ ...m,
+          stageLabel: STAGE_LABEL[m.stage]?.replace(' · ', '') || '',
+          media: m.media || [] })) }, null, 2), 'application/json');
     return;
   }
   const s = sister(view);
@@ -2574,10 +3033,19 @@ const TRUST_LABEL = { high: '高', medium: '中', low: '低' };
 const isPinnedCard = c => !!PIN_KIND_LABEL[c?.kind];
 function memoryChainOf(card) {
   const byId = id => memoryCards.find(c => c.id === id);
+  const visited = new Set();
   let root = card;
-  while (root?.supersedes && byId(root.supersedes)) root = byId(root.supersedes);
+  while (root?.supersedes && byId(root.supersedes) && !visited.has(root.id)) {
+    visited.add(root.id);
+    root = byId(root.supersedes);
+  }
   const out = [];
-  for (let c = root; c; c = c.superseded_by ? byId(c.superseded_by) : null) out.push(c);
+  visited.clear();
+  for (let c = root; c && !visited.has(c.id);
+       c = c.superseded_by ? byId(c.superseded_by) : null) {
+    visited.add(c.id);
+    out.push(c);
+  }
   return out;
 }
 function pinnedSourceText(c) {
@@ -2667,10 +3135,14 @@ async function openMemoryPanel() {
     const card = memoryCards.find(c => c.id === cardId);
     const injectFor = new Set(card.injectFor);
     cb.checked ? injectFor.add(sisterId) : injectFor.delete(sisterId);
-    const { card: updated } = await api('/api/memory/cards/' + cardId,
-      { method: 'PUT', body: JSON.stringify({ injectFor: [...injectFor] }) });
-    Object.assign(card, updated);
-    toast(cb.checked ? `新对话会自动带上这条给 ${sister(sisterId).name}` : `已取消自动带给 ${sister(sisterId).name}`);
+    cb.disabled = true;
+    try {
+      const { card: updated } = await api('/api/memory/cards/' + cardId,
+        { method: 'PUT', body: JSON.stringify({ injectFor: [...injectFor] }) });
+      Object.assign(card, updated);
+      toast(cb.checked ? `新对话会自动带上这条给 ${sister(sisterId).name}` : `已取消自动带给 ${sister(sisterId).name}`);
+    } catch (e) { cb.checked = !cb.checked; toast('开关失败，已恢复：' + e.message); }
+    finally { cb.disabled = false; }
   });
   document.querySelectorAll('[data-mem-edit]').forEach(b => b.onclick = () =>
     editMemoryCard(memoryCards.find(c => c.id === b.dataset.memEdit)));
@@ -2709,7 +3181,8 @@ function editMemoryCard(card) {
     <div class="modal-actions"><button class="btn btn-ghost" id="mem-back">返回</button>
     <button class="btn btn-primary" id="mem-save">${pinned ? '保存为新版' : '保存'}</button></div>`);
   $('mem-back').onclick = openMemoryPanel;
-  $('mem-save').onclick = async () => {
+  $('mem-save').onclick = async e => {
+    if (e.target.disabled) return; e.target.disabled = true;
     const body = { category: $('mem-cat').value, title: $('mem-title').value,
       content: $('mem-content').value };
     if (pinned) { body.kind = $('mem-kind').value; body.trust = $('mem-trust').value; }
@@ -2727,17 +3200,23 @@ function editMemoryCard(card) {
         toast('记忆卡已保存');
       }
       openMemoryPanel();
-    } catch (e) { toast('保存失败：' + e.message); }
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); }
   };
 }
 // 气泡钉选: pin one message as decision/fact/open_question into the
 // memory sync center, with source (message/channel/speaker/time) kept.
-function openPinModal({ who, name, text, wrap, btn }) {
+async function openPinModal({ who, name, text, wrap, btn }) {
+  if (wrap?.dataset.pinned &&
+      !confirm('这条已经钉选过啦，还要再钉一次吗？')) return;
   const channel = view === 'group' ? 'group' : view;
   const where = channel === 'group' ? '群聊' : '与' + sister(channel).name + '单聊';
   const ts = Number(wrap?.dataset.ts) || Date.now();
   const messageId = wrap?.dataset.messageId || wrap?.dataset.clientMsgId ||
     wrap?.dataset.turnId || null;
+  await loadMemory().catch(() => {});
+  const dup = memoryCards.find(c => !c.superseded_by &&
+    ((messageId && c.pinnedFrom?.messageId === messageId) || c.content === text));
+  if (dup && !confirm(`这条好像已经钉选过（「${dup.title}」），还要再钉一次吗？`)) return;
   openModal(`<h2>📌 钉选这条消息</h2>
     <div class="sub">钉成决定/事实/待定问题，进「共享 → 记忆同步」，
     带来源（${where} · ${escapeHtml(name)} · ${fmtTime(ts)}），以后改版不覆盖旧版。</div>
@@ -2755,7 +3234,8 @@ function openPinModal({ who, name, text, wrap, btn }) {
       <input id="pin-title" class="modal-input" placeholder="标题（可改）"
         value="${escapeHtml(text.split('\n')[0].slice(0, 40))}">
     </div>
-    <textarea id="pin-content" rows="6">${escapeHtml(text.slice(0, 4000))}</textarea>
+    ${text.length > 4000 ? `<div class="meta">长气泡全文钉选，共 ${text.length} 字，不截断。</div>` : ''}
+    <textarea id="pin-content" rows="6">${escapeHtml(text)}</textarea>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
     <button class="btn btn-primary" id="pin-save">钉选保存</button></div>`);
   $('pin-save').onclick = async e => {
@@ -2768,6 +3248,7 @@ function openPinModal({ who, name, text, wrap, btn }) {
           sessionId: channel === 'group' ? null : (currentSession[channel] || null),
           speaker: who, speakerName: name, ts } }) });
       if (btn) btn.textContent = '📌 已钉选';
+      if (wrap) wrap.dataset.pinned = '1';
       closeModal();
       toast('钉好啦，在「共享 → 记忆同步」里看');
     } catch (err) { e.target.disabled = false; toast('钉选失败：' + err.message); }
@@ -2837,17 +3318,19 @@ function openMemoryImport(prefill = '', source = '粘贴导入') {
       updateGo();
     } catch (e) { toast(e.message); }
   };
-  $('mem-import-go').onclick = async () => {
+  $('mem-import-go').onclick = async e => {
+    if (e.target.disabled) return;
     if (!previewRows) { toast('先点「预览去重」确认一遍'); return; }
     const selected = [...document.querySelectorAll('[data-mem-row]:checked')]
       .map(cb => Number(cb.dataset.memRow));
     if (!selected.length) { toast('没有勾选要导入的条目'); return; }
+    e.target.disabled = true;
     try {
       const r = await api('/api/memory/import-text', { method: 'POST',
         body: JSON.stringify({ text: $('mem-import-text').value, source, selected }) });
       toast(`导入了 ${r.added} 张记忆卡${r.skipped ? `，跳过 ${r.skipped} 条` : ''}`);
       openMemoryPanel();
-    } catch (e) { toast('导入失败：' + e.message); }
+    } catch (err) { e.target.disabled = false; toast('导入失败：' + err.message); }
   };
   if (prefill) $('mem-import-check').click(); // harvested list: preview at once
 }
@@ -2921,7 +3404,8 @@ async function openPromptPicker() {
     const p = promptLibrary.find(x => x.id === b.dataset.usePrompt);
     const box = $('composer');
     box.value = (box.value ? box.value + '\n' : '') + p.text;
-    autoGrow(); saveDraft(); closeModal(); box.focus();
+    autoGrow(); saveDraft(); updateSendState(); updateMentionHint();
+    closeModal(); box.focus();
   });
   document.querySelectorAll('[data-edit-prompt]').forEach(b => b.onclick = () =>
     editPrompt(promptLibrary.find(x => x.id === b.dataset.editPrompt)));
@@ -2939,13 +3423,14 @@ function editPrompt(p) {
     <div class="modal-actions"><button class="btn btn-ghost" id="prompt-back">返回</button>
     <button class="btn btn-primary" id="prompt-save">保存</button></div>`);
   $('prompt-back').onclick = openPromptPicker;
-  $('prompt-save').onclick = async () => {
+  $('prompt-save').onclick = async e => {
+    if (e.target.disabled) return; e.target.disabled = true;
     const body = { title: $('prompt-title').value, text: $('prompt-text').value };
     try {
       if (p) await api('/api/prompts/' + p.id, { method: 'PUT', body: JSON.stringify(body) });
       else await api('/api/prompts', { method: 'POST', body: JSON.stringify(body) });
       openPromptPicker();
-    } catch (e) { toast('保存失败：' + e.message); }
+    } catch (err) { e.target.disabled = false; toast('保存失败：' + err.message); }
   };
 }
 $('prompt-btn').onclick = openPromptPicker;
@@ -3008,7 +3493,7 @@ async function openScheduled() {
         <div class="name">${escapeHtml(it.text.slice(0, 60))}</div>
         <div class="meta">${targetName(it.target)} · ${it.enabled ? '下次 ' : ''}${new Date(it.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' })}（${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区')}）
           · ${it.repeat === 'daily' ? '每天' : it.repeat === 'weekly' ? '每周' : '一次'}
-          ${it.enabled ? '' : '· 已停用'}${it.lastResult ? '<br>上次：' + escapeHtml(it.lastResult) : ''}</div></div>
+          ${it.enabled ? '' : '· 已停用'}${it.attempts ? ` · 已尝试 ${it.attempts} 次` : ''}${it.nextRetryAt ? `<br>下次重试：${new Date(it.nextRetryAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}${it.lastResult ? '<br>上次：' + escapeHtml(it.lastResult) : ''}</div></div>
         <button class="btn btn-ghost" data-sched-toggle="${it.id}">${it.enabled ? '停用' : '启用'}</button>
         <button class="btn btn-danger" data-sched-del="${it.id}">删</button></div>`).join('')
       : '<div class="session-empty">还没有定时消息</div>'}</div>
@@ -3032,22 +3517,29 @@ async function openScheduled() {
   soon.setMinutes(0, 0, 0);
   at.value = new Date(soon.getTime() - soon.getTimezoneOffset() * 60e3).toISOString().slice(0, 16);
   document.querySelectorAll('[data-sched-toggle]').forEach(b => b.onclick = async () => {
+    if (b.disabled) return;
     const it = items.find(x => x.id === b.dataset.schedToggle);
-    await api('/api/scheduled/' + it.id, { method: 'PUT', body: JSON.stringify({ enabled: !it.enabled }) });
-    openScheduled();
+    if (!it.enabled && it.repeat === 'once' && new Date(it.at).getTime() < Date.now() &&
+        !confirm('这条定时消息的时间已经过了，启用后会马上发送，确认启用吗？')) return;
+    b.disabled = true;
+    try {
+      await api('/api/scheduled/' + it.id, { method: 'PUT', body: JSON.stringify({ enabled: !it.enabled }) });
+      openScheduled();
+    } catch (e) { b.disabled = false; toast('操作失败：' + e.message); }
   });
   document.querySelectorAll('[data-sched-del]').forEach(b => b.onclick = async () => {
     if (!confirm('删除这条定时消息？')) return;
     await api('/api/scheduled/' + b.dataset.schedDel, { method: 'DELETE' });
     openScheduled();
   });
-  $('sched-new').onclick = async () => {
+  $('sched-new').onclick = async e => {
+    if (e.target.disabled) return; e.target.disabled = true;
     try {
       await api('/api/scheduled', { method: 'POST', body: JSON.stringify({
         text: $('sched-text').value, target: $('sched-target').value,
         at: new Date($('sched-at').value).toISOString(), repeat: $('sched-repeat').value }) });
       toast('定时消息已添加'); openScheduled();
-    } catch (e) { toast('添加失败：' + e.message); }
+    } catch (err) { e.target.disabled = false; toast('添加失败：' + err.message); }
   };
 }
 $('rail-scheduled').onclick = () => openScheduled();

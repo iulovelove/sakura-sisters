@@ -32,8 +32,10 @@
   }
   // Returns { text, blocks } where each block is replaced by a sentinel
   // line \uE001<n>\uE002 in text; blocks[n] is the label array.
+  const SENTINEL_RE = /[\uE000-\uE004]/g;
   function extractOptionBlocks(src) {
     const blocks = [];
+    src = String(src || '').replace(SENTINEL_RE, '');
     const text = String(src || '').replace(OPTION_BLOCK_RE, (whole, body) => {
       const labels = parseOptionLabels(body);
       if (!labels.length) return whole;
@@ -84,28 +86,62 @@
   // Muse history verbatim. It must never surface: not in the user bubble,
   // history, search or export — only the user's own words show. Already-
   // sent blocks in old history are stripped here on every render/read.
+  // Remove [opener … closer] blocks by index scanning (linear), not
+  // lazy regex over the whole text: a long message full of unclosed
+  // openers used to make the regexes quadratic.
+  function removeBlocks(s, openers, closer) {
+    for (const opener of openers) {
+      let from = 0;
+      for (;;) {
+        const i = s.indexOf(opener, from);
+        if (i < 0) break;
+        // '[共享记忆卡]' in ordinary prose is not a hidden block opener.
+        const next = s[i + opener.length];
+        if (!opener.endsWith('：') && next && !'] ·'.includes(next)) {
+          from = i + opener.length; continue;
+        }
+        // Opener may carry a suffix up to ']' (e.g. [共享技能：x]).
+        const openEnd = s.indexOf(']', i);
+        if (openEnd < 0) { s = s.slice(0, i); break; }
+        const j = s.indexOf(closer, openEnd);
+        if (j < 0) { s = s.slice(0, i); break; } // truncated block: drop tail
+        s = s.slice(0, i) + s.slice(j + closer.length).replace(/^\s+/, '');
+        from = i;
+      }
+    }
+    return s;
+  }
+  const GROUP_TAIL_RE = /\n\n(?:这是「(?:评审流|指挥官模式)」|你是 [^\n]{0,20}(?:，第一个回复|，负责评审汇总|，指挥官|，按分工)|轮到你了|【[^】]{0,40}(?:刚刚回复|的回答摘录|的成果摘录|的拆解与分工)[^】]*】|以上是姐妹回答|回复第一行先写|（[^\n]{0,30}更早已回复)/;
   function stripHiddenContext(src) {
-    let s = String(src || '');
-    s = s.replace(/\[樱璃小筑共享记忆[^\]]*\][\s\S]*?\[\/共享记忆\]\s*/g, '');
-    s = s.replace(/\[共享技能：[^\]]*\][\s\S]*?\[\/共享技能\]\s*/g, '');
-    s = s.replace(/\[共享知识：[^\]]*\][\s\S]*?\[\/共享知识\]\s*/g, '');
-    s = s.replace(/\[共享记忆\][\s\S]*?\[\/共享记忆\]\s*/g, '');
-    s = s.replace(/\[小筑选项约定\][\s\S]*?\[\/小筑选项约定\]\s*/g, '');
-    // Truncated history (display_text preview cut mid-block) has no
-    // closing tag: drop from the opener to the end rather than leak
-    // the whole memory/skill/note payload into the bubble.
-    s = s.replace(/\[(?:樱璃小筑共享记忆|共享记忆|共享技能：|共享知识：|小筑选项约定)[\s\S]*$/, '');
-    // Orphan closers from a block whose opener was cut off.
-    s = s.replace(/\[\/(?:共享记忆|共享技能|共享知识)\]\s*/g, '');
-    // Memory/note sync requests: keep a short label, hide the payload.
-    if (/^老公让我把下面这些共享记忆同步给你/.test(s.trim()))
+    // Preserve \uE001<n>\uE002 option-card sentinels inserted by
+    // extractOptionBlocks (raw input sentinels are stripped there, so
+    // they cannot be forged); strip other sentinel chars.
+    let s = String(src || '').replace(/[\uE000\uE003\uE004]/g, '');
+    if (s.includes('[')) {
+      s = removeBlocks(s, ['[樱璃小筑共享记忆', '[共享记忆'], '[/共享记忆]');
+      s = removeBlocks(s, ['[共享技能：'], '[/共享技能]');
+      s = removeBlocks(s, ['[共享知识：'], '[/共享知识]');
+      s = removeBlocks(s, ['[小筑选项约定'], '[/小筑选项约定]');
+      s = s.replace(/\[\/(?:共享记忆|共享技能|共享知识|小筑选项约定)\]\s*/g, '');
+    }
+    const trimmed = s.trim();
+    if (/^老公让我把下面这些共享记忆同步给你/.test(trimmed))
       return '（共享记忆同步）';
-    if (/^请把下面这条共享知识记进你的长期记忆/.test(s.trim()))
+    if (/^请把下面这条共享知识记进你的长期记忆/.test(trimmed))
       return '（共享知识同步）';
-    // Group relay wrapper in a sister's own history: show only 老公原话.
-    const relay = /^【小筑群聊 · 接力聊天】老公在群聊里说：\n([\s\S]*?)(?:\n\n(?:你是 |【[^】]+ 刚刚回复】)|$)/.exec(s.trim());
-    if (relay) s = relay[1].trim();
-    return s.trim();
+    // Group wrappers in a sister's own history (parallel head / relay /
+    // review / commander): show only 老公's own words, never the
+    // routing instructions, digests or decomposition scaffolding.
+    const head = /^【小筑群聊(?: · 接力聊天)?】老公(?:在群聊里)?说：\n([\s\S]*)$/.exec(trimmed);
+    if (head) {
+      let body = head[1];
+      const tail = GROUP_TAIL_RE.exec(body);
+      if (tail) body = body.slice(0, tail.index);
+      return body.trim();
+    }
+    // Lead summary prompts that start with answer/result digests.
+    if (/^【[^】]{0,40}的(?:回答|成果)摘录/.test(trimmed)) return '（群聊汇总）';
+    return trimmed;
   }
   function sanitizeInternalMarkers(src, replacement) {
     let s = stripHiddenContext(src);
@@ -130,22 +166,29 @@
     return null;
   }
   function inline(s) {
-    // s is already escaped; apply inline marks on escaped text
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
-    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt, url) => {
-      const u = safeUrl(url.replace(/&amp;/g, '&'));
-      return u ? `<img class="md-img" src="${escapeHtml(u)}" alt="${alt}" loading="lazy">` : alt;
+    // s is already escaped. Code spans are literal: no linkify / bold /
+    // markdown-link rewriting inside backticks.
+    const codes = [];
+    s = s.replace(/`([^`]+)`/g, (m, code) => {
+      codes.push(code);
+      return '\uE003' + (codes.length - 1) + '\uE004';
     });
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
-      const u = safeUrl(url.replace(/&amp;/g, '&'));
-      return u ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
-    });
-    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (m, pre, url) =>
-      `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
-    return s;
+    if (s.length <= 20000) {
+      s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      s = s.replace(/(^|[^*])\*([^\*\n]+)\*/g, '$1<em>$2</em>');
+      s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+      s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt, url) => {
+        const u = safeUrl(url.replace(/&amp;/g, '&'));
+        return u ? `<img class="md-img" src="${escapeHtml(u)}" alt="${alt}" loading="lazy">` : alt;
+      });
+      s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+        const u = safeUrl(url.replace(/&amp;/g, '&'));
+        return u ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
+      });
+      s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (m, pre, url) =>
+        `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+    }
+    return s.replace(/\uE003(\d+)\uE004/g, (m, n) => '<code>' + codes[Number(n)] + '</code>');
   }
   const CHIP_SENTINEL = '\uE000';
   function renderMarkdown(src) {
@@ -215,7 +258,7 @@
   }
   function stripMarkdown(src) {
     return sanitizeInternalMarkers(src)
-      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/```[^`]*```/g, ' ')
       .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
       .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
       .replace(/[#>*`~_-]{1,3}/g, ' ')

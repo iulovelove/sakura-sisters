@@ -65,6 +65,7 @@
     else if ((src.type === 'http' || src.type === 'url') && src.url) keys.push('url:' + canonHttpUrl(src.url));
     else if ((src.type === 'data' || src.type === 'local') && src.url)
       keys.push('data:' + src.url.length + ':' + hashStr(src.url.slice(0, 256) + src.url.slice(-256)));
+    else if (src.type === 'upload' && src.id) keys.push('upload:' + src.id);
     if (m.fallbackUrl) keys.push('url:' + canonHttpUrl(m.fallbackUrl));
     // A daemon file and its signed-CDN fallback are the same image; the
     // basename bridges copies where only one side kept the fallback.
@@ -73,7 +74,7 @@
     return [...new Set(keys)];
   }
   const mediaKey = m => mediaKeys(m)[0] || null;
-  const SOURCE_RANK = { daemon: 0, http: 1, url: 1, data: 2, local: 3 };
+  const SOURCE_RANK = { daemon: 0, http: 1, url: 1, upload: 2, data: 3, local: 4 };
   // Collapse duplicate copies of the same media within one message
   // (live append + SSE replay + history extras used to stack 3 images).
   function dedupeMedia(list) {
@@ -94,12 +95,24 @@
     }
     return out;
   }
-  // Drop media that can't survive a reload (blob:/data: URLs) or is huge.
+  // Drop media that can't survive a reload (blob: URLs). Real data:
+  // images (mime-checked, size-capped) and upload refs (老公's own
+  // attachments) DO survive: dropping them made group images vanish
+  // on refresh. Total-size prune still bounds the blob.
+  const MAX_DATA_URL = 900_000;
   function cleanMedia(media) {
     if (!Array.isArray(media)) return undefined;
-    const kept = media.filter(m => m && m.source &&
-      (m.source.type === 'daemon' || m.source.type === 'url' || m.source.type === 'http'))
-      .map(m => ({ kind: m.kind, mime: m.mime, name: m.name, size: m.size,
+    const kept = media.filter(m => {
+      if (!m || !m.source) return false;
+      const t = m.source.type;
+      if (t === 'daemon' || t === 'url' || t === 'http') return true;
+      if (t === 'upload') return !!m.source.id;
+      if (t === 'data') return typeof m.source.url === 'string' &&
+        m.source.url.startsWith('data:image/') &&
+        m.source.url.length <= MAX_DATA_URL &&
+        /^image\//.test(m.mime || '');
+      return false;
+    }).map(m => ({ kind: m.kind, mime: m.mime, name: m.name, size: m.size,
         source: m.source, fallbackUrl: m.fallbackUrl, key: m.key || mediaKey(m) }));
     const deduped = dedupeMedia(kept);
     return deduped.length ? deduped : undefined;
@@ -398,22 +411,46 @@
       const h = cleanMessage(raw);
       if (!h || h.role === 'user' || !(h.media || []).length) continue;
       const ht = identityText(h.text);
-      let idx = -1;
-      for (let i = out.length - 1; i >= 0; i--) {
+      const hKeys = h.media.flatMap(mediaKeys);
+      let best = -1, bestScore = -1;
+      for (let i = 0; i < out.length; i++) {
         const g = out[i];
-        if (g.who !== who) continue;
+        if (g.who !== who || g.pendingReply) continue;
+        if (strongContradiction(g, { ...h, who })) continue;
         const gt = identityText(g.text);
-        const textMatch = ht.length >= 8 && gt &&
-          (gt === ht || gt.includes(ht) || ht.includes(gt));
-        if (textMatch || sameMessage(g, { ...h, who })) { idx = i; break; }
+        let score = -1;
+        if (ht && gt) {
+          // Caption must actually identify THIS bubble: exact, or a
+          // substantial prefix/suffix/contained chunk. A short caption
+          // contained in a long unrelated reply used to贴错气泡.
+          if (gt === ht) score = 100;
+          else if (ht.length >= 8 && (gt.startsWith(ht) || gt.endsWith(ht))) score = 80;
+          else if (ht.length >= 12 && gt.includes(ht) && ht.length / gt.length >= 0.35) score = 60;
+          else if (gt.length >= 12 && ht.includes(gt) && gt.length / ht.length >= 0.35) score = 55;
+        } else if (!ht && !gt) {
+          score = 40; // pure-image history -> pure-image/empty group bubble
+        } else if (ht && !gt) {
+          score = 30; // captioned image -> empty group bubble awaiting media
+        }
+        if (score < 0) continue;
+        // Already carrying this exact media: prefer it (dedupe no-op)
+        // over attaching a second copy to a neighbouring bubble.
+        const gKeys = (g.media || []).flatMap(mediaKeys);
+        if (hKeys.some(k => gKeys.includes(k))) score += 50;
+        if (g.ts && h.ts) {
+          const dt = Math.abs(g.ts - h.ts);
+          if (dt > 2 * 3600e3 && score < 80) continue; // far apart: not same reply
+          score += Math.max(0, 20 - dt / 60000); // nearer in time wins ties
+        }
+        if (score >= bestScore) { bestScore = score; best = i; } // latest wins ties
       }
-      if (idx < 0) continue;
-      const before = out[idx].media.length;
-      out[idx] = { ...out[idx],
-        media: dedupeMedia([...out[idx].media, ...h.media]),
-        id: out[idx].id || h.id,
-        seq: Number.isFinite(out[idx].seq) ? out[idx].seq : h.seq };
-      if (out[idx].media.length > before && !changed.includes(idx)) changed.push(idx);
+      if (best < 0) continue;
+      const before = out[best].media.length;
+      out[best] = { ...out[best],
+        media: dedupeMedia([...out[best].media, ...h.media]),
+        id: out[best].id || h.id,
+        seq: Number.isFinite(out[best].seq) ? out[best].seq : h.seq };
+      if (out[best].media.length > before && !changed.includes(best)) changed.push(best);
     }
     for (const m of out) if (!m.media.length) delete m.media;
     return { messages: out, changed };
@@ -468,18 +505,51 @@
       }
     } catch { data = empty(); }
 
+    const byteLen = str => typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(str).length
+      : unescape(encodeURIComponent(str)).length;
     function prune() {
-      // Cap histories count (oldest first), then total size.
+      // Cap histories count (oldest first), then total UTF-8 bytes
+      // (Chinese text is 3 bytes/char: char length under-counted and
+      // blew the localStorage quota).
       const entries = Object.entries(data.histories)
         .sort((a, b) => (b[1].t || 0) - (a[1].t || 0));
       data.histories = Object.fromEntries(entries.slice(0, MAX_HISTORIES));
       let json = JSON.stringify(data);
-      while (json.length > MAX_BYTES) {
+      let guard = 0;
+      while (byteLen(json) > MAX_BYTES && guard++ < 1000) {
         const keys = Object.keys(data.histories)
           .sort((a, b) => (data.histories[a].t || 0) - (data.histories[b].t || 0));
-        if (keys.length) { delete data.histories[keys[0]]; }
+        if (keys.length > 1) { delete data.histories[keys[0]]; }
         else if (data.group.length > 20) { data.group = data.group.slice(-20); }
-        else break;
+        else if (keys.length && data.histories[keys[0]].messages.length > 20) {
+          const h = data.histories[keys[0]];
+          h.messages = h.messages.slice(-20);
+        } else if (data.group.length > 1) { data.group = data.group.slice(1); }
+        else if (keys.length && data.histories[keys[0]].messages.length > 1) {
+          data.histories[keys[0]].messages =
+            data.histories[keys[0]].messages.slice(1);
+        } else {
+          // One oversized message left: truncate its text (marked)
+          // rather than failing every save from now on.
+          const lists = [data.group,
+            ...Object.values(data.histories).map(h => h.messages)];
+          let cut = false;
+          for (const list of lists) for (const m of list) {
+            if ((m.text || '').length > 1000) {
+              m.text = m.text.slice(0, Math.floor(m.text.length / 2)) +
+                '\n…（缓存空间不足，此条已截断，完整版在原对话里）';
+              cut = true;
+            }
+            if (m.media) { // data: payloads are the usual hog
+              const before = m.media.length;
+              m.media = m.media.filter(x => x.source?.type !== 'data');
+              if (!m.media.length) delete m.media;
+              if (m.media?.length !== before) cut = true;
+            }
+          }
+          if (!cut) break;
+        }
         json = JSON.stringify(data);
       }
       return json;
@@ -553,6 +623,7 @@
       },
       getView() { return data.view; },
       setView(v) { data.view = v; save(); },
+      clearAll() { data = empty(); save(); },
       clearAccount(id) {
         delete data.sessions[id]; delete data.current[id];
         for (const k of Object.keys(data.histories))
