@@ -20,7 +20,7 @@ assert.strictEqual(M.mentionQuery('@墨璃 你好', 5), null, 'closed mention, n
 assert.strictEqual(M.mentionQuery('没有艾特', 4), null);
 assert.strictEqual(M.mentionQuery('a@', 2), null, 'glued to word char');
 
-assert.strictEqual(M.mentionCandidates('').length, 4);
+assert.strictEqual(M.mentionCandidates('').length, 6);
 assert.deepStrictEqual(M.mentionCandidates('墨').map(c => c.id), ['moli']);
 assert.deepStrictEqual(M.mentionCandidates('ta').map(c => c.id), ['takagi']);
 assert.deepStrictEqual(M.mentionCandidates('所').map(c => c.id), ['all']);

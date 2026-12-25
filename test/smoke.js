@@ -9,7 +9,7 @@ const assert = require('assert');
 
 const PORT = 18787;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sisters-test-'));
-const env = { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, BARK_KEY: '', NOTIFY_POLL_MS: '0', SISTERS_MUSE_TIMEOUT_MS: '1000',
+const env = { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, BARK_KEY: '', NOTIFY_POLL_MS: '0', SISTERS_MUSE_TIMEOUT_MS: '1000', CODEX_BIN: '/nonexistent-codex-bin', DEEPSEEK_API_KEY: '',
   SISTERS_PASSWORD: 'test-password-123', SISTERS_SECRET: 'test-secret-0123456789abcdef' };
 const srv = spawn('node', ['server.js'], { cwd: path.join(__dirname, '..'), env });
 let out = '';
@@ -41,7 +41,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const auth = { cookie, 'content-type': 'application/json' };
 
     const state = await (await fetch(base + '/api/state', { headers: auth })).json();
-    assert.strictEqual(state.accounts.length, 3);
+    assert.strictEqual(state.accounts.length, 5);
     assert(state.accounts.every(a => !a.hasCookie));
 
     // per-account auth failure must NOT look like site logout (401):
@@ -66,7 +66,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert.strictEqual(relayRes.status, 200);
     const relayBody = await relayRes.text();
     const relayIds = [...relayBody.matchAll(/event: result\ndata: \{"id":"(\w+)"/g)].map(m => m[1]);
-    assert.deepStrictEqual(relayIds, ['takagi', 'moli', 'xiaolin'], 'relay order wrong: ' + relayBody);
+    assert.deepStrictEqual(relayIds, ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue'], 'relay order wrong: ' + relayBody);
     assert(relayBody.includes('event: done'), 'relay missing done event');
 
     // fake cookie: must be stored encrypted and validation must not claim ok
@@ -165,7 +165,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const badTargets = await fetch(base + '/api/group', { method: 'POST', headers: auth,
       body: JSON.stringify({ text: 'hi', targets: ['bogus'], sessionIds: {}, attachmentIds: [] }) });
     const badIds = [...(await badTargets.text()).matchAll(/event: result\ndata: \{"id":"(\w+)"/g)].map(m => m[1]);
-    assert.strictEqual(badIds.length, 3, 'invalid targets fall back to everyone');
+    assert.strictEqual(badIds.length, 5, 'invalid targets fall back to everyone');
 
     // PWA: manifest + service worker + icons served with right types
     const manifest = await fetch(base + '/manifest.webmanifest');
@@ -284,7 +284,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       body: JSON.stringify({ category: '偏好', title: '称呼', content: '叫他老公' }) });
     assert.strictEqual(memCreate.status, 200);
     const memCard = (await memCreate.json()).card;
-    assert.strictEqual(memCard.injectFor.length, 3);
+    assert.strictEqual(memCard.injectFor.length, 5);
     const memImport = await fetch(base + '/api/memory/import-text', { method: 'POST', headers: auth,
       body: JSON.stringify({ text: '## 项目\n- 樱璃小筑：三姐妹网页版\n- 血糖目标 5.5' }) });
     assert.strictEqual((await memImport.json()).added, 2);
@@ -310,10 +310,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert.strictEqual(sched.status, 200);
     const searchRes = await (await fetch(base + '/api/search?q=' +
       encodeURIComponent('水饺'), { headers: auth })).json();
-    assert(searchRes.scannedSisters <= 1, 'only fake-cookie sister scanned, no real sends');
+    assert(searchRes.scannedSisters <= 3, 'only fake-cookie sister scanned, no real sends');
     assert.deepStrictEqual(searchRes.results, []);
     const board = await (await fetch(base + '/api/status-board', { headers: auth })).json();
-    assert.strictEqual(board.board.length, 3);
+    assert.strictEqual(board.board.length, 5);
     assert.strictEqual(board.usage.length, 14);
     assert.strictEqual(board.memoryCards, 3);
     const exportNoCookie = await fetch(base + '/api/accounts/xiaolin/export?format=md', { headers: auth });

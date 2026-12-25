@@ -60,6 +60,8 @@ const files = [
   ['avatars/takagi.jpg', 512, [238, 240, 248], [192, 200, 225]],
   ['avatars/moli.jpg', 512, [240, 238, 244], [70, 64, 92]],
   ['avatars/xiaolin.jpg', 512, [238, 244, 252], [90, 130, 200]],
+  ['avatars/lingshuang.jpg', 512, [236, 240, 248], [110, 140, 190]],
+  ['avatars/mingyue.jpg', 512, [232, 244, 252], [70, 160, 210]],
   ['avatars/group.jpg', 512, cream, pink],
 ];
 for (const [rel, size, bg, fg] of files) {

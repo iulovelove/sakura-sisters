@@ -17,7 +17,7 @@ assert.ok(html.includes('role="alert"'), 'error area announced');
 assert.ok(html.includes('忘记密码了？请联系小筑主人重置'), 'help text is process-only');
 assert.ok((html.match(/width="26" height="26"/g) || []).length >= 3, 'fixed-size avatar placeholders');
 assert.ok(html.includes('id="mention-hint"'), '@ will-reply hint mount');
-assert.ok(css.includes('.login-chips{flex-wrap:nowrap}'), 'avatars 3-in-a-row, no 2+1');
+assert.ok(/\.login-chips\{[^}]*flex-wrap:wrap/.test(css), 'login chips wrap for five members');
 assert.ok(css.includes('#login-eye{right:4px;width:44px;height:44px'), 'eye 44px hit area');
 assert.ok(app.includes("请输入访问密码"), 'empty password clear error');
 assert.ok(app.includes('密码不对，再检查一下（注意大小写）'), 'wrong password generic error');

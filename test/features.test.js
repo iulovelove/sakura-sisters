@@ -13,7 +13,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sisters-feat-'));
 // --- memory cards ---
 const mem = new MemoryStore(dir);
 const c1 = mem.create({ category: '偏好', title: '称呼', content: '叫他老公' });
-assert.strictEqual(c1.injectFor.length, 3);
+assert.strictEqual(c1.injectFor.length, 5);
 assert.strictEqual(mem.create({ category: '乱写', content: 'x' }).category, '其他');
 mem.markSynced([c1.id], 'moli');
 assert(mem.get(c1.id).synced.moli);

@@ -246,7 +246,7 @@ const post = (base, p, body, headers = {}) => fetch(base + p, { method: 'POST',
     const cookie = login.headers.get('set-cookie').split(';')[0];
     const state = await fetch(b.base + '/api/state', { headers: { cookie } });
     assert.strictEqual(state.status, 200, 'state not 500 on corrupt/shape-broken data');
-    assert.strictEqual((await state.json()).accounts.length, 3);
+    assert.strictEqual((await state.json()).accounts.length, 5);
     const files = fs.readdirSync(dir2);
     const corrupt = files.filter(f => f.includes('.corrupt-'));
     assert(corrupt.length >= 3, 'corrupt files isolated: ' + files.join(','));

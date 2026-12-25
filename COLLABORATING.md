@@ -45,3 +45,67 @@
 - `npm test` 含 30 个单元测试 + smoke；smoke 用
   `SISTERS_MUSE_TIMEOUT_MS` 封顶假 Cookie 的外部请求超时，
   全套约 17 秒跑完。生产环境不要设置这个变量。
+
+## 新成员：凌霜 / 溟月（服务器端接入，无 Muse Cookie）
+
+2026-12-25 老公定：小筑新增两位成员，不走 Muse 账号导入，
+在服务器端接入（`lib/providers.js`），id 固定：
+
+- **凌霜**（`lingshuang`，kind `codex`）：Codex 前辈，高冷御姐，
+  银蓝长发黑西装，话少，定位定局与评审兜底。经服务器上的
+  Muse 调用（ChatGPT 订阅，设备码登录），只读沙盒。
+- **溟月**（`mingyue`，kind `deepseek`）：DeepSeek 呆萌鲸鱼娘，
+  蓝渐变长发、呆毛、鲸尾鳍耳、深蓝白女仆装，贪吃白米饭。
+  经 DeepSeek API 流式调用。
+
+两人与三姐妹一样进单聊、群聊四模式、群发、定时消息、记忆同步、
+朋友圈、任务负责人和用量统计；共享记忆/技能/选项约定照常注入。
+没有上游账号，所以：单聊记录存服务器 `data/external-chats.json`
+（每人最近 500 条，`new-session` 即清空），模型上下文只在内存里
+保留最近 20 轮（重启后首条消息会重新注入共享上下文）；没有审批、
+没有主动消息通知；附件暂时看不了，会在回复里明说。未配置时回复
+明说未配置（不假装、不报错），状态看 `/api/state` 的
+`providerStatus`：`ready` / `not-configured` / `not-logged-in`。
+
+### 服务器配置
+
+凌霜（Codex）：
+
+1. 服务器装 Muse（官方安装方式，如 `npm i -g @openai/codex`），
+   确认运行小筑的同一用户能执行 `codex --version`。
+2. 同一用户跑 `codex login --device-auth`，按提示在浏览器里用
+   老公的 ChatGPT 账号授权（Plus 订阅即可，无需 API key）。
+   登录态存在该用户 `~/.codex/`，部署/重装容器时别把这个目录弄丢；
+   若小筑跑在 Docker 里，要把 Muse 和 `~/.codex` 一起挂进容器，
+   或用 `CODEX_BIN` 指向容器内可执行的 codex。
+3. 调用方式固定为 `codex exec --sandbox read-only
+   --skip-git-repo-check -`（prompt 经 stdin，无 shell），
+   她只能读不能改服务器文件。
+
+溟月（DeepSeek）：在服务器环境变量里配 `DEEPSEEK_API_KEY`
+（只进环境变量/密钥管理，永远不进仓库、不进日志）。
+
+环境变量清单（都可选，有默认值）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CODEX_BIN` | `codex` | Muse 路径 |
+| `CODEX_MODEL` | （空） | 传 `--model`，空则用 Codex 默认 |
+| `CODEX_PROFILE` | （空） | 传 `--profile`，空则不用 |
+| `CODEX_TIMEOUT_MS` | `360000` | 单次调用超时 |
+| `CODEX_MAX_CONCURRENT` | `2` | 并发上限，超限排队 |
+| `DEEPSEEK_API_KEY` | （空） | 溟月的 key，空则明说未配置 |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | API 基址（可带 `/v1`） |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | 模型名 |
+| `DEEPSEEK_TIMEOUT_MS` | `360000` | 单次调用超时 |
+
+### 真头像
+
+与现有 `avatarFile` 机制一致：真头像放服务器
+`data/avatars/lingshuang.img`、`data/avatars/mingyue.img`
+（jpg/png/webp/gif 均可，服务端按文件头识别），
+`/api/accounts/<id>/avatar` 优先返回它。没有真头像时回退到
+`public/avatars/lingshuang.jpg` / `mingyue.jpg` 占位图
+（`npm run placeholders` 生成，不进仓库）；推送通知图标走
+`/avatars/<id>.jpg` 静态路径，想要通知里也是真头像，
+在服务器 `public/avatars/` 下再放一份同名 jpg。

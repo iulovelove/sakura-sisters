@@ -21,6 +21,7 @@ const { TaskStore } = require('./lib/tasks');
 const { ExtrasStore } = require('./lib/extras');
 const { MomentsStore } = require('./lib/moments');
 const searchLib = require('./lib/search');
+const providers = require('./lib/providers');
 let docPreview = null;
 try { docPreview = require('./lib/docpreview'); } catch {}
 
@@ -34,10 +35,18 @@ if (!SECRET || SECRET.length < 16) { console.error('SISTERS_SECRET 未设置或�
 const ENC_KEY = crypto.createHash('sha256').update(SECRET).digest();
 
 const SISTERS = [
-  { id: 'takagi', name: 'Takagi', desc: '银白发姐姐' },
-  { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼' },
-  { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结' },
+  { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', kind: 'muse' },
+  { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', kind: 'muse' },
+  { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', kind: 'muse' },
+  // External members (no Muse cookie): 凌霜 via server Muse,
+  // 溟月 via DeepSeek API. See lib/providers.js + COLLABORATING.md.
+  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 银蓝长发黑西装', kind: 'codex' },
+  { id: 'mingyue', name: '溟月', desc: 'DeepSeek 鲸鱼娘 · 蓝渐变长发', kind: 'deepseek' },
 ];
+const isExternal = id => providers.isExternal(id);
+// A sister can receive messages when she has a Muse cookie OR is an
+// external provider member (Codex login / DeepSeek key on the server).
+const canReceive = id => isExternal(id) || !!getCookie(id);
 
 // ---- audit hardening helpers ----
 // Atomic JSON persistence: write tmp + fsync + rename, previous version
@@ -180,6 +189,52 @@ function getCookie(id) {
   try { return decrypt(a.cookieEnc); } catch { return null; }
 }
 
+// ---- external members' single-chat record (local, no upstream) ----
+// Shape mirrors muse.fetchHistory messages ({role,text,media,id,seq,ts})
+// so history/export/search reuse the same rendering. Cap 500/sister.
+const EXTERNAL_CHATS_FILE = path.join(DATA_DIR, 'external-chats.json');
+const EXTERNAL_CHAT_CAP = 500;
+let externalChats = readDataJson(EXTERNAL_CHATS_FILE, {}, v => {
+  if (!isPlainObject(v)) return null;
+  const out = {};
+  for (const id of providers.EXTERNAL_IDS) {
+    const rows = Array.isArray(v[id]) ? v[id] : [];
+    out[id] = rows.filter(m => isPlainObject(m) &&
+      (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
+      .map((m, i) => ({ role: m.role, text: m.text.slice(0, 100000),
+        media: Array.isArray(m.media) ? m.media : [],
+        ...(Array.isArray(m.options) && m.options.length ? { options: m.options } : {}),
+        id: typeof m.id === 'string' ? m.id : id + '-' + i,
+        seq: Number.isFinite(m.seq) ? m.seq : i + 1,
+        ts: Number.isFinite(m.ts) ? m.ts : null }))
+      .slice(-EXTERNAL_CHAT_CAP);
+  }
+  return out;
+});
+for (const id of providers.EXTERNAL_IDS) externalChats[id] ||= [];
+function saveExternalChats() {
+  try { atomicWriteFile(EXTERNAL_CHATS_FILE, JSON.stringify(externalChats)); } catch {}
+}
+function appendExternalChat(id, role, text, extra = {}) {
+  const rows = externalChats[id] || (externalChats[id] = []);
+  const seq = (rows.length ? Math.max(...rows.map(m => m.seq || 0)) : 0) + 1;
+  const msg = { role, text: String(text || ''), media: [],
+    ...(extra.options?.length ? { options: extra.options } : {}),
+    id: id + '-' + seq, seq, ts: Date.now() };
+  rows.push(msg);
+  if (rows.length > EXTERNAL_CHAT_CAP) rows.splice(0, rows.length - EXTERNAL_CHAT_CAP);
+  saveExternalChats();
+  return msg;
+}
+function externalSessions(id) {
+  const rows = externalChats[id] || [];
+  const last = rows[rows.length - 1];
+  return [{ id: 'default', title: '主聊天',
+    updatedAt: last?.ts || null, isPrimary: true, isThread: false,
+    pinned: false, archived: false, unread: 0,
+    snippet: last ? last.text.slice(0, 120) : '' }];
+}
+
 // ---- auth sessions ----
 // Stateless HMAC-signed tokens (lib/session.js) so deploys/container
 // restarts don't log the user out. Logout revokes via a persisted denylist.
@@ -232,6 +287,7 @@ function authed(req) {
 // unary per sister per 10s (concurrent callers share the promise).
 const sessionsCacheSrv = new Map(); // id -> {at, promise}
 function listSessionsCached(id, ttlMs = 10000) {
+  if (isExternal(id)) return Promise.resolve(externalSessions(id));
   const hit = sessionsCacheSrv.get(id);
   if (hit && Date.now() - hit.at < ttlMs) return hit.promise;
   const promise = withConn(id, c => muse.listSessions(c), { retry: true })
@@ -353,6 +409,10 @@ function sendChatQueued(id, sessionId, text, opts = {}) {
   const inner = enqueueSend(id, () => {
     dispatched = true;
     opts?.onDispatch?.(); // 真正开始派发（不再是排队中）
+    if (isExternal(id)) {
+      const sis = SISTERS.find(x => x.id === id) || { id };
+      return providers.sendExternal(sis, text, opts);
+    }
     return withConn(id, c => muse.sendChat(c, sessionId, text, opts), { retry: false });
   }, opts?.signal);
   // A late success (after our deadline) still records the own-reply hash
@@ -850,6 +910,7 @@ const pendingInjected = new Set();
 // session, so the injection ledger must key on that session, not a
 // synthetic 'default' bucket shared across conversations.
 async function resolveSessionKey(sisterId, body) {
+  if (isExternal(sisterId)) return 'default';
   const explicit = body?.sessionKey || body?.sessionId || body?.sessionIds?.[sisterId];
   if (explicit) return String(explicit);
   try {
@@ -870,8 +931,15 @@ async function contextFor(sisterId, body) {
     if (typeof k === 'string' && k.startsWith(sisterId + '|'))
       sent.add(k.slice(sisterId.length + 1));
   const sessionKey = await resolveSessionKey(sisterId, body);
-  for (const k of Object.keys(injectedKeys))
-    if (k.startsWith(sisterId + '|')) sent.add(k.slice(sisterId.length + 1));
+  // External members keep model context in memory only: after a server
+  // restart their history is empty while the injection ledger persists,
+  // so a cold external sister must get the shared prefix again.
+  const coldExternal = isExternal(sisterId) && !providers.hasHistory(sisterId);
+  if (!coldExternal)
+    for (const k of Object.keys(injectedKeys))
+      if (k.startsWith(sisterId + '|')) sent.add(k.slice(sisterId.length + 1));
+  // In-flight reservations always count, cold or not: two concurrent
+  // first sends must not both carry the full prefix.
   for (const k of pendingInjected)
     if (k.startsWith(sisterId + '|')) sent.add(k.slice(sisterId.length + 1));
   const base = buildContextPrefix({ sisterId, skills: shared.listSkills(), notes,
@@ -910,6 +978,16 @@ async function contextFor(sisterId, body) {
 }
 const quotaCache = new Map();
 async function accountState(id) {
+  if (isExternal(id)) {
+    const sis = SISTERS.find(x => x.id === id);
+    // status stays 'ok' so cookie-era frontend gating never blocks her;
+    // the real readiness rides in providerStatus
+    // ('ready' | 'not-configured' | 'not-logged-in').
+    return { id, hasCookie: false, status: 'ok', kind: sis?.kind || null,
+      provider: sis?.kind || null, providerStatus: providers.providerStatus(id),
+      quota: null, checkedAt: null, error: null,
+      quotaCheckedAt: null, quotaStale: false, avatarVersion: avatarVersion(id) };
+  }
   const a = isPlainObject(store.accounts?.[id]) ? store.accounts[id] : {};
   const cached = quotaCache.get(id);
   const quotaAt = cached?.at || (a.checkedAt ? Date.parse(a.checkedAt) : null);
@@ -921,6 +999,7 @@ async function accountState(id) {
   return base;
 }
 async function validateAccount(id, { withQuota = true } = {}) {
+  if (isExternal(id)) return accountState(id);
   const cookie = getCookie(id);
   const fp = cookieFingerprint(cookie);
   if (!isPlainObject(store.accounts)) store.accounts = {};
@@ -964,13 +1043,13 @@ function sniffImageMime(b) {
 let avatarRefreshInFlight = null;
 async function refreshAvatars(cookie, { force = false } = {}) {
   if (!cookie) return false;
-  if (!force && SISTERS.every(sis => Date.now() - avatarVersion(sis.id) * 1000 < AVATAR_TTL && avatarVersion(sis.id))) return true;
+  if (!force && SISTERS.filter(sis => !isExternal(sis.id)).every(sis => Date.now() - avatarVersion(sis.id) * 1000 < AVATAR_TTL && avatarVersion(sis.id))) return true;
   if (avatarRefreshInFlight) return avatarRefreshInFlight;
   avatarRefreshInFlight = (async () => {
     try {
       const profiles = await muse.fetchMuseProfiles(cookie);
       let any = false;
-      for (const sis of SISTERS) {
+      for (const sis of SISTERS.filter(x => !isExternal(x.id))) {
         const url = profiles[sis.name];
         if (!url) continue;
         try {
@@ -1125,6 +1204,8 @@ const server = http.createServer(async (req, res) => {
       if (!pwOk) { att.push(now); loginAttempts.set('ext:' + ip, att); return reply(401, { error: '樱璃小筑密码不对' }); }
       const sister = SISTERS.find(x => x.id === body.sister);
       if (!sister) return reply(400, { error: '请选择要导入的姐姐' });
+      if (isExternal(sister.id))
+        return reply(400, { error: sister.name + ' 不需要导入 Cookie（服务器端接入）' });
       const raw = Array.isArray(body.cookies)
         ? body.cookies.filter(c => c?.name && c?.value != null).map(c => `${c.name}=${c.value}`).join('; ')
         : body.cookie;
@@ -1306,7 +1387,7 @@ const server = http.createServer(async (req, res) => {
         const { send, stop } = startSse(res);
         try {
           await Promise.all(SISTERS.map(async sis => {
-            if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
+            if (!canReceive(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
             try {
               const reply = await sendChatQueued(sis.id, null, text,
                 { onApproval: () => notifyApprovalNeeded(sis) });
@@ -1318,10 +1399,14 @@ const server = http.createServer(async (req, res) => {
         } finally { stop(); }
         return res.end();
       }
-      const m = /^\/api\/accounts\/(takagi|moli|xiaolin)\/(cookie|validate|sessions|history|chat|new-session|media|approvals|avatar|export)$/.exec(p);
+      const m = /^\/api\/accounts\/(takagi|moli|xiaolin|lingshuang|mingyue)\/(cookie|validate|sessions|history|chat|new-session|media|approvals|avatar|export)$/.exec(p);
       if (m) {
         const [, id, action] = m;
         if (action === 'cookie' && req.method === 'POST') {
+          if (isExternal(id)) {
+            const sis = SISTERS.find(x => x.id === id);
+            return json(res, 400, { error: (sis?.name || id) + ' 不需要导入 Cookie（服务器端接入）' });
+          }
           const { cookie } = await readJson(req);
           const clean = sanitizeCookie(cookie);
           if (!clean.ok) return json(res, 400, { error: clean.error });
@@ -1333,13 +1418,15 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, await validateAccount(id));
         }
         if (action === 'cookie' && req.method === 'DELETE') {
+          if (isExternal(id)) return json(res, 200, await accountState(id));
           if (isPlainObject(store.accounts)) delete store.accounts[id];
           dropConn(id); saveStore();
           return json(res, 200, await accountState(id));
         }
         if (action === 'avatar' && req.method === 'GET') {
           // Dynamic current Muse avatar (cached); static crop as fallback.
-          if (!avatarVersion(id) || Date.now() - avatarVersion(id) * 1000 > AVATAR_TTL) {
+          if (!isExternal(id) &&
+              (!avatarVersion(id) || Date.now() - avatarVersion(id) * 1000 > AVATAR_TTL)) {
             const anyCookie = getCookie(id) || SISTERS.map(x => getCookie(x.id)).find(Boolean);
             if (anyCookie) await refreshAvatars(anyCookie).catch(() => false);
           }
@@ -1360,6 +1447,16 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { sessions: await listSessionsCached(id) });
         }
         if (action === 'new-session' && req.method === 'POST') {
+          if (isExternal(id)) {
+            await readJson(req).catch(() => ({}));
+            externalChats[id] = [];
+            saveExternalChats();
+            providers.resetHistory(id);
+            for (const k of Object.keys(injectedKeys))
+              if (k.startsWith(id + '|')) delete injectedKeys[k];
+            saveInjected();
+            return json(res, 200, { sessionId: 'default' });
+          }
           const { title } = await readJson(req).catch(() => ({}));
           const sid = await withConn(id, c => muse.startSession(c, title || '樱璃小筑'), { retry: false });
           return json(res, 200, { sessionId: sid });
@@ -1376,7 +1473,9 @@ const server = http.createServer(async (req, res) => {
           // 登录已过期 instead of silently showing stale history.
           const cacheKey = id + ':' + (sid || '');
           let messages, degraded = false;
-          try {
+          if (isExternal(id)) {
+            messages = (externalChats[id] || []).slice(-200);
+          } else try {
             messages = await withDeadline(
               withConn(id, c => muse.fetchHistory(c, sid, 40), { retry: true }),
               HISTORY_DEADLINE_MS,
@@ -1467,6 +1566,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
         if (action === 'approvals' && req.method === 'POST') {
+          if (isExternal(id)) return json(res, 200, { ok: true, approvals: [] });
           const { approvalId, decision, messageRevision, allowAlwaysScope } = await readJson(req);
           const result = await withConn(id, c => muse.decideApproval(c, approvalId, decision, messageRevision, allowAlwaysScope), { retry: false });
           return json(res, 200, result);
@@ -1475,7 +1575,9 @@ const server = http.createServer(async (req, res) => {
           const sid = url.searchParams.get('session_id') || null;
           const fmt = url.searchParams.get('format') || 'md';
           const title = url.searchParams.get('title') || '对话';
-          const messages = await withConn(id, c => muse.fetchHistory(c, sid, 200), { retry: true });
+          const messages = isExternal(id)
+            ? (externalChats[id] || []).slice(-200)
+            : await withConn(id, c => muse.fetchHistory(c, sid, 200), { retry: true });
           const sis = SISTERS.find(x => x.id === id);
           const stamp = new Date().toISOString().slice(0, 10);
           if (fmt === 'json') {
@@ -1510,6 +1612,10 @@ const server = http.createServer(async (req, res) => {
             return res.end();
           }
           routerGuard.humanSpoke(); // 真人发言：取消排队中的群聊自动续聊
+          if (isExternal(id))
+            appendExternalChat(id, 'user',
+              text.trim() + (atts.length
+                ? `（附件：${atts.map(a => a.name).join('、')}）` : ''));
           const ctx = await contextFor(id, { ...body, sessionId: body.sessionId });
           const { send, finish } = recordingSend(claim.record, sse0.send);
           let incomplete = false, replyOptions = [];
@@ -1535,6 +1641,8 @@ const server = http.createServer(async (req, res) => {
             }
             ctx.commit(); // delivered: ledger commit after dispatch success
             recordOwnReply(finalReply);
+            if (isExternal(id))
+              appendExternalChat(id, 'assistant', finalReply, { options: replyOptions });
             extras.recordUsage(id, finalReply.length);
             send('done', { text: finalReply, incomplete, replaced, options: replyOptions, clientMsgId: body.clientMsgId || null,
               sentSkillKeys: ctx.newlySent });
@@ -1585,13 +1693,13 @@ const server = http.createServer(async (req, res) => {
           contentHash, sessionIds: body.sessionIds || {}, perSister: {} };
         // Modes: parallel （同时回） / relay （接力） / review （评审流） /
         // commander （指挥官）. @mention targets still apply; review and
-        // commander need all three, otherwise degrade to relay among targets.
+        // commander need at least three targets, otherwise degrade to relay.
         let mode = groupModes.sanitizeMode(body);
         const targetIds = mentionLib.sanitizeTargets(body.targets);
         const targetSisters = targetIds ? SISTERS.filter(s => targetIds.includes(s.id)) : SISTERS;
         if ((mode === 'review' || mode === 'commander') && targetSisters.length < 3) {
           send('phase', { mode: 'relay',
-            text: `${mode === 'review' ? '评审流' : '指挥官'}需要三位姐姐都在，@ 的人数不够，先降级为接力啦` });
+            text: `${mode === 'review' ? '评审流' : '指挥官'}需要至少三位姐妹都在，@ 的人数不够，先降级为接力啦` });
           mode = 'relay';
         }
         const lead = groupModes.pickLead(targetSisters, body.leadId);
@@ -1627,7 +1735,7 @@ const server = http.createServer(async (req, res) => {
             }
           }
           if (guard.phaseText) send('phase', { mode, text: guard.phaseText });
-          if (!getCookie(sis.id)) {
+          if (!canReceive(sis.id)) {
             send('result', { id: sis.id, stage, error: '尚未导入 Cookie' });
             return null;
           }
@@ -1765,6 +1873,11 @@ const server = http.createServer(async (req, res) => {
         const body = await readJson(req);
         const sis = SISTERS.find(x => x.id === body.sisterId);
         if (!sis) return json(res, 400, { error: '请选择姐姐' });
+        if (isExternal(sis.id))
+          return json(res, 200, { ok: true, found: false, id: sis.id,
+            stage: body.stage || '', media: [], options: [], incomplete: true,
+            turnId: body.turnId || null,
+            message: sis.name + ' 是服务器端接入，没有上游历史可补全；原消息不会重复发送，可单独再发一次' });
         if (!getCookie(sis.id)) return json(res, 409, { error: sis.name + ' 尚未导入 Cookie', code: 'account_auth' });
         if (body.turnId != null && !validClaimId(body.turnId))
           return json(res, 400, { error: '消息 id 不合法' });
@@ -1890,7 +2003,7 @@ const server = http.createServer(async (req, res) => {
         const { send, stop } = startSse(res);
         try {
           await Promise.all(targets.map(async sis => {
-            if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
+            if (!canReceive(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
             try {
               const reply = await sendChatQueued(sis.id, null, text,
                 { onApproval: () => notifyApprovalNeeded(sis) });
@@ -1906,7 +2019,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/memory/harvest' && req.method === 'POST') {
         const body = await readJson(req).catch(() => ({}));
         const sis = SISTERS.find(x => x.id === body.sisterId) || SISTERS[0];
-        if (!getCookie(sis.id)) return json(res, 409, { error: sis.name + ' 尚未导入 Cookie', code: 'account_auth' });
+        if (!canReceive(sis.id)) return json(res, 409, { error: sis.name + ' 尚未导入 Cookie', code: 'account_auth' });
         const { send, stop } = startSse(res);
         const ac = new AbortController();
         req.on('close', () => ac.abort()); // cancel truly stops server work
@@ -2066,7 +2179,7 @@ const server = http.createServer(async (req, res) => {
         for (const sis of SISTERS) {
           const state = await accountState(sis.id);
           let recent = null, sessionCount = null;
-          if (getCookie(sis.id)) {
+          if (canReceive(sis.id)) {
             try {
               const sessions = await listSessionsCached(sis.id);
               sessionCount = sessions.length;
@@ -2143,12 +2256,25 @@ async function runSearch(q, type, only, job) {
     { length: Math.min(SEARCH_CONCURRENCY, Math.max(1, tasks.length)) }, worker));
   const perSister = hitsBySister.map(list =>
     list.sort((a, b) => a.seq - b.seq).map(x => x.hit));
+  // External members: search their local single-chat record in-process
+  // (no upstream to scan); same hit shape, fair-merged with the rest.
+  const externalActive = SISTERS.filter(sis =>
+    isExternal(sis.id) && (!only || only === sis.id));
+  for (const sis of externalActive) {
+    scannedSessions++;
+    perSister.push(searchLib.searchMessages(
+      (externalChats[sis.id] || []).map(mm =>
+        ({ ...mm, text: sanitizeInternalMarkers(mm.text) })), q, { type })
+      .map(hit => ({ sisterId: sis.id, sisterName: sis.name,
+        sessionId: 'default', title: '主聊天', ...hit })));
+  }
+  const scanned = [...active, ...externalActive];
   const results = searchLib.fairMerge(perSister, 80);
   return { q, type, sister: only || 'all', results, scannedSessions, truncated,
-    scannedSisters: active.length,
-    perSisterCounts: Object.fromEntries(active.map((sis, i) =>
+    scannedSisters: scanned.length,
+    perSisterCounts: Object.fromEntries(scanned.map(sis =>
       [sis.id, results.filter(r => r.sisterId === sis.id).length])),
-    scope: '每位姐姐最近 60 个对话、每对话最近 60 条，结果按姐姐公平配额' };
+    scope: '每位姐妹最近 60 个对话、每对话最近 60 条（凌霜/溟月为本地单聊记录），结果按姐妹公平配额' };
 }
 
 // ---- search history cache (keyed by session updatedAt, 10min TTL) ----
@@ -2194,7 +2320,7 @@ async function runScheduled() {
         if (prior?.status === 'unknown') {
           outcomes.push(sis.name + ' 结果未知（不重发）'); continue;
         }
-        if (!getCookie(sis.id)) {
+        if (!canReceive(sis.id)) {
           extras.markScheduledTarget(item.id, sis.id, 'failed', '尚未导入 Cookie');
           outcomes.push(sis.name + ' 未导入'); anyFailed = true; continue;
         }

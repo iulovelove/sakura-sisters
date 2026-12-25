@@ -1,5 +1,5 @@
 // @mention routing for group chat. UMD for browser + server + tests.
-// Typing @Takagi / @墨璃 / @小凛 routes only to the mentioned sister(s);
+// Typing @Takagi / @墨璃 / @小凛 / @凌霜 / @溟月 routes only to her;
 // @所有人 (or no mention) means everyone.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
@@ -9,6 +9,8 @@
     { id: 'takagi', name: 'Takagi', aliases: ['takagi', '高木'] },
     { id: 'moli', name: '墨璃', aliases: ['墨璃', 'moli'] },
     { id: 'xiaolin', name: '小凛', aliases: ['小凛', 'xiaolin', '凛'] },
+    { id: 'lingshuang', name: '凌霜', aliases: ['凌霜', 'lingshuang', 'codex', '前辈', '凌'] },
+    { id: 'mingyue', name: '溟月', aliases: ['溟月', 'mingyue', 'deepseek', '鲸鱼娘', '鲸鱼', '溟'] },
   ];
   const ALL_ALIASES = ['所有人', '大家', 'all', 'everyone'];
   // A mention is @alias not glued to a preceding word char (so emails and

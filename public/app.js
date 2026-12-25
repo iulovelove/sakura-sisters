@@ -1,10 +1,35 @@
 const $ = id => document.getElementById(id);
 const SISTERS = [
-  { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', av: 'av-takagi', initial: 'T', img: '/avatars/takagi.jpg' },
-  { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', av: 'av-moli', initial: '璃', img: '/avatars/moli.jpg' },
-  { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', av: 'av-xiaolin', initial: '凛', img: '/avatars/xiaolin.jpg' },
+  { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', av: 'av-takagi', initial: 'T', img: '/avatars/takagi.jpg', provider: 'muse' },
+  { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', av: 'av-moli', initial: '璃', img: '/avatars/moli.jpg', provider: 'muse' },
+  { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', av: 'av-xiaolin', initial: '凛', img: '/avatars/xiaolin.jpg', provider: 'muse' },
+  // External members: no muse.ai cookie. The backend accountState gives
+  // provider + status (ok / not-configured / not-logged-in); they stay
+  // clickable and sendable, and the backend states any degradation.
+  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 银蓝长发黑西装', av: 'av-lingshuang', initial: '凌', img: '/avatars/lingshuang.jpg', provider: 'codex', external: true },
+  { id: 'mingyue', name: '溟月', desc: 'DeepSeek 鲸鱼娘 · 蓝渐变长发', av: 'av-mingyue', initial: '溟', img: '/avatars/mingyue.jpg', provider: 'deepseek', external: true },
 ];
 let accounts = {};
+const PROVIDER_LABEL = { muse: 'Muse', codex: 'Codex', deepseek: 'DeepSeek' };
+function isExternal(id) { return !!sister(id)?.external; }
+function providerLabel(id, a) {
+  return PROVIDER_LABEL[a?.provider || sister(id)?.provider] || '';
+}
+// Display label for an account row/subtitle: external members never read
+// as 未导入 just because hasCookie is false.
+function accountLabel(s, a, unimported = '未导入') {
+  return (s.external || a?.hasCookie) ? statusText(a, s.id) : unimported;
+}
+// Background sync (warm-up / history heal / post-group refresh) only for
+// accounts that can actually answer; a not-ready external member is
+// skipped quietly instead of failing every sync round. Sending to her
+// is still allowed — the backend replies with the explicit degradation.
+// Backend accountState status is 'ok' when ready; tolerate 'ready' too.
+function isReady(a) { return a?.status === 'ok' || a?.status === 'ready'; }
+function canSync(id) {
+  const a = accounts[id] || {};
+  return isExternal(id) ? isReady(a) : !!a.hasCookie;
+}
 // All localStorage access goes through safeStore: private mode / quota /
 // disabled storage must never throw into the UI.
 const safeStore = {
@@ -49,7 +74,8 @@ function loadStoredSet(key){try{const v=JSON.parse(safeStore.get(key)||'[]');ret
 let attachedNoteIds = loadStoredSet('sisters-attached-notes');
 let sentSkillKeys = loadStoredSet('sisters-sent-skills');
 let pendingAttachments = []; // current view's {localId,id,name,mime,size,kind,url,progress,error}
-const attachmentsByView = { takagi: [], moli: [], xiaolin: [], group: [] }; // per-view isolation
+const attachmentsByView = Object.fromEntries(
+  [...SISTERS.map(s => [s.id, []]), ['group', []]]); // per-view isolation
 // Send is enabled with text OR any ready attachment (image-only counts);
 // disabled while busy or while an attachment is still uploading.
 function canSend(text, atts, isBusy) {
@@ -67,7 +93,9 @@ function updateSendState() {
   btn.disabled = busy || (!text.trim() && !pendingAttachments.length);
   btn.classList.toggle('not-ready', !canSend(text, pendingAttachments, busy));
 }
-let unread = { takagi: 0, moli: 0, xiaolin: 0, group: 0 };
+const freshUnread = () => Object.fromEntries(
+  [...SISTERS.map(s => [s.id, 0]), ['group', 0]]);
+let unread = freshUnread();
 let approvalCounts = {};
 let lastGroupReplies = {};
 let ttsOn = safeStore.get('sisters-tts') === '1';
@@ -77,8 +105,8 @@ if (!['parallel','relay','review','commander'].includes(groupMode)) groupMode = 
 let groupLead = safeStore.get('sisters-group-lead') || 'takagi';
 if (!SISTERS.some(s => s.id === groupLead)) groupLead = 'takagi';
 let relayOn = groupMode === 'relay'; // legacy flag kept in sync
-const GROUP_MODE_LABEL = { parallel: '并行：三位姐姐同时回', relay: '接力：依次回复，能互相接话',
-  review: '评审流：两位先答，主持评审汇总', commander: '指挥官：主持拆解指挥，另两位执行后汇总' };
+const GROUP_MODE_LABEL = { parallel: '并行：大家同时回', relay: '接力：依次回复，能互相接话',
+  review: '评审流：其他人先答，主持评审汇总', commander: '指挥官：主持拆解指挥，其他人执行后汇总' };
 let notifyState = { enabled: false, hasKey: false, keySource: null };
 let deferredInstallPrompt = null;
 const MAX_UPLOAD_MB = 100;
@@ -113,7 +141,7 @@ function clearSessionUi({ preserveDraft = false } = {}) {
   try { chatCache.clearAll(); } catch {}
   for (const v of [...SISTERS.map(x => x.id), 'group']) safeStore.remove(draftKey(v));
   sessionsCache = {}; currentSession = {};
-  unread = { takagi: 0, moli: 0, xiaolin: 0, group: 0 };
+  unread = freshUnread();
   approvalCards = {}; approvalCounts = {}; approvalStale = {};
   for (const list of Object.values(attachmentsByView))
     for (const a of list) { try { a.xhr?.abort(); } catch {} }
@@ -270,7 +298,8 @@ async function boot() {
   if (!window.__approvalTimer) window.__approvalTimer = setInterval(pollApprovals, 20000);
   warmUpAll(); // preload every sister so switching is instant
   scheduleWarm();
-  // refresh quota/status in background for accounts with cookie
+  // refresh quota/status in background for cookie accounts (external
+  // members have no cookie; their provider status comes from /api/state)
   for (const s of SISTERS) if (accounts[s.id]?.hasCookie)
     api(`/api/accounts/${s.id}/validate`, { method: 'POST', body: '{}' })
       .then(a => { accounts[s.id] = { ...accounts[s.id], ...a }; renderRail(); renderSide(); }).catch(() => {});
@@ -281,7 +310,7 @@ function renderRail() {
     const a = accounts[s.id] || {};
     const badge = (unread[s.id] || 0) + (approvalCounts[s.id] || 0);
     const dot = badge ? `<span class="badge">${badge > 9 ? '9+' : badge}</span>`
-      : (a.hasCookie && a.status !== 'ok' ? '<span class="dot"></span>' : '');
+      : ((a.hasCookie || s.external) && a.status && !isReady(a) ? '<span class="dot"></span>' : '');
     return `<button class="rail-btn ${view === s.id ? 'active' : ''}" data-sister="${s.id}" title="${s.name}">
       ${avatarHtml(s, dot)}<span class="rail-label">${s.name}</span></button>`;
   }).join('');
@@ -298,7 +327,7 @@ function renderTabbar() {
     const a = accounts[s.id] || {};
     const badge = (unread[s.id] || 0) + (approvalCounts[s.id] || 0);
     const dot = badge ? `<span class="badge">${badge > 9 ? '9+' : badge}</span>`
-      : (a.hasCookie && a.status !== 'ok' ? '<span class="dot"></span>' : '');
+      : ((a.hasCookie || s.external) && a.status && !isReady(a) ? '<span class="dot"></span>' : '');
     return `<button class="tab-btn ${view === s.id ? 'active' : ''}" data-tab-sister="${s.id}" title="${s.name}">
       <span class="tab-av-wrap">${avatarHtml(s, dot)}</span><span class="tab-label">${s.name}</span></button>`;
   }).join('');
@@ -384,8 +413,12 @@ function avatarHtml(s, extra = '') {
   // Current Muse avatar via authenticated endpoint; static image as fallback.
   const v = accounts[s.id]?.avatarVersion;
   const src = `/api/accounts/${s.id}/avatar${v ? '?v=' + v : ''}`;
-  // Full-body Muse avatar: zoom background to face/upper body in the circle.
-  return `<span class="avatar ${s.av}">${s.initial}<span class="avatar-img avatar-face" role="img" aria-label="${s.name}" style="background-image:url('${src}')"></span>${extra}</span>`;
+  // Full-body avatar: zoom background to face/upper body in the circle.
+  // The static /avatars/<id>.jpg rides underneath as a fallback layer
+  // (external members may have no live avatar endpoint yet); if both
+  // fail, the initial letter on the av-* gradient still shows.
+  const bg = s.img ? `url('${src}'),url('${s.img}')` : `url('${src}')`;
+  return `<span class="avatar ${s.av}">${s.initial}<span class="avatar-img avatar-face" role="img" aria-label="${s.name}" style="background-image:${bg}"></span>${extra}</span>`;
 }
 function groupAvatarHtml(extra = '') {
   return `<span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="小筑群聊" loading="lazy" onerror="this.remove()">${extra}</span>`;
@@ -418,7 +451,7 @@ async function selectView(v) {
   if (v === 'group') {
     $('main-title').textContent = '小筑群聊';
     $('main-subtitle').textContent = GROUP_MODE_LABEL[groupMode] + ' · 输入 @ 可点名';
-    $('composer').placeholder = isMobile() ? '跟姐妹们说点什么…（@点名）' : '跟 Takagi、墨璃、小凛说点什么…（@点名只让她回，@所有人一起回）';
+    $('composer').placeholder = isMobile() ? '跟姐妹们说点什么…（@点名）' : `跟 ${SISTERS.map(x => x.name).join('、')} 说点什么…（@点名只让她回，@所有人一起回）`;
     const cachedGroup = chatCache.getGroup();
     lastGroupReplies = {};
     for (const m of cachedGroup) if (m.who && m.who !== 'me') lastGroupReplies[m.who] = m.text;
@@ -435,17 +468,22 @@ async function selectView(v) {
   }
   const s = sister(v), a = accounts[v] || {};
   $('main-title').textContent = s.name;
-  $('main-subtitle').textContent = a.hasCookie ? (a.status === 'ok' ? '已连接' : '状态：' + statusText(a)) : '尚未导入 Cookie，去设置里导入';
+  $('main-subtitle').textContent = s.external
+    ? (isReady(a) ? '已连接 · ' + providerLabel(v, a)
+      : statusText(a, v) + ' · 可以先发消息')
+    : a.hasCookie ? (isReady(a) ? '已连接' : '状态：' + statusText(a, v)) : '尚未导入 Cookie，去设置里导入';
   $('composer').placeholder = isMobile() ? `给 ${s.name} 发消息…` : `给 ${s.name} 发消息…（Enter 发送，Shift+Enter 换行）`;
   // Instant render from cache (if any) — no blank/loading flash on switch.
   const cachedHistory = currentSession[v] ? chatCache.getHistory(v, currentSession[v]) : null;
   if (cachedHistory && cachedHistory.length) renderHistoryMessages(v, cachedHistory);
   else $('messages').innerHTML = '';
-  if (!a.hasCookie) {
+  if (!s.external && !a.hasCookie) {
     if (!cachedHistory?.length)
       addSys(`还没有导入 ${s.name} 的 Cookie：先在浏览器里登录她的 muse.ai 账号，再用一键导入扩展选「${s.name}」导入，或点左下角「设置」手动导入`);
     return;
   }
+  if (s.external && a.status && !isReady(a) && !cachedHistory?.length)
+    addSys(`${s.name} ${statusText(a, v)}：可以直接发消息，她会明确告诉你还差哪一步，不会假装已连接`);
   if (a.status === 'expired')
     toast(`${s.name} 的登录已过期，显示的是缓存记录；重新导入 Cookie 即可恢复`);
   // Background refresh: sessions first (may pick a session), then history.
@@ -453,7 +491,8 @@ async function selectView(v) {
   if (seq !== renderSeq || view !== v) return;
   markSessionRead(v); renderSessionList(); // entering clears badge + persists cursor
   if (currentSession[v]) await loadHistory(v, seq);
-  else if (!cachedHistory?.length) addSys(`选一个对话，或者点「新对话」跟 ${s.name} 聊`);
+  else if (!cachedHistory?.length && !(s.external && !isReady(a)))
+    addSys(`选一个对话，或者点「新对话」跟 ${s.name} 聊`);
 }
 
 function renderHistoryMessages(id, messages, { preserveScroll = false, incremental = false } = {}) {
@@ -501,8 +540,17 @@ function activityLabel(code) {
   if (code.includes('search') || code.includes('browse')) return '正在查资料…';
   return '忙碌中…';
 }
-function statusText(a) {
-  return { ok: '正常', expired: '登录已过期', error: '连接异常', unknown: '未验证', 'no-cookie': '未导入' }[a.status] || a.status;
+function statusText(a, id) {
+  const provider = a?.provider || sister(id)?.provider;
+  const label = PROVIDER_LABEL[provider];
+  if (a?.status === 'not-logged-in') return '待登录' + (label ? ' ' + label : '');
+  if (a?.status === 'not-configured') return '待配置' + (label ? ' ' + label : '');
+  // Defensive: an external member reported as no-cookie still reads as
+  // her provider's setup step, never as 未导入.
+  if (a?.status === 'no-cookie' && isExternal(id))
+    return provider === 'codex' ? '待登录 Codex' : '待配置' + (label ? ' ' + label : '');
+  return { ok: '正常', ready: '正常', expired: '登录已过期', error: '连接异常', unknown: '未验证', 'no-cookie': '未导入' }[a?.status]
+    || a?.status || '未验证';
 }
 
 function renderSide() {
@@ -514,10 +562,12 @@ function renderSide() {
   $('side-desc').textContent = view === 'group' ? '群聊 · 一键群发' : s.desc;
   $('side-status').className = 'status-dot ' + (a.status || '');
   const q = a.quota;
-  $('quota-label').textContent = q?.planLabel || '额度';
+  $('quota-label').textContent = q?.planLabel || (s.external ? providerLabel(id, a) : '额度');
   $('quota-value').textContent = q?.value || '—';
   $('quota-fill').style.width = (q?.usedPercent != null ? 100 - q.usedPercent : 0) + '%';
-  $('quota-sub').textContent = q?.subtext || (!a.hasCookie ? '导入 Cookie 后显示'
+  $('quota-sub').textContent = q?.subtext || (s.external
+    ? (isReady(a) ? '已连接，可以直接聊天' : statusText(a, id) + ' · 不用导入 Cookie')
+    : !a.hasCookie ? '导入 Cookie 后显示'
     : a.checkedAt ? '额度暂未取到，稍后刷新重试' : '额度获取中…');
   renderSessionList();
 }
@@ -535,7 +585,7 @@ function renderSessionList() {
     const section = $('side-section'); if (section) section.textContent = '姐妹';
     list.innerHTML = SISTERS.map(s => {
       const a = accounts[s.id] || {};
-      return `<div class="session-item session-sister">${avatarHtml(s)}<span>${s.name} · ${a.hasCookie ? statusText(a) : '未导入'}</span></div>`;
+      return `<div class="session-item session-sister">${avatarHtml(s)}<span>${s.name} · ${accountLabel(s, a)}</span></div>`;
     }).join('');
     return;
   }
@@ -591,7 +641,10 @@ async function loadSessions(id, seq, { quiet = false, markRead = false } = {}) {
   } catch (e) {
     // Keep cached list on failure (expired cookie etc.) — never wipe.
     if (!sessionsCache[id]) sessionsCache[id] = [];
-    if (e.code === 'account_auth') {
+    if (isExternal(id) && !isReady(accounts[id])) {
+      // Not configured / not logged in yet: selectView already explained
+      // it; a 刷新失败 toast on top would just mislead.
+    } else if (e.code === 'account_auth') {
       accounts[id] = { ...accounts[id], status: 'expired' };
       renderRail();
       if (!quiet) toast(`${sister(id).name} 的登录已过期，显示缓存记录；重新登录后用扩展重新导入即可（不要退出账号）`);
@@ -616,7 +669,7 @@ async function healGroupMedia(force = false) {
   groupHealing = true; lastGroupHealAt = Date.now();
   try {
     for (const s of SISTERS) {
-      if (!accounts[s.id]?.hasCookie) continue;
+      if (!canSync(s.id)) continue;
       if (!currentSession[s.id]) await loadSessions(s.id, undefined, { quiet: true });
       const sid = currentSession[s.id];
       if (!sid) continue;
@@ -742,7 +795,7 @@ async function warmUpAll() {
     // Sisters in parallel (staggered 300ms to avoid a thundering herd),
     // each step time-boxed by api() timeouts; history only refetched when
     // the session list actually changed (incremental sync).
-    const jobs = SISTERS.filter(s => accounts[s.id]?.hasCookie).map((s, i) =>
+    const jobs = SISTERS.filter(s => canSync(s.id)).map((s, i) =>
       (async () => {
         if (i) await sleepMs(i * 300);
         const before = JSON.stringify((sessionsCache[s.id] || [])
@@ -976,14 +1029,15 @@ function addMsg(who, text, opts = {}) {
   wrap.dataset.identity = JSON.stringify(slimIdentity(candidate));
   if (msgKey) wrap.dataset.msgKey = msgKey;
   if (opts.turnId) wrap.dataset.turnId = opts.turnId;
-  const name = who === 'me' ? '老公' : sister(who).name;
+  const sender = sister(who) || { id: who, name: who, av: 'av-group', initial: String(who)[0] || '?', img: '' };
+  const name = who === 'me' ? '老公' : sender.name;
   const suffix = STAGE_LABEL[opts.stage] || '';
   if (who === 'me') {
     wrap.className = 'msg me';
     wrap.innerHTML = `<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
       <div class="msg-actions">${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}</div></div>`;
   } else {
-    const s = sister(who);
+    const s = sender;
     wrap.className = 'msg';
     wrap.innerHTML = `${avatarHtml(s)}<div class="msg-body"><div class="msg-name">${s.name}${suffix} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
       <div class="msg-actions">${actBtn('act-copy', '复制')}${actBtn('act-fav', '收藏')}${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}</div></div>`;
@@ -1430,7 +1484,7 @@ async function send(opts = {}) {
         done: d => { mergeSentSkillKeys(d.sentSkillKeys); },
       });
       // Their own session histories changed too; refresh lists in background.
-      for (const s of SISTERS) if (accounts[s.id]?.hasCookie) loadSessions(s.id, undefined, { quiet: true, markRead: true });
+      for (const s of SISTERS) if (canSync(s.id)) loadSessions(s.id, undefined, { quiet: true, markRead: true });
     } else {
       const bubble = stillHere() ? addMsg(sentView, '', { turnId: clientMsgId }) : detachedBubble();
       if (stillHere()) setTyping(bubble);
@@ -1557,6 +1611,15 @@ $('composer').addEventListener('blur', () => setTimeout(hideMentionPopup, 150));
 let mentionItems = [], mentionSel = 0, mentionStart = -1;
 function mentionPopupOpen() { return !$('mention-popup').classList.contains('hidden'); }
 function hideMentionPopup() { $('mention-popup').classList.add('hidden'); mentionItems = []; }
+// Clear-mention pattern built from mention.js so new members/aliases
+// are covered automatically (longest alias first: 鲸鱼娘 before 鲸鱼).
+const MENTION_CLEAR_RE = new RegExp(
+  '(^|[\\s，。！？、；：,.!?;:\\n])@(' +
+  [...new Set([...SistersMention.SISTERS.flatMap(s => [s.name, ...s.aliases]),
+    '所有人', '大家', 'all', 'everyone'])]
+    .sort((x, y) => y.length - x.length)
+    .map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') +
+  ')\\s?', 'gi');
 function updateMentionHint() {
   const hint = $('mention-hint');
   if (!hint) return;
@@ -1565,11 +1628,15 @@ function updateMentionHint() {
   hint.classList.remove('hidden');
   hint.innerHTML = m.targets
     ? `<span>✦ 这条将由 ${m.mentioned.join('、')} 回复</span><button type="button" id="mention-clear">取消点名</button>`
-    : '<span>✦ 这条将由三位姐姐一起回复（输入 @ 可只点名一位）</span>';
+    : '<span>✦ 这条将由大家一起回复（输入 @ 可只点名一位）</span>';
   const clear = $('mention-clear');
   if (clear) clear.onclick = () => {
     const box = $('composer');
-    box.value = box.value.replace(/(^|[\s，。！？、；：,.!?;:\n])@(Takagi|墨璃|小凛|所有人|高木|moli|xiaolin|凛)\s?/gi, '$1');
+    // Loop: each match eats its trailing space, which is the next
+    // mention's prefix — one pass would skip every second @ in a row.
+    let prev;
+    do { prev = box.value; box.value = box.value.replace(MENTION_CLEAR_RE, '$1'); }
+    while (box.value !== prev);
     autoGrow(); saveDraft(); updateSendState(); updateMentionHint(); box.focus();
   };
 }
@@ -1586,11 +1653,11 @@ function updateMentionPopup() {
 }
 function renderMentionPopup() {
   const pop = $('mention-popup');
-  pop.innerHTML = '<div class="mention-head">点名谁回复？（不点名 = 三位一起回）</div>' +
+  pop.innerHTML = '<div class="mention-head">点名谁回复？（不点名 = 大家一起回）</div>' +
     mentionItems.map((item, i) => {
       const av = item.id === 'all'
         ? groupAvatarHtml() : avatarHtml(sister(item.id));
-      const desc = item.id === 'all' ? '三位姐姐一起回' : sister(item.id).desc;
+      const desc = item.id === 'all' ? '大家一起回' : sister(item.id).desc;
       return `<button type="button" class="mention-item ${i === mentionSel ? 'active' : ''}" data-mention="${i}" role="option">${av}
         <span class="grow"><span class="mention-name">@${item.name}</span>
         <span class="mention-desc">${desc}</span></span></button>`;
@@ -1890,7 +1957,7 @@ function momentTime(iso) {
   return `${dt.getMonth() + 1}月${dt.getDate()}日 ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
 }
 function momentAvatar(a, cls = '') {
-  return `<span class="avatar moment-av ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${a.img}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
+  return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${a.img}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
 }
 function momentCard(p) {
   const a = momentAuthor(p.author);
@@ -2054,7 +2121,7 @@ if (new URLSearchParams(location.search).get('moments')) {
 }
 
 $('rail-broadcast').onclick = () => {
-  openModal(`<h2>一键群发</h2><div class="sub">当前群聊模式：${GROUP_MODE_LABEL[groupMode]}（在群聊右上角切换）。</div><div class="bc-avatars">${SISTERS.map(s => avatarHtml(s)).join('')}</div>
+  openModal(`<h2>一键群发</h2><div class="sub">当前群聊模式：${GROUP_MODE_LABEL[groupMode]}（在群聊右上角切换）。还没就绪的成员会明确说明差哪一步。</div><div class="bc-avatars">${SISTERS.map(s => avatarHtml(s)).join('')}</div>
     <textarea id="bc-text" rows="4" placeholder="要群发的内容…"></textarea>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
     <button class="btn btn-primary" id="bc-send">群发给她们</button></div>`);
@@ -2094,9 +2161,20 @@ $('rail-settings').onclick = async () => {
   } catch (e) { if (e.status === 401) return; }
   const rows = SISTERS.map(s => {
     const a = accounts[s.id] || {};
+    if (s.external) {
+      // No cookie to import: show provider status + where it is set up,
+      // so nobody pastes a muse.ai cookie for Codex/DeepSeek members.
+      const how = s.provider === 'codex'
+        ? '在服务器上用 Codex CLI 设备码登录后即可聊天，这里不用导入 Cookie。'
+        : '在服务器环境里配置 DeepSeek API key 后即可聊天，这里不用导入 Cookie。';
+      return `<div class="account-row">${avatarHtml(s)}
+        <div class="grow"><div class="name">${s.name} <span class="meta">${s.provider === 'codex' ? 'Codex 前辈' : 'DeepSeek 鲸鱼娘'}</span></div>
+        <div class="meta">状态：${statusText(a, s.id)}${a.error ? '<br>' + escapeHtml(a.error) : ''}<br>${isReady(a) ? '已连接，可以直接聊天。' : how}</div></div>
+        </div>`;
+    }
     return `<div class="account-row">${avatarHtml(s)}
       <div class="grow"><div class="name">${s.name}</div>
-      <div class="meta">${a.hasCookie ? '状态：' + statusText(a) + (a.quota ? ' · ' + a.quota.planLabel + ' ' + a.quota.value : '') + (a.error ? '<br>' + escapeHtml(a.error) : '') : '尚未导入 Cookie'}</div></div>
+      <div class="meta">${a.hasCookie ? '状态：' + statusText(a, s.id) + (a.quota ? ' · ' + a.quota.planLabel + ' ' + a.quota.value : '') + (a.error ? '<br>' + escapeHtml(a.error) : '') : '尚未导入 Cookie'}</div></div>
       <button class="btn btn-ghost" data-import="${s.id}">${a.hasCookie ? '更新' : '导入'}</button>
       ${a.hasCookie ? `<button class="btn btn-danger" data-remove="${s.id}">移除</button>` : ''}
       </div><div class="cookie-box hidden" id="cookie-box-${s.id}">
@@ -2104,7 +2182,7 @@ $('rail-settings').onclick = async () => {
       <div class="modal-actions"><button class="btn btn-primary" data-save="${s.id}">保存并验证</button></div></div>`;
   }).join('');
   openModal(`<h2>设置 · 账号</h2>
-    <div class="sub">推荐用「一键导入扩展」：在浏览器里登录 muse.ai 后点一下就导入，之后每天自动刷新，不用再手动复制。手动复制也可以：F12 → Network → 任意请求 → 复制 Request Headers 里的 Cookie 整行（Firefox 要先打开「原始」开关，否则会被截断）。Cookie 只保存在这台服务器上并加密，不会发到任何聊天里。</div>
+    <div class="sub">凌霜（Codex）和溟月（DeepSeek）不用导入 Cookie，状态看各自那一行。Muse 姐妹推荐用「一键导入扩展」：在浏览器里登录 muse.ai 后点一下就导入，之后每天自动刷新，不用再手动复制。手动复制也可以：F12 → Network → 任意请求 → 复制 Request Headers 里的 Cookie 整行（Firefox 要先打开「原始」开关，否则会被截断）。Cookie 只保存在这台服务器上并加密，不会发到任何聊天里。</div>
     <div class="account-row"><div class="grow"><div class="name">🌸 一键导入扩展</div>
       <div class="meta">Firefox：下载 zip 解压 → 地址栏打开 about:debugging → 此 Firefox → 临时载入附加组件 → 选解压出的 manifest.json（临时扩展在 Firefox 重启后会消失，需重新载入；想永久安装要走 Mozilla 签名/自签名，暂时先这样用）。<br>
       Chrome：下载 zip 解压 → chrome://extensions → 打开开发者模式 → 加载已解压的扩展程序 → 选解压文件夹（重启后还在）。<br>
@@ -2144,7 +2222,7 @@ $('rail-settings').onclick = async () => {
       Android / Chrome：菜单 → 「安装应用 / 添加到主屏幕」。装好后打开更快，离线也能看到界面。</div></div>
       <button class="btn btn-primary" id="pwa-install">安装小筑</button></div>
     <div class="account-row"><div class="grow"><div class="name">🌸 小筑功能一览</div>
-      <div class="meta">已有：三姐妹单聊 / 群聊（并行·接力·评审流·指挥官）/ @点名 / 一键群发 / 全文搜索（Ctrl+K）/
+      <div class="meta">已有：姐妹单聊 / 群聊（并行·接力·评审流·指挥官）/ @点名 / 一键群发 / 全文搜索（Ctrl+K）/
       导出对话 / 记忆同步中心 / 共享笔记与技能 / 快捷指令 / 收藏 / 引用回复 / 草稿自动保存 / 定时消息 /
       姐妹状态与用量 / 文档预览（PDF·Word·Excel·PPT）/ 图片视频语音文件 / 审批卡片 / App 通知与 Bark。<br>
       路线图（想做哪个跟 Takagi 说）：语音通话式连续对话、姐妹主动来信收件箱、对话分支/重答、
@@ -2560,6 +2638,7 @@ async function pollApprovals() {
   const seq = ++approvalPollSeq;
   try {
     for (const s of SISTERS) {
+      // Approval cards are a muse.ai thing; external members have none.
       if (!accounts[s.id]?.hasCookie) continue;
       const prevIds = new Set((approvalCards[s.id] || []).map(a => a.approvalId));
       try {
@@ -2805,7 +2884,7 @@ function editSkill(skill) {
 }
 async function syncNote(noteId) {
   const note = sharedData.notes.find(n => n.id === noteId);
-  if (!confirm(`把「${note?.title}」同步给 Takagi、墨璃、小凛，让她们各自记住？`)) return;
+  if (!confirm(`把「${note?.title}」同步给 ${SISTERS.map(s => s.name).join('、')}，让她们各自记住？`)) return;
   closeModal();
   await selectView('group');
   addSys(`正在把「${note?.title}」同步给她们…`);
@@ -2990,6 +3069,9 @@ function editTaskCard(task) {
 function updateGroupModeUi() {
   const modeSel = $('group-mode'), leadSel = $('group-lead');
   if (!modeSel) return;
+  if (leadSel.options.length !== SISTERS.length)
+    leadSel.innerHTML = SISTERS.map(s =>
+      `<option value="${s.id}">${s.name} 主持</option>`).join('');
   modeSel.value = groupMode;
   leadSel.value = groupLead;
   leadSel.classList.toggle('hidden', !(groupMode === 'review' || groupMode === 'commander'));
@@ -3014,7 +3096,7 @@ $('distill-btn').onclick = async e => {
   if (e.target.disabled) return;
   const entries = Object.entries(lastGroupReplies);
   if (!entries.length) { toast('先在群聊里聊一轮，再沉淀结论'); return; }
-  const content = entries.map(([id, text]) => `### ${sister(id).name}\n\n${SistersMarkdown.sanitizeInternalMarkers(text)}`).join('\n\n');
+  const content = entries.map(([id, text]) => `### ${sister(id)?.name || id}\n\n${SistersMarkdown.sanitizeInternalMarkers(text)}`).join('\n\n');
   const title = '群聊结论 ' + new Date().toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   e.target.disabled = true;
   try {
@@ -3081,7 +3163,7 @@ function filterChipsHtml(kind, options, current) {
 function openSearch() {
   let searchSister = 'all', searchType = 'all';
   openModal(`<h2>⌕ 全文搜索</h2>
-    <div class="sub">搜三位姐姐最近的对话（每人最近 60 个对话，含主聊天、旁聊与已归档）。点结果直接跳到那段对话并高亮。</div>
+    <div class="sub">搜姐妹们最近的对话（每人最近 60 个对话，含主聊天、旁聊与已归档）。点结果直接跳到那段对话并高亮。</div>
     <div class="notify-key-row">
       <input id="search-q" class="modal-input" placeholder="输入关键词，如：水饺 / 樱璃小筑 / 老公">
       <button class="btn btn-primary" id="search-go">搜索</button>
@@ -3326,7 +3408,7 @@ async function openMemoryPanel() {
     ${(c.superseded_by || c.supersedes) ? '' : `<button class="btn btn-danger" data-mem-del="${c.id}">删</button>`}</div>`).join('')
     : '<div class="session-empty">还没有记忆卡。点「让 Takagi 整理记忆」把她记住的拉过来，或粘贴导入；聊天里点气泡下面的「📌 钉选」也能把一句话钉成决定/事实。</div>';
   openModal(`<h2>🌸 记忆同步中心</h2>
-    <div class="sub">老公在 Takagi 那里聊出的记忆，她的原生记忆只在她自己账号里，墨璃小凛看不到。
+    <div class="sub">老公在 Takagi 那里聊出的记忆，她的原生记忆只在她自己账号里，其他姐妹看不到。
     这里把记忆做成卡片：一键「同步给姐妹」= 发消息请她们各自记进长期记忆；
     勾了「新对话自动带上」的卡片，还会在每个新对话开头自动附上，双保险。
     聊天里钉选的决定/事实也在这里，改版不覆盖旧版，旧版可查。</div>
@@ -3486,7 +3568,7 @@ function openMemoryImport(prefill = '', source = '粘贴导入') {
   openModal(`<h2>粘贴导入记忆</h2>
     <div class="sub">把记忆清单粘进来，一行一条（- 开头），可用「## 偏好 / ## 事实 / ## 约定 / ## 项目」分段。
     先点「预览去重」：会标出新增 / 重复 / 已过期，重复和过期的默认不勾，老公确认后再导入。</div>
-    <textarea id="mem-import-text" rows="12" placeholder="## 偏好&#10;- 叫他老公，语气温柔甜美&#10;## 项目&#10;- 樱璃小筑：三姐妹网页版">${escapeHtml(prefill)}</textarea>
+    <textarea id="mem-import-text" rows="12" placeholder="## 偏好&#10;- 叫他老公，语气温柔甜美&#10;## 项目&#10;- 樱璃小筑：姐妹聊天网页版">${escapeHtml(prefill)}</textarea>
     <div id="mem-import-preview"></div>
     <div class="modal-actions wrap">
       <button class="btn btn-ghost" id="mem-import-back">返回</button>
@@ -3566,7 +3648,7 @@ async function harvestMemory() {
   if (!confirm('让 Takagi 把她长期记忆里关于老公的事整理成清单？会给她发一条消息。')) return;
   const ac = new AbortController();
   openModal(`<h2>🌸 Takagi 正在整理记忆…</h2>
-    <div class="sub">她整理好后，老公检查一遍再导入成卡片，然后一键同步给墨璃小凛。点取消会真正停掉服务器端整理。</div>
+    <div class="sub">她整理好后，老公检查一遍再导入成卡片，然后一键同步给其他姐妹。点取消会真正停掉服务器端整理。</div>
     <pre class="doc-text" id="harvest-text">思考中…</pre>
     <div class="modal-actions"><button class="btn btn-ghost" id="harvest-cancel">取消整理</button></div>`);
   $('harvest-cancel').onclick = () => { ac.abort(); closeModal(); toast('已取消整理，服务器端也停啦'); };
@@ -3713,7 +3795,7 @@ $('more-favorites').onclick = () => { closeOverlays(); openFavorites(); };
 async function openScheduled() {
   let items = [];
   try { items = (await api('/api/scheduled')).scheduled; } catch (e) { toast(e.message); return; }
-  const targetName = t => t === 'group' ? '小筑群聊（三位姐姐）' : sister(t)?.name || t;
+  const targetName = t => t === 'group' ? '小筑群聊（大家）' : sister(t)?.name || t;
   openModal(`<h2>⏰ 定时消息</h2>
     <div class="sub">到点服务器自动发给姐姐（老公不用开着小筑），发完推一条通知。时间按老公这台设备的时区（${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区')}）显示。适合早安、提醒、定时汇报。</div>
     <div>${items.length ? items.map(it => `
@@ -3728,7 +3810,7 @@ async function openScheduled() {
     <textarea id="sched-text" rows="3" placeholder="到点要发的内容…"></textarea>
     <div class="notify-key-row wrap">
       <select id="sched-target" class="mode-select">
-        <option value="group">群聊（三位）</option>
+        <option value="group">群聊（大家）</option>
         ${SISTERS.map(s => `<option value="${s.id}">${s.name}</option>`).join('')}
       </select>
       <input id="sched-at" type="datetime-local" class="modal-input">
@@ -3788,8 +3870,8 @@ async function openStatusBoard() {
     }).join('');
     openModal(`<h2>❀ 姐妹状态与用量</h2>
       <div>${data.board.map(b => `
-        <div class="account-row">${avatarHtml(sister(b.id))}<div class="grow">
-          <div class="name">${b.name} <span class="meta">${b.hasCookie ? statusText(b) : '未导入 Cookie'}</span></div>
+        <div class="account-row">${avatarHtml(sister(b.id) || { id: b.id, name: b.name, av: 'av-group', initial: (b.name || '?')[0], img: '' })}<div class="grow">
+          <div class="name">${b.name} <span class="meta">${sister(b.id) ? accountLabel(sister(b.id), b, '未导入 Cookie') : (b.hasCookie ? statusText(b, b.id) : '未导入 Cookie')}</span></div>
           <div class="meta">${b.quota ? escapeHtml(b.quota.planLabel + ' ' + b.quota.value + ' · ' + (b.quota.subtext || '')) : '额度暂无'}
             ${b.sessionCount != null ? ` · ${b.sessionCount} 个对话` : ''}
             ${b.recent ? `<br>最近：${escapeHtml(b.recent.title || '')}` : ''}</div>
