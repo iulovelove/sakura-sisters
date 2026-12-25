@@ -1013,9 +1013,14 @@ const server = http.createServer(async (req, res) => {
               onApproval: a => send('approval', { approval: a }),
               onMeta: m => { incomplete = !!m.incomplete; if (m.options?.length) replyOptions = m.options; },
             });
-            recordOwnReply(reply);
-            extras.recordUsage(id, reply.length);
-            send('done', { text: reply, incomplete, options: replyOptions, clientMsgId: body.clientMsgId || null,
+            let finalReply = reply, replaced = false;
+            if (muse.isToolTitleText(finalReply)) {
+              finalReply = '（还在处理中，成果还没完整返回）';
+              incomplete = true; replaced = true;
+            }
+            recordOwnReply(finalReply);
+            extras.recordUsage(id, finalReply.length);
+            send('done', { text: finalReply, incomplete, replaced, options: replyOptions, clientMsgId: body.clientMsgId || null,
               sentSkillKeys: ctx.newlySent });
           } catch (e) { send('error', { error: e.message, code: e.code }); }
           finally { dropUploads(atts); stop(); }
@@ -1115,8 +1120,10 @@ const server = http.createServer(async (req, res) => {
               finalReply = `（${sis.name} 还在处理中，成果还没完整返回）`;
               incomplete = true; replaced = true;
             }
-            if (stage === 'summary' && guard.planText) {
-              const guarded = groupModes.guardSummary(finalReply, guard.planText, guard.results || []);
+            const guardSource = guard.planText || guard.sourceText;
+            if (guardSource && (stage === 'summary' || stage === 'review' || guard.kind === 'relay')) {
+              const guarded = groupModes.guardSummary(finalReply, guardSource,
+                guard.results || [], stage === 'review' ? 'review' : guard.kind === 'relay' ? 'relay' : 'summary');
               if (guarded.replaced) { finalReply = guarded.text; replaced = true; }
             }
             incompleteByKey[sis.id + ':' + stage] = incomplete;
@@ -1152,21 +1159,25 @@ const server = http.createServer(async (req, res) => {
               // 前一位纯确认不吞掉她的回复（ackSuppress: false）。
               const reply = await sendToSister(sis, groupModes.relayPrompt(text, sis, targetSisters, priorReplies), '', i === 0
                 ? { trigger: 'human' }
-                : { trigger: 'auto', hop: i, ackSuppress: false,
+                : { trigger: 'auto', hop: i, ackSuppress: false, kind: 'relay',
                     triggerText: priorReplies[i - 1].text,
+                    sourceText: priorReplies[i - 1].text,
+                    results: [priorReplies[i - 1]],
                     sourceSisterIds: [targetSisters[i - 1].id] });
               priorReplies.push({ name: sis.name,
                 text: reply ?? '（没能及时回复）' });
             }
           } else if (mode === 'review') {
             send('phase', { mode, text: `评审流：${workers.map(w => w.name).join('、')} 先答，${lead.name} 评审汇总` });
-            const answers = await Promise.all(workers.map(async sis => ({
-              name: sis.name,
-              text: await sendToSister(sis, groupModes.reviewWorkerPrompt(text, sis, lead), 'work')
-                ?? '（没能及时回复）' })));
+            const answers = await Promise.all(workers.map(async sis => {
+              const t = await sendToSister(sis, groupModes.reviewWorkerPrompt(text, sis, lead), 'work');
+              return { name: sis.name, incomplete: t == null || !!incompleteByKey[sis.id + ':work'],
+                text: t ?? `（${sis.name} 还没完成，成果未完整返回）` };
+            }));
             await sendToSister(lead, groupModes.reviewLeadPrompt(text, lead, answers), 'review',
               { trigger: 'auto', hop: 1, phaseText: `${lead.name} 正在评审汇总…`,
                 triggerText: answers.map(a => a.text).join('\n'),
+                sourceText: answers.map(a => a.text).join('\n'), results: answers,
                 sourceSisterIds: workers.map(w => w.id) });
           } else if (mode === 'commander') {
             send('phase', { mode, text: `指挥官模式：${lead.name} 拆解指挥，${workers.map(w => w.name).join('、')} 执行` });
@@ -1206,7 +1217,7 @@ const server = http.createServer(async (req, res) => {
         const prompt = meta?.prompt || body.prompt || '';
         const reply = await withConn(sis.id, c =>
           muse.tryHistoryReply(c, sessionId, prompt, { afterTs: record?.meta?.createdAt || 0 })).catch(() => null);
-        if (reply) {
+        if (reply && !muse.isToolTitleText(reply)) {
           recordOwnReply(reply);
           return json(res, 200, { ok: true, found: true, id: sis.id, stage: body.stage || '',
             text: reply, turnId: body.turnId || null });
