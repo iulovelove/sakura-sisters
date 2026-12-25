@@ -1,0 +1,40 @@
+# 樱璃小筑 CI 门禁：push / PR 到 main 跑全量 npm test（Node 零依赖，无需 npm ci）。
+# pretest 会生成扩展包与占位图；smoke 的外部请求靠 SISTERS_MUSE_TIMEOUT_MS 封顶，
+# CI 里设 1000ms，假 Cookie 不会挂死流水线。
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 文件行数提醒（只警告不拦截）
+        run: |
+          wc -l server.js public/app.js lib/*.js | sort -n
+          for f in server.js public/app.js; do
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 1500 ]; then
+              echo "::warning file=$f::$f 已 $lines 行，考虑拆分（不拦截合并）"
+            fi
+          done
+      - name: npm test
+        env:
+          SISTERS_MUSE_TIMEOUT_MS: '1000'
+        run: npm test
