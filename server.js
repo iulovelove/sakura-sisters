@@ -2225,16 +2225,18 @@ const server = http.createServer(async (req, res) => {
       }
       if (promptM && req.method === 'DELETE')
         return json(res, 200, { ok: extras.deletePrompt(promptM[1]) });
-      const profileRoute = /^\/api\/moments\/profiles\/([a-z]+)(\/cover)?$/.exec(p);
+      const profileRoute = /^\/api\/moments\/profiles\/([a-z]+)(\/(?:cover|avatar))?$/.exec(p);
       if (profileRoute) {
         const id = profileRoute[1];
         if (id !== 'me' && !SISTERS.some(s => s.id === id))
           return json(res, 404, { error: '成员不存在' });
         const file = path.join(DATA_DIR, 'profiles', id);
         const cover = file + '.image';
+        const avatar = file + '.avatar.image';
         if (profileRoute[2] && req.method === 'GET') {
-          if (!fs.existsSync(cover)) return json(res, 404, { error: '未设置封面' });
-          const bytes = fs.readFileSync(cover);
+          const target = profileRoute[2] === '/avatar' ? avatar : cover;
+          if (!fs.existsSync(target)) return json(res, 404, { error: '未设置图片' });
+          const bytes = fs.readFileSync(target);
           res.writeHead(200, { 'Content-Type': sniffImageMime(bytes) || 'application/octet-stream',
             'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
           return res.end(bytes);
@@ -2243,7 +2245,7 @@ const server = http.createServer(async (req, res) => {
           if (profileRoute[2]) {
             const bytes = await readBody(req, 10 << 20, true);
             if (!sniffImageMime(bytes)) return json(res, 400, { error: '请选择 JPG、PNG、GIF 或 WebP 图片' });
-            atomicWrite(cover, bytes);
+            atomicWrite(profileRoute[2] === '/avatar' ? avatar : cover, bytes);
           } else {
             const { signature } = await readJson(req);
             if (typeof signature !== 'string' || signature.length > 100)
@@ -2253,7 +2255,8 @@ const server = http.createServer(async (req, res) => {
         }
         if (req.method === 'GET' || req.method === 'PUT')
           return json(res, 200, { signature: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '',
-            version: fs.statSync(cover, { throwIfNoEntry: false })?.mtimeMs });
+            version: fs.statSync(cover, { throwIfNoEntry: false })?.mtimeMs,
+            avatarVersion: fs.statSync(avatar, { throwIfNoEntry: false })?.mtimeMs });
       }
       if (p === '/api/moments/auto-settings' && req.method === 'GET')
         return json(res, 200, autoMomentsSettings());

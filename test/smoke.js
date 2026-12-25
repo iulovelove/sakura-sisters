@@ -55,6 +55,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert.equal((await fetch(cover, put(image))).status, 200);
     assert.deepStrictEqual(Buffer.from(await (await fetch(cover, {headers:auth})).arrayBuffer()), image);
     assert.equal((await fetch(profile + 'me/cover', {headers:auth})).status, 404);
+    assert.equal((await fetch(profile + 'me/avatar', {headers:auth})).status, 404);
+    assert.equal((await fetch(profile + 'me/avatar', put(image))).status, 200);
+    assert.deepStrictEqual(Buffer.from(await (await fetch(profile + 'me/avatar', {headers:auth})).arrayBuffer()), image);
+    assert((await (await fetch(profile + 'me', {headers:auth})).json()).avatarVersion > 0);
 
     const state = await (await fetch(base + '/api/state', { headers: auth })).json();
     assert.strictEqual(state.accounts.length, 5);
@@ -287,7 +291,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert((swRes.headers.get('cache-control') || '').includes('no-cache'),
       'sw.js must be no-cache');
     const swBody = await swRes.text();
-    assert(swBody.includes(`yingli-shell-v5-`) && swBody.includes(vMatch[1]),
+    assert(swBody.includes(`sakura-shell-v6-`) && swBody.includes(vMatch[1]),
       'sw cache name must carry the build id');
     assert(swBody.includes('skipWaiting') && swBody.includes('clients.claim'),
       'sw must take over immediately');

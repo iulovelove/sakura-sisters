@@ -3,7 +3,7 @@
 // network only. Navigations network-first so deploys show up immediately,
 // falling back to the cached shell offline.
 const BUILD = '__BUILD__';
-const CACHE = 'yingli-shell-v5-' + BUILD;
+const CACHE = 'sakura-shell-v6-' + BUILD;
 const SHELL = [
   '/', '/index.html',
   '/style.css?v=' + BUILD, '/app.js?v=' + BUILD, '/markdown.js?v=' + BUILD,
@@ -29,7 +29,10 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys()
     .then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
-    .then(() => self.clients.claim()));
+    .then(() => self.clients.claim())
+    .then(() => self.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+    .then(clients => clients.forEach(c =>
+      c.postMessage({ type: 'sakura-sw-activated', build: BUILD }))));
 });
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);

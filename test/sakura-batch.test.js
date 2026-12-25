@@ -56,7 +56,7 @@ assert.deepStrictEqual(S.parseCard(S.redPacketText({ amount: 5.2, note: '恭喜�
 assert.strictEqual(S.parseCard(S.transferText({ amount: 13.14, targetName: '小凛' })).target, '小凛');
 assert.strictEqual(S.parseCard(S.locationText({ place: 'Sakura · 樱璃小筑' })).place, 'Sakura · 樱璃小筑');
 assert.strictEqual(S.parseCard('普通消息'), null);
-assert(S.redPacketText({}).includes('假红包') && S.transferText({}).includes('假转账'),
+assert(!S.redPacketText({}).includes('假') && !S.transferText({}).includes('假'),
   'fake money labelled');
 assert(S.canRecall(Date.now() - 60e3) && !S.canRecall(Date.now() - 3 * 60e3), 'recall 2min window');
 assert.strictEqual(S.quoteText({ name: '墨璃', text: '你好 @Takagi' }),

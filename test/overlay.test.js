@@ -30,8 +30,10 @@ assert(app.includes("window.addEventListener('popstate'"), 'back button closes')
 assert(app.includes('noteOverlayOpened()'), 'overlay pushes history entry');
 assert(/innerWidth > 900\) closeAllOverlays\(\)/.test(app), 'resize past breakpoint clears scrim');
 assert(/function closeModal\(\) \{ closeAllOverlays\(\); \}/.test(app), 'modal closes centrally');
-assert(app.includes("window.addEventListener('focus', () => reg.update()"),
-  'SW update checked on focus (no stale shell)');
+assert(app.includes("window.addEventListener('focus', poke)") &&
+  app.includes('checkForNewBuild') && app.includes("updateViaCache: 'none'") &&
+  app.includes('sakura-sw-activated'),
+  'SW update checked on focus + build compare (no stale shell)');
 
 // Hidden context: truncated/unclosed blocks never leak.
 const md = require('../public/markdown');
@@ -67,5 +69,5 @@ assert(app.includes('placeDrawer') && app.includes("matchMedia('(max-width:900px
 assert(app.includes("window.addEventListener('pageshow'"), 'bfcache restore clears overlays');
 assert(app.includes('APP_BUILD') && app.includes('check-update'), 'version indicator + update check');
 const sw = read('public/sw.js');
-assert(sw.includes('yingli-shell-v5-'), 'SW cache bumped to v5');
+assert(sw.includes('sakura-shell-v6-'), 'SW cache bumped to v6');
 console.log('overlay round2 OK');

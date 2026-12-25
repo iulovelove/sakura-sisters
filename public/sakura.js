@@ -114,17 +114,18 @@
     const n = Number(v);
     return Number.isFinite(n) && n > 0 ? Math.min(n, 99999).toFixed(2) : '5.20';
   };
-  function pokeText(targetName) {
-    return `[Sakura拍一拍] 老公拍了拍${targetName || '姐姐'}`;
+  function pokeText(targetName, suffix) {
+    const tail = String(suffix || '').trim().slice(0, 20);
+    return `[Sakura拍一拍] 老公拍了拍${targetName || '姐姐'}${tail}`;
   }
   function redPacketText({ amount, note } = {}) {
     const n = String(note || '恭喜发财').trim().slice(0, 30) || '恭喜发财';
-    return `[Sakura红包] ¥${money(amount)} · ${n}（假红包，不涉及真实支付，点开看看）`;
+    return `[Sakura红包] ¥${money(amount)} · ${n}`;
   }
   function transferText({ amount, note, targetName } = {}) {
     const n = String(note || '').trim().slice(0, 30);
     return `[Sakura转账] ¥${money(amount)}${targetName ? ' 给' + targetName : ''}` +
-      `${n ? ' · ' + n : ''}（假转账，不涉及真实支付）`;
+      `${n ? ' · ' + n : ''}`;
   }
   function locationText({ place, lat, lng } = {}) {
     const p = String(place || BRAND.place).trim().slice(0, 60) || BRAND.place;

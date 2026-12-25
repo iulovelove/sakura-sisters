@@ -298,8 +298,8 @@ function openChatMenu() {
         ${['', 'online', 'busy', 'sleep'].map(v =>
           `<button class="mini-btn ${(statusOverrides[view] || '') === v ? 'on' : ''}" data-status="${v}">${v ? SakuraChat.STATUS_LABEL[v] : '自动'}</button>`).join('')}</div>`}
       <button class="btn menu-item" id="menu-poke">👉 拍一拍</button>
-      <button class="btn menu-item" id="menu-redpacket">🧧 发红包（假互动）</button>
-      <button class="btn menu-item" id="menu-transfer">💸 转账（假互动）</button>
+      <button class="btn menu-item" id="menu-redpacket">🧧 发红包</button>
+      <button class="btn menu-item" id="menu-transfer">💸 转账</button>
       <button class="btn menu-item" id="menu-location">📍 分享位置卡</button>
       <button class="btn menu-item" id="menu-bg">🖼 设置当前聊天背景</button>
       <button class="btn menu-item" id="menu-clear">🗑 清空聊天记录</button>
@@ -1312,8 +1312,8 @@ function paintCard(bubble, text) {
     transfer: '转账 ¥' + card.amount + (card.target ? ' 给' + card.target : ''),
     location: card.place, sticker: card.label || '表情包',
     chain: '接龙：' + card.title, vote: '投票：' + card.question };
-  const subs = { poke: '拍一拍', redpacket: (card.note || '恭喜发财') + ' · 假红包，点开看看',
-    transfer: (card.note || '假转账') + ' · 不涉及真实支付',
+  const subs = { poke: '拍一拍', redpacket: (card.note || '恭喜发财'),
+    transfer: card.note || '转账',
     location: card.lat != null ? card.lat.toFixed(4) + ', ' + card.lng.toFixed(4) : '位置卡',
     sticker: '表情包，点开可收藏', chain: '点开参与接龙',
     vote: (card.options || []).join(' / ') + ' · 点开投票' };
@@ -1328,12 +1328,12 @@ function openCardModal(card) {
   if (card.kind === 'redpacket') {
     openModal(`<div class="redpacket-open"><div class="rp-icon">🧧</div>
       <h2>¥${escapeHtml(card.amount)}</h2><p>${escapeHtml(card.note || '恭喜发财')}</p>
-      <p class="meta">假红包互动，不涉及真实支付。姐妹们抢到的是好心情💕</p>
+      <p class="meta">姐妹们抢到的是好心情💕</p>
       <button class="btn btn-primary" onclick="closeModal()">收下好心情</button></div>`);
   } else if (card.kind === 'transfer') {
     openModal(`<h2>💸 转账 ¥${escapeHtml(card.amount)}</h2>
       <p>${card.target ? '给' + escapeHtml(card.target) + ' · ' : ''}${escapeHtml(card.note || '')}</p>
-      <p class="meta">假转账互动，不涉及真实支付。</p>
+      <p class="meta">心意到啦💕</p>
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>`);
   } else if (card.kind === 'location') {
     openModal(`<h2>📍 ${escapeHtml(card.place)}</h2>
@@ -1518,11 +1518,10 @@ function addMsg(who, text, opts = {}) {
     wrap.replaceWith(sysNode('你撤回了一条消息'));
     toast('已撤回（本机隐藏）');
   });
-  // 点头像看个人信息（微信式），资料页里可进朋友圈/发消息/拍一拍
+  // 微信式：单击头像看资料，双击头像拍一拍
   if (who !== 'me') {
     const av = wrap.querySelector(':scope > .avatar');
-    if (av) { av.title = '看' + name + '的资料'; av.style.cursor = 'pointer';
-      av.addEventListener('click', () => openProfile(who)); }
+    if (av) bindAvatarTap(av, who, name);
   }
   $('messages').appendChild(wrap);
   if (!opts.noScroll) { if (who === 'me') scrollBottom({ force: true }); else scheduleFollow(); }
@@ -2269,15 +2268,53 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
     };
     tryReload();
   });
+  // 版本比对兜底：旧 SW 若没被浏览器发现更新，前端自己拉 sw.js
+  // （no-store）比对 BUILD，不一致就清缓存强制刷新，绝不吃旧壳。
+  let versionChecking = false;
+  const checkForNewBuild = async reg => {
+    if (versionChecking || swReloading) return;
+    versionChecking = true;
+    try {
+      const res = await fetch('/sw.js', { cache: 'no-store' });
+      const text = res.ok ? await res.text() : '';
+      const m = /const BUILD = '([0-9a-f]+)'/.exec(text);
+      if (!m || m[1] === APP_BUILD) return;
+      try { await reg?.update(); } catch {}
+      const keys = await caches?.keys().catch(() => []);
+      await Promise.all((keys || []).map(k => caches.delete(k)));
+      const tryReload = () => {
+        if (swReloading) return;
+        if (busy) return setTimeout(tryReload, 2000);
+        swReloading = true;
+        toast('发现新版本，正在更新…');
+        setTimeout(() => location.reload(), 400);
+      };
+      tryReload();
+    } catch {} finally { versionChecking = false; }
+  };
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data?.type === 'sakura-sw-activated' && e.data.build &&
+        e.data.build !== APP_BUILD && hadController && !swReloading) {
+      if (busy) return;
+      swReloading = true;
+      location.reload();
+    }
+  });
   window.addEventListener('load', async () => {
     try {
-      const reg = await navigator.serviceWorker.register('/sw.js');
-      reg.update().catch(() => {});
+      const reg = await navigator.serviceWorker.register('/sw.js',
+        { updateViaCache: 'none' });
+      const poke = () => { reg.update().catch(() => {}); checkForNewBuild(reg); };
+      poke();
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') reg.update().catch(() => {});
+        if (document.visibilityState === 'visible') poke();
       });
-      window.addEventListener('focus', () => reg.update().catch(() => {}));
-      setInterval(() => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); }, 5 * 60 * 1000);
+      window.addEventListener('focus', poke);
+      window.addEventListener('pageshow', poke);
+      window.addEventListener('online', poke);
+      setInterval(() => {
+        if (document.visibilityState === 'visible') poke();
+      }, 60 * 1000);
     } catch {}
   });
 }
@@ -2537,6 +2574,38 @@ function openModal(html) {
 }
 function closeModal() { closeAllOverlays(); }
 $('modal-mask').addEventListener('click', e => { if (e.target === $('modal-mask')) closeModal(); });
+// 单击看资料 / 双击拍一拍（微信式）：单击延时等双击判定，双击取消单击。
+function bindAvatarTap(el, id, name) {
+  el.title = '看' + (name || '') + '的资料，双击拍一拍';
+  el.style.cursor = 'pointer';
+  let timer = 0;
+  el.addEventListener('click', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => openProfile(id), 280);
+  });
+  el.addEventListener('dblclick', e => {
+    e.preventDefault(); clearTimeout(timer); pokeSister(id);
+  });
+}
+// 老公自己的头像（朋友圈点头像可换，服务端存，跨设备）
+let myAvatarVersion = '';
+async function pickMyAvatar(after) {
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.accept = 'image/jpeg,image/png,image/webp,image/gif';
+  picker.onchange = async () => {
+    const file = picker.files[0]; if (!file) return;
+    if (file.size > (10 << 20)) return toast('请选择 10 MB 以内的图片');
+    try {
+      const r = await api('/api/moments/profiles/me/avatar',
+        { method: 'PUT', body: file, headers: { 'content-type': file.type } });
+      myAvatarVersion = r.avatarVersion || Date.now();
+      toast('头像换好啦 🌸');
+      if (after) after();
+    } catch (e) { toast('头像没换成：' + friendlyError(e)); }
+  };
+  picker.click();
+}
 
 // ---- moments （朋友圈）: 樱花封面 + 姐妹动态卡片/点赞/评论/时间线 ----
 const MOMENT_AUTHORS = [
@@ -2566,7 +2635,10 @@ function momentTime(iso) {
   return `${dt.getMonth() + 1}月${dt.getDate()}日 ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
 }
 function momentPortrait(a) {
-  if (a.external || a.id === 'me') return a.img;
+  if (a.id === 'me')
+    return '/api/moments/profiles/me/avatar' +
+      (myAvatarVersion ? '?v=' + myAvatarVersion : '');
+  if (a.external) return a.img;
   const version = accounts[a.id]?.avatarVersion;
   return version ? '/api/accounts/' + a.id + '/avatar?v=' + version : '/portraits/' + a.id + '.svg';
 }
@@ -2804,9 +2876,14 @@ function updateMomentCover() {
     };
     picker.click();
   };
-  cover.querySelector('.wx-cover-user').dataset.profile = coverAuthor.id;
   cover.querySelector('.wx-cover-name').textContent = coverAuthor.name;
-  cover.querySelector('.wx-cover-av').outerHTML = momentAvatar(coverAuthor, 'wx-cover-av');
+  const avBtn = cover.querySelector('#moment-cover-av');
+  avBtn.innerHTML = momentAvatar(coverAuthor, 'wx-cover-av');
+  avBtn.onclick = () => {
+    if (coverAuthor.id === 'me')
+      pickMyAvatar(() => { updateMomentCover(); paintMoments(); });
+    else openProfile(coverAuthor.id);
+  };
 }
 function refreshMoments() {
   updateMomentCover();
@@ -2829,10 +2906,12 @@ async function openMoments(personId = '') {
           <button class="wx-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button>
         </span></div>
       <button class="wx-change">换背景</button>
-      <button class="wx-cover-user">
+      <span class="wx-cover-user">
         <span class="wx-cover-name">${escapeHtml(coverAuthor.name)}</span>
-        ${momentAvatar(coverAuthor, 'wx-cover-av')}
-      </button>
+        <button class="wx-cover-av-btn" id="moment-cover-av"
+          title="${coverAuthor.id === 'me' ? '点头像换头像' : '看资料'}"
+          aria-label="${coverAuthor.id === 'me' ? '换我的头像' : '看资料'}">${momentAvatar(coverAuthor, 'wx-cover-av')}</button>
+      </span>
     </div>
     <button class="wx-sign" aria-label="编辑签名"></button>
     <div class="wx-compose hidden" id="moments-compose">
@@ -3289,11 +3368,19 @@ window.closeModal = closeModal;
 boot().catch(() => showBootOffline());
 
 // ---- toasts / lightbox / tts ----
+let toastTimer = 0;
 function toast(msg) {
+  // 只留一个 toast：新消息替换旧的，绝不叠成一摞挡住弹窗按钮。
+  const box = $('toasts'); if (!box) return;
+  box.replaceChildren();
+  clearTimeout(toastTimer);
   const d = document.createElement('div'); d.className = 'toast'; d.textContent = msg;
-  $('toasts').appendChild(d);
-  setTimeout(() => d.classList.add('show'), 10);
-  setTimeout(() => { d.classList.remove('show'); setTimeout(() => d.remove(), 300); }, 3400);
+  box.appendChild(d);
+  requestAnimationFrame(() => d.classList.add('show'));
+  toastTimer = setTimeout(() => {
+    d.classList.remove('show');
+    setTimeout(() => { if (d.parentElement === box) d.remove(); }, 300);
+  }, 2600);
 }
 function openLightbox(src) { $('lightbox-img').src = src; $('lightbox').classList.remove('hidden'); noteOverlayOpened(); }
 $('lightbox').onclick = () => closeAllOverlays();
@@ -3516,7 +3603,7 @@ const mainEl = document.querySelector('.main');
 }));
 mainEl.addEventListener('drop', e => { if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files); });
 
-// ---- 拍一拍 / 红包 / 转账 / 位置卡 (fake interaction, sister reacts) ----
+// ---- 拍一拍 / 红包 / 转账 / 位置卡 ----
 async function pokeSister(targetId) {
   const target = targetId || (view === 'group' ? null : view);
   if (!target) { // group: pick who via own modal
@@ -3529,12 +3616,12 @@ async function pokeSister(targetId) {
   const name = sister(target)?.name || target;
   const prefix = view === 'group' ? '@' + name + ' ' : '';
   closeModal(); // 单聊从菜单/＋号进来也要关弹窗（之前只关群聊选人弹窗）
-  await send({ overrideText: prefix + SakuraChat.pokeText(name), consumeDraft: false });
+  await send({ overrideText: prefix + SakuraChat.pokeText(name, wxProfile(target).pokeSuffix), consumeDraft: false });
 }
 function openMoneyCard(kind) {
   const isRp = kind === 'redpacket';
   openModal(`<h2>${isRp ? '🧧 发红包' : '💸 转账'}</h2>
-    <div class="sub">假互动，不涉及真实支付；姐妹会收到并回应。</div>
+    <div class="sub">姐妹会收到并回应。</div>
     <label class="login-label">金额（元）</label>
     <input id="money-amount" class="modal-input" inputmode="decimal" value="5.20">
     <label class="login-label">${isRp ? '祝福语' : '备注'}</label>
@@ -3619,7 +3706,7 @@ function openPlusMenu() {
     <button class="plus-cell" id="plus-chain"><span>🔗</span>接龙</button>
     <button class="plus-cell" id="plus-vote"><span>🗳</span>投票</button>
     <button class="plus-cell" id="plus-voice-text"><span>🎙</span>语音转文字</button>
-  </div><div class="sub">红包/转账是假互动，不涉及真实支付。</div>`);
+  </div><div class="sub"></div>`);
   $('plus-photo').onclick = () => { closeModal(); pickFiles({ accept: 'image/*,video/*' }); };
   $('plus-camera').onclick = () => { closeModal(); pickFiles({ accept: 'image/*', capture: 'environment' }); };
   $('plus-file').onclick = () => { closeModal(); $('file-input').click(); };
@@ -3632,12 +3719,20 @@ function openPlusMenu() {
   $('plus-vote').onclick = () => openVoteCreate();
   $('plus-voice-text').onclick = () => openVoiceToText();
 }
-$('main-avatar').onclick = () => {
-  if (view === 'group') openGroupDetail(); else openProfile(view);
-};
-$('side-avatar')?.addEventListener('click', () => {
-  if (view === 'group') openGroupDetail(); else openProfile(view);
-});
+for (const el of [$('main-avatar'), $('side-avatar')]) {
+  if (!el) continue;
+  let timer = 0;
+  el.onclick = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (view === 'group') openGroupDetail(); else openProfile(view);
+    }, 280);
+  };
+  el.ondblclick = e => {
+    e.preventDefault(); clearTimeout(timer);
+    if (view !== 'group') pokeSister(view);
+  };
+}
 
 
 // ================= 微信照搬大包（第二批）=================
@@ -3780,8 +3875,13 @@ async function openProfile(id) {
   const st = id === 'me' ? null : presenceFor(id);
   const md = SakuraChat.parseMonthDay(p.birthday);
   const bDays = md ? SakuraChat.daysUntilYearly(md.month, md.day) : null;
+  const pokeSuffix = p.pokeSuffix || '';
   openModal(`<div class="profile-page">
-    <div class="profile-head">${id === 'me' ? momentAvatar(a, 'wx profile-av') : avatarHtml(sister(id))}
+    <div class="profile-topbar"><button class="profile-back" id="profile-back" aria-label="返回">‹</button></div>
+    <div class="profile-head">
+      <button class="profile-av-btn" id="profile-av-btn"
+        title="${id === 'me' ? '点头像换头像' : '双击拍一拍'}"
+        aria-label="${id === 'me' ? '换我的头像' : a.name + '的头像，双击拍一拍'}">${id === 'me' ? momentAvatar(a, 'wx profile-av') : avatarHtml(sister(id))}</button>
       <div class="grow"><h2>${escapeHtml(a.name)}${pendantOf(id) ? ' ' + escapeHtml(pendantOf(id)) : ''}</h2>
       <div class="meta">${st ? '状态：' + st.label : 'Sakura 的主人'}${p.status ? ' · ' + escapeHtml(p.status) : ''}</div>
       <div class="meta" id="profile-sign">${escapeHtml(p.signature || profileSignatureDefault(id))}</div>
@@ -3791,19 +3891,24 @@ async function openProfile(id) {
     <button class="profile-moments-row" id="profile-moments">
       <span>朋友圈</span><span class="profile-thumbs" id="profile-thumbs">
       <span class="meta">加载中…</span></span><span class="meta">›</span></button>
-    <div class="modal-actions wrap">
-      ${id !== 'me' ? `<button class="btn btn-primary" id="profile-msg">发消息</button>
-      <button class="btn btn-ghost" id="profile-poke">👉 拍一拍</button>` : ''}
-      <button class="btn btn-ghost" id="profile-album">🖼 相册</button>
-      <button class="btn btn-ghost" id="profile-edit">✎ 编辑资料</button>
-      <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
-    </div></div>`);
+    ${id !== 'me' ? `<button class="profile-poke-row" id="profile-poke-edit">
+      <span>拍一拍</span>
+      <span class="meta grow">老公拍了拍${escapeHtml(a.name)}${escapeHtml(pokeSuffix)}</span>
+      <span class="meta">改文案 ›</span></button>
+    <button class="profile-msg-row" id="profile-msg">💬 发消息</button>` : ''}
+    </div>`);
+  $('profile-back').onclick = () => closeModal();
+  const avBtn = $('profile-av-btn');
+  if (id === 'me') avBtn.onclick = () => pickMyAvatar(() => openProfile('me'));
+  else avBtn.ondblclick = e => { e.preventDefault(); closeModal(); selectView(id).then(() => pokeSister(id)); };
   if ($('profile-msg')) $('profile-msg').onclick = () => { closeModal(); selectView(id); };
-  if ($('profile-poke')) $('profile-poke').onclick = async () => {
-    closeModal(); await selectView(id); pokeSister(id);
+  if ($('profile-poke-edit')) $('profile-poke-edit').onclick = async () => {
+    const value = await askHouse('拍一拍文案：老公拍了拍' + a.name + '…（留空恢复默认）', pokeSuffix);
+    if (value === null) return;
+    wxSetProfile(id, { pokeSuffix: value.trim().slice(0, 20) });
+    toast('拍一拍文案改好啦，双击她的头像试试 👉');
+    openProfile(id);
   };
-  $('profile-album').onclick = () => openAlbum(id);
-  $('profile-edit').onclick = () => openProfileEdit(id);
   $('profile-moments').onclick = () => openMoments(id);
   // 朋友圈预览 + 服务端签名（失败保留本地/默认，不抛原始报错）
   try {
@@ -3821,6 +3926,7 @@ async function openProfile(id) {
     if (prof?.signature && !p.signature) {
       const el = $('profile-sign'); if (el) el.textContent = prof.signature;
     }
+    if (id === 'me' && prof?.avatarVersion) myAvatarVersion = prof.avatarVersion;
   } catch (e) {
     const thumbs = $('profile-thumbs');
     if (thumbs) thumbs.innerHTML = '<span class="meta">预览暂时加载不出来</span>';
@@ -4028,10 +4134,13 @@ function openSkinPicker() {
       ${SakuraChat.SKINS.map(s =>
         `<button class="mini-btn ${wxData.skin === s.key ? 'on' : ''}" data-skin="${s.key}">${s.emoji} ${s.label}</button>`).join('')}
     </div>
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+    <div class="modal-actions"><button class="btn btn-ghost" id="skin-close">关闭</button></div>`);
+  $('skin-close').onclick = () => closeModal();
   document.querySelectorAll('[data-skin]').forEach(b => b.onclick = () => {
     wxData.skin = b.dataset.skin; wxSave(); applySkin();
-    toast('皮肤换好啦 🎨'); openSkinPicker();
+    document.querySelectorAll('[data-skin]').forEach(x =>
+      x.classList.toggle('on', x === b));
+    toast('皮肤换好啦 🎨');
   });
 }
 

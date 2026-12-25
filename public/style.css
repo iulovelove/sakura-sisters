@@ -1407,3 +1407,28 @@ body[data-skin="newyear"]{--accent:#ca8a04;--accent-soft:rgba(202,138,4,.14);
   .profile-head .avatar{width:62px;height:62px}
   .contact-sign{max-width:44vw}
 }
+
+/* ---- 验收修复：toast 不挡按钮 / 微信式全屏资料页 ---- */
+.toasts,.toast{pointer-events:none}
+.wx-cover-av-btn{padding:0;border:0;background:none;cursor:pointer;line-height:0}
+.modal-mask:has(.profile-page){padding:0}
+.modal:has(.profile-page){width:100vw;height:100dvh;max-height:100dvh;border-radius:0;padding:0;overflow-y:auto;background:#ededed}
+html.dark .modal:has(.profile-page){background:#111}
+.profile-page{max-width:680px;margin:0 auto;min-height:100%;background:#ededed;color:#111}
+html.dark .profile-page{background:#111;color:#e8e8e8}
+.profile-topbar{display:flex;align-items:center;padding:calc(10px + env(safe-area-inset-top,0px)) 14px 6px;background:#fff}
+html.dark .profile-topbar{background:#1c1c1c}
+.profile-back{font-size:34px;line-height:1;width:44px;height:44px;text-align:left;color:inherit}
+.profile-page .profile-head{display:flex;gap:16px;align-items:center;margin:0;padding:18px 20px 26px;background:#fff}
+html.dark .profile-page .profile-head{background:#1c1c1c}
+.profile-av-btn{padding:0;border:0;background:none;cursor:pointer;line-height:0;flex:none}
+.profile-page .profile-head .avatar{width:64px;height:64px;border-radius:8px;font-size:24px}
+.profile-page .profile-head h2{font-size:22px;margin:0 0 6px}
+.profile-page .meta{color:#888;font-size:14px;line-height:1.6}
+.profile-moments-row,.profile-poke-row{display:flex;align-items:center;gap:12px;width:100%;text-align:left;
+  padding:16px 20px;margin-top:10px;background:#fff;border:0;min-height:64px;font-size:16px;color:inherit;cursor:pointer}
+html.dark .profile-moments-row,html.dark .profile-poke-row{background:#1c1c1c}
+.profile-poke-row .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.profile-msg-row{display:block;width:100%;margin-top:10px;padding:17px 20px;background:#fff;border:0;
+  font-size:17px;font-weight:600;color:#576b95;text-align:center;cursor:pointer;min-height:56px}
+html.dark .profile-msg-row{background:#1c1c1c;color:#7d90b8}

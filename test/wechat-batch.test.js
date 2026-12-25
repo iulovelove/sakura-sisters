@@ -110,9 +110,12 @@ assert.strictEqual(S.festivalFor(new Date(2026, 6, 1)), null, 'plain day no fest
 assert(S.SKINS.length >= 6 && S.CHAT_BGS.length >= 5 && S.PENDANTS.includes('🌸'));
 
 // ---- 3. 聊天点头像 -> 个人信息 -> 朋友圈 ----
-for (const fn of ['openProfile', 'profile-moments', 'profile-msg', 'profile-poke',
-  'openMoments(id)', "av.addEventListener('click', () => openProfile(who))",
-  "$('main-avatar').onclick", 'openProfile(view)'])
+for (const fn of ['openProfile', 'profile-moments', 'profile-msg', 'profile-poke-edit',
+  'openMoments(id)', 'bindAvatarTap(av, who, name)', 'dblclick',
+  'profile-back', 'profile-msg-row', 'pickMyAvatar', 'moment-cover-av',
+  'skin-close', 'box.replaceChildren()'])
+  assert(app.includes(fn), 'acceptance fix wiring ' + fn);
+for (const fn of ['openProfile(view)'])
   assert(app.includes(fn), 'profile wiring ' + fn);
 assert(html.includes('title="看个人信息"'), 'header avatar = profile');
 assert(!app.includes("av.title = '拍一拍' + name"), 'bubble avatar no longer poke-only');
@@ -175,3 +178,11 @@ assert(JSON.parse(read('package.json')).scripts.test
   .includes('node test/wechat-batch.test.js'), 'test wired into npm test');
 
 console.log('wechat-batch.test.js OK');
+
+// 验收修复：资料页无相册/编辑资料/关闭按钮；toast 不挡点击
+assert(!app.includes('id="profile-album"') && !app.includes('id="profile-edit"'),
+  'profile page no album/edit buttons');
+assert(css.includes('.toasts,.toast{pointer-events:none}'), 'toast never blocks');
+assert(css.includes('.modal:has(.profile-page)'), 'profile fullscreen');
+assert.strictEqual(S.pokeText('墨璃', '的小脑袋'), '[Sakura拍一拍] 老公拍了拍墨璃的小脑袋');
+assert.strictEqual(S.parseCard(S.pokeText('墨璃', '的小脑袋')).kind, 'poke');
