@@ -115,8 +115,8 @@ assert.strictEqual(cache.dedupeMedia(cached.media).length, 1,
 }
 
 // frontend wiring: replay/media/render dedupe
-assert(app.includes("['done', 'error', 'result', 'media'].includes(ev)"),
-  'SSE replay dedupes media events');
+assert(app.includes("['done', 'error', 'result', 'media', 'phase'].includes(ev)"),
+  'SSE replay dedupes media + phase events');
 assert(app.includes("pushMediaUnique(groupMedia[d.id + ':' + (d.stage || '')]") &&
   app.includes('pushMediaUnique(replyMedia'), 'collected media deduped before cache');
 assert(app.includes('SistersCache.sameMessage(prev, candidate)') &&

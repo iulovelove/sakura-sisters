@@ -142,7 +142,7 @@ function looksIncompleteReply(text) {
   if (!t) return true;
   if (/【选项】/.test(t) && !/【\/选项】/.test(t)) return true;
   if (/[,，、;；:：]$/.test(t)) return true;
-  if (t.length < 30 && !/[。！？…~」』）.!?】]$/.test(t)) return true;
+  if (!/[。！？…~」』）.!?】]$/.test(t)) return true; // no 30-char cap: long half-sentence is incomplete too
   return false;
 }
 // Last-resort guards: log, never crash the whole site on a stray rejection.
@@ -357,11 +357,24 @@ function sendChatQueued(id, sessionId, text, opts = {}) {
   // A late success (after our deadline) still records the own-reply hash
   // so the notify poller does not push it as a proactive message.
   inner.then(reply => { try { recordOwnReply(reply); } catch {} }, () => {});
-  // Overall deadline starts now, so queue wait AND attachment upload
-  // count against it (the lib deadline only starts after upload).
+  // Deadline starts at DISPATCH, not enqueue: queue wait behind a
+  // previous long tool turn must not eat this turn's 360s and turn
+  // the inner send into a zombie whose result is discarded.
   const deadlineMs = opts.timeoutMs || 360000;
-  return withDeadline(inner, deadlineMs, () => Object.assign(
-    new Error('回复超时'), { code: 'REPLY_TIMEOUT', sent: dispatched }));
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    const arm = () => { timer = setTimeout(() => reject(Object.assign(
+      new Error('回复超时'), { code: 'REPLY_TIMEOUT', sent: dispatched })), deadlineMs);
+      timer.unref?.(); };
+    if (dispatched) arm();
+    else {
+      const prev = opts.onDispatch;
+      opts.onDispatch = () => { prev?.(); arm(); };
+      // Queue timeout / abort rejects inner before dispatch: no timer.
+      inner.then(() => {}, () => {});
+    }
+  });
+  return Promise.race([inner, timeout]).finally(() => clearTimeout(timer));
 }
 // SSE with heartbeat so nginx/proxies don't cut long relay rounds at 60s.
 const liveSse = new Set();
@@ -497,7 +510,7 @@ async function replayRound(record, send) {
       if (event === 'done' || event === 'error') { record.listeners.delete(fn); resolve(); }
     };
     record.listeners.add(fn);
-    setTimeout(() => { record.listeners.delete(fn); resolve(); }, 240000).unref?.();
+    setTimeout(() => { record.listeners.delete(fn); resolve(); }, 900000).unref?.(); // commander round >240s
   });
 }
 

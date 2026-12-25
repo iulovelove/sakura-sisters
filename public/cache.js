@@ -69,7 +69,7 @@
     if (m.fallbackUrl) keys.push('url:' + canonHttpUrl(m.fallbackUrl));
     // A daemon file and its signed-CDN fallback are the same image; the
     // basename bridges copies where only one side kept the fallback.
-    const base = (src.path || src.url || m.name || '').split(/[?#]/)[0].split('/').pop();
+    const base = (m.name || src.path || src.url || '').split(/[?#]/)[0].split('/').pop();
     if (base && /\.[a-z0-9]{2,5}$/i.test(base) && base.length >= 12) keys.push('file:' + base.toLowerCase());
     return [...new Set(keys)];
   }
@@ -108,9 +108,9 @@
       if (t === 'daemon' || t === 'url' || t === 'http') return true;
       if (t === 'upload') return !!m.source.id;
       if (t === 'data') return typeof m.source.url === 'string' &&
-        m.source.url.startsWith('data:image/') &&
+        /^data:(image|audio|video)\//.test(m.source.url) &&
         m.source.url.length <= MAX_DATA_URL &&
-        /^image\//.test(m.mime || '');
+        /^(image|audio|video)\//.test(m.mime || '');
       return false;
     }).map(m => ({ kind: m.kind, mime: m.mime, name: m.name, size: m.size,
         source: m.source, fallbackUrl: m.fallbackUrl, key: m.key || mediaKey(m) }));
@@ -129,6 +129,7 @@
     if (!text && !media && !pending) return null;
     const out = { role: m.role === 'user' || m.who === 'me' ? 'user' : 'assistant', text };
     if (pending) out.pendingReply = true;
+    if (m.replaced) out.replaced = true; // server/retry correction: force-overwrite longer stale text
     if (m.id) out.id = String(m.id);
     if (m.clientMsgId) out.clientMsgId = String(m.clientMsgId);
     if (m.turnId) out.turnId = String(m.turnId);
@@ -185,8 +186,12 @@
   // Verbatim long assistant text within a short window is a replay,
   // not a new reply. Short texts （好的/收到） and user messages never
   // fingerprint, so legit repeats survive.
-  const REPLAY_MIN_LEN = 80;
-  const REPLAY_WINDOW_MS = 30 * 60e3;
+  // 40, not 80: group executor/summary bubbles are often 40-79 chars
+  // and a verbatim replay under a fresh id/seq duplicated them
+  // (老公 2026-12-25 22:48 群聊仍重复）. Short acks stay protected;
+  // no-ts copies still need >=160 in isReplayCopy.
+  const REPLAY_MIN_LEN = 40;
+  const REPLAY_WINDOW_MS = 2 * 3600e3;
   function contentFingerprint(m) {
     if (!m || !isAssistant(m)) return null;
     const t = identityText(m.text);
@@ -199,12 +204,15 @@
   // in between makes the second copy legitimate.
   function isReplayCopy(a, b, between) {
     if (!a || !b || !sameSpeaker(a, b)) return false;
+    // Different known stages (plan vs summary) are distinct bubbles
+    // even when verbatim; a stageless history copy still folds.
+    if (a.stage && b.stage && a.stage !== b.stage) return false;
     const fa = contentFingerprint(a), fb = contentFingerprint(b);
     if (!fa || fa !== fb) return false;
     if ((between || []).some(x => (x.role === 'user' || x.who === 'me') &&
         REPEAT_REQUEST.test(x.text || ''))) return false;
     if (a.ts && b.ts) return Math.abs(a.ts - b.ts) <= REPLAY_WINDOW_MS;
-    return identityText(a.text).length >= 160; // no ts: only very long
+    return identityText(a.text).length >= 80; // no ts: only long
   }
   function identityKeys(m) {
     if (!m) return [];
@@ -250,13 +258,33 @@
     if (a.ts && b.ts) return Math.abs(a.ts - b.ts) <= 2 * 3600e3;
     return ta.length >= 40; // no timestamps: only long exact copies fold
   }
+  // Half-sentence + full version of the SAME reply (long tool turn:
+  // incomplete bubble cached, complete版 arrives via history with
+  // id/seq and no turnId/stage) must fold into one, longest wins.
+  // Exact-equality dedupe left both side by side (老公 22:48).
+  function isPrefixCopy(a, b) {
+    if (!a || !b || !sameSpeaker(a, b) || !isAssistant(a) || !isAssistant(b)) return false;
+    if (a.stage && b.stage && a.stage !== b.stage) return false;
+    if (a.turnId && b.turnId && a.turnId !== b.turnId) return false;
+    if (a.clientMsgId && b.clientMsgId && a.clientMsgId !== b.clientMsgId) return false;
+    const ta = identityText(a.text), tb = identityText(b.text);
+    if (!ta || !tb || ta === tb) return false;
+    const [short, long] = ta.length < tb.length ? [ta, tb] : [tb, ta];
+    if (short.length < 20 || !long.startsWith(short)) return false;
+    if (a.ts && b.ts) return Math.abs(a.ts - b.ts) <= 2 * 3600e3;
+    return short.length >= 40;
+  }
   // A real assistant reply supersedes a pending-reply placeholder from
   // a delivered-but-timed-out send: same sister, reply not older than
   // the placeholder (ts/seq guards keep refetched old history from
   // eating it), within a generous late-reply window.
   function pendingSupersededBy(prev, m, seqBefore) {
     if (!prev?.pendingReply || !m || m.pendingReply || !isAssistant(m)) return false;
-    if (!sameSpeaker(prev, m) || strongContradiction(prev, m)) return false;
+    if (!sameSpeaker(prev, m)) return false;
+    // Stage may differ (work placeholder, summary reply): only
+    // turn/client identity conflicts block superseding.
+    if (prev.turnId && m.turnId && prev.turnId !== m.turnId) return false;
+    if (prev.clientMsgId && m.clientMsgId && prev.clientMsgId !== m.clientMsgId) return false;
     if (!(m.text || (m.media || []).length)) return false;
     if (prev.ts && m.ts && (m.ts < prev.ts - 5 * 60e3 || m.ts - prev.ts > 6 * 3600e3)) return false;
     if (Number.isFinite(m.seq) && Number.isFinite(seqBefore) && m.seq <= seqBefore) return false;
@@ -269,6 +297,7 @@
       m.text.length > prev.text.length && m.text.includes(prev.text);
     const out = { ...prev, ...m,
       text: userWrapper ? prev.text
+        : m.replaced ? m.text // correction beats longer stale copy
         : (identityText(m.text).length >= identityText(prev.text).length ? m.text : prev.text),
       clientMsgId: prev.clientMsgId || m.clientMsgId,
       turnId: prev.turnId || m.turnId, who: prev.who || m.who,
@@ -278,6 +307,7 @@
       media: dedupeMedia([...(prev.media || []), ...(m.media || [])]),
       options: (m.options?.length ? m.options : prev.options),
       ts: prev.ts && m.ts ? Math.min(prev.ts, m.ts) : (prev.ts || m.ts) };
+    delete out.replaced;
     if (prev.pendingReply && m.pendingReply) out.pendingReply = true;
     else delete out.pendingReply; // real copy arrived: placeholder resolved
     return out;
@@ -289,7 +319,7 @@
   // otherwise stable — existing rendered order never churns.
   function compareOrder(a, b) {
     if (a.ts && b.ts && Math.abs(a.ts - b.ts) > 2000) return a.ts - b.ts;
-    if (Number.isFinite(a.seq) && Number.isFinite(b.seq) && a.seq !== b.seq)
+    if (sameSpeaker(a, b) && Number.isFinite(a.seq) && Number.isFinite(b.seq) && a.seq !== b.seq)
       return a.seq - b.seq;
     if (a.ts && b.ts && a.ts !== b.ts) return a.ts - b.ts;
     return 0;
@@ -318,6 +348,7 @@
           // Replay copy with a fresh id/seq folds despite the id
           // contradiction — checked before the strong-id guard.
           if (isReplayCopy(x, m, out.slice(i + 1))) { idx = i; break; }
+          if (isPrefixCopy(x, m)) { idx = i; break; }
           if (strongContradiction(x, m)) continue;
           if (isTextCopy(x, m)) { idx = i; break; }
           if (x.text === m.text && (x.clientMsgId || x.turnId || !messageKey(x)) &&
@@ -386,6 +417,7 @@
       let idx = out.findIndex(x => sameMessage(x, m));
       if (idx < 0) idx = out.findIndex((x, i) => isReplayCopy(x, m, out.slice(i + 1)));
       if (idx < 0) idx = out.findIndex(x => isTextCopy(x, m));
+      if (idx < 0) idx = out.findIndex(x => isPrefixCopy(x, m));
       if (idx >= 0) { out[idx] = mergeTwo(out[idx], m); continue; }
       const prev = out[out.length - 1];
       if (prev && prev.role === m.role && (prev.who || '') === (m.who || '') &&
@@ -424,6 +456,7 @@
           // substantial prefix/suffix/contained chunk. A short caption
           // contained in a long unrelated reply used to贴错气泡.
           if (gt === ht) score = 100;
+          else if (gt.length >= 20 && ht.startsWith(gt)) score = 90; // half-sentence -> full版
           else if (ht.length >= 8 && (gt.startsWith(ht) || gt.endsWith(ht))) score = 80;
           else if (ht.length >= 12 && gt.includes(ht) && ht.length / gt.length >= 0.35) score = 60;
           else if (gt.length >= 12 && ht.includes(gt) && gt.length / ht.length >= 0.35) score = 55;
@@ -447,10 +480,14 @@
       if (best < 0) continue;
       const before = out[best].media.length;
       out[best] = { ...out[best],
+        // Heal text too: group half-sentences stayed truncated forever
+        // because heal only moved media (老公 22:48).
+        text: ht.length > identityText(out[best].text).length &&
+          (bestScore >= 80 || !identityText(out[best].text)) ? h.text : out[best].text,
         media: dedupeMedia([...out[best].media, ...h.media]),
         id: out[best].id || h.id,
         seq: Number.isFinite(out[best].seq) ? out[best].seq : h.seq };
-      if (out[best].media.length > before && !changed.includes(best)) changed.push(best);
+      if ((out[best].media.length > before || out[best].text !== (group[best]?.text || '')) && !changed.includes(best)) changed.push(best);
     }
     for (const m of out) if (!m.media.length) delete m.media;
     return { messages: out, changed };
@@ -462,8 +499,10 @@
   function signature(messages) {
     // Cheap change detection: length + last messages' text lengths/tails.
     const list = messages || [];
-    const tail = list.slice(-3).map(m => (m.id || m.clientMsgId || m.turnId || m.seq || '') + ':' + (m.pendingReply ? 'P' : '') + (m.text || '').length + ':' + (m.text || '').slice(-40) + ':' + ((m.media || []).map(x => mediaKey(x) || x.kind).join(','))).join('|');
-    return list.length + '#' + tail;
+    // All messages, not just last 3: an older half-sentence healed to
+    // full版 must change the signature or the screen never re-renders.
+    const tail = list.map(m => (m.id || m.clientMsgId || m.turnId || m.seq || '') + ':' + (m.pendingReply ? 'P' : '') + (m.text || '').length + ':' + hashStr(m.text || '') + ':' + ((m.media || []).map(x => mediaKey(x) || x.kind).join(','))).join('|');
+    return list.length + '#' + hashStr(tail);
   }
 
   // Read cursor: upstream unread_count never clears when a session is
@@ -635,6 +674,6 @@
     };
   }
 
-  return { createCache, cleanMessages, dedupeMessages, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, contentFingerprint, isReplayCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
+  return { createCache, cleanMessages, dedupeMessages, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, isPrefixCopy, contentFingerprint, isReplayCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
     MAX_BYTES, MAX_HISTORIES, MAX_MESSAGES };
 });
