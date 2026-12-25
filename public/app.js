@@ -880,7 +880,8 @@ function addMsg(who, text, opts = {}) {
       try { if (!w.dataset.identity) return false;
         const prev = JSON.parse(w.dataset.identity);
         return SistersCache.sameMessage(prev, candidate) ||
-          SistersCache.isTextCopy(prev, candidate); }
+          SistersCache.isTextCopy(prev, candidate) ||
+          SistersCache.isPrefixCopy(prev, candidate); }
       catch { return false; }
     });
     if (!existing && msgKey) existing = wraps.find(w => w.dataset.msgKey === msgKey);
@@ -1106,13 +1107,16 @@ async function sse(path, body, handlers, opts = {}) {
   const seenKeys = new Set();
   const wrapped = {};
   for (const [ev, fn] of Object.entries(handlers)) wrapped[ev] = d => {
-    const key = ev === 'media'
+    const rawKey = ev === 'media'
       ? 'media:' + (d.id || '') + ':' + (d.stage || '') + ':' +
-        (SistersCache.mediaKey(d.media) || JSON.stringify(d.media).slice(0, 200))
-      : ev + ':' + (d.id || '') + ':' + (d.stage || '') + ':' +
-        (d.turnId || d.roundId || '') + ':' + (d.text || d.error || '').length +
-        ':' + JSON.stringify(d).slice(-200); // tail: replayed longer result must not be swallowed
-    if (['done', 'error', 'result', 'media'].includes(ev)) {
+        (SistersCache.mediaKey(d.media) || JSON.stringify(d.media))
+      : ev + ':' + JSON.stringify(d);
+    let kh = 5381; for (let i = 0; i < rawKey.length; i++)
+      kh = ((kh << 5) + kh + rawKey.charCodeAt(i)) >>> 0;
+    const key = rawKey.length + ':' + kh.toString(36);
+    // phase too: reattach replay re-sent 指挥官模式/正在汇总 sys
+    // lines, duplicating them in the group view (老公 22:48 重复）.
+    if (['done', 'error', 'result', 'media', 'phase'].includes(ev)) {
       if (seenKeys.has(key)) return;
       seenKeys.add(key);
     }
@@ -1190,7 +1194,7 @@ function addRetryButton(bubble, sisterId, stage, turnId) {
         setBubble(bubble, r.text); // final full text replaces, never appends
         lastGroupReplies[sisterId] = r.text;
         if (wrap) { delete wrap.dataset.pendingReply; delete wrap.dataset.pendingSince; }
-        chatCache.appendGroup([{ who: sisterId, text: r.text, ts: Date.now(), turnId, stage: stage || '' }]);
+        chatCache.appendGroup([{ who: sisterId, text: r.text, ts: Date.now(), turnId, stage: stage || '', replaced: true }]);
         btn.remove(); toast(sister(sisterId).name + ' 的回复补全啦');
       } else {
         btn.disabled = false; btn.textContent = '单独重试（不重复发送）';
@@ -1338,6 +1342,16 @@ async function send(opts = {}) {
         [{ who: 'me', text, ts: Date.now(), clientMsgId, media: [m] }]));
       const bubbleFor = d => {
         const key = d.id + ':' + (d.stage || '');
+        const cur = bubbles[key];
+        // View switched away and back during a long tool turn: the
+        // cached bubble node was destroyed by re-render; writing the
+        // result into it lost the reply on screen (cache had it).
+        if (cur && stillHere() && cur._wrap && !cur._wrap.isConnected) {
+          const nb = addMsg(d.id, cur._fullText || '', { stage: d.stage, turnId });
+          nb._fullText = cur._fullText || '';
+          bubbles[key] = nb;
+          if (!nb._fullText) setTyping(nb);
+        }
         if (!bubbles[key]) {
           bubbles[key] = stillHere() ? addMsg(d.id, '', { stage: d.stage, turnId }) : detachedBubble();
           if (stillHere()) setTyping(bubbles[key]);
@@ -1379,7 +1393,7 @@ async function send(opts = {}) {
           if (!d.error) {
             lastGroupReplies[d.id] = finalText;
             appendOptionCard(b, d.options);
-            chatCache.appendGroup([{ who: d.id, text: finalText, ts: Date.now(), media: groupMedia[d.id + ':' + (d.stage || '')], options: d.options, turnId, stage: d.stage || '' }]);
+            chatCache.appendGroup([{ who: d.id, text: finalText, ts: Date.now(), media: groupMedia[d.id + ':' + (d.stage || '')], options: d.options, turnId, stage: d.stage || '', replaced: !!d.replaced }]);
             if (ttsOn) speak(finalText, { queue: true });
           }
           if (stillHere()) scheduleFollow();
