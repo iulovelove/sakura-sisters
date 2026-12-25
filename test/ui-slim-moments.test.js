@@ -59,6 +59,7 @@ for (const fn of ['data-like', 'data-del', 'data-del-comment', 'data-comment',
 console.log('ui-slim-moments.test.js OK');
 
 assert(app.includes('data-profile=') && !/moment-viewer|data-id-switch|moment-author-switch/.test(app));
+assert(!app.includes('data-mfilter'));
 assert(!app.includes('wx-filters') && html.includes('id="side-moments"') && html.includes('id="head-moments"'));
 assert(app.includes('cover.style.background') && app.includes('wx-sign'));
 assert(app.includes('settings-layout') && css.includes('.settings-layout nav{flex-direction:row'));

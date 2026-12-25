@@ -996,18 +996,12 @@ async function contextFor(sisterId, body) {
   const mem = buildMemoryPrefix({ sisterId, cards: memoryStore.list(),
     sentKeys: sent, sessionKey });
   const newlySentRaw = [...mem.newlySent, ...base.newlySent];
-  const optKey = 'options-moments-v2:' + sessionKey;
+  const optKey = 'options-card-v1:' + sessionKey;
   let optPrefix = '';
   if (!sent.has(optKey)) {
     optPrefix = '[小筑选项约定]给老公选项时不用原生选项工具，回复末尾写：\n' +
       '【选项】\n- 文案一\n- 文案二\n【/选项】\n' +
-      '文案即老公点选发回的原话，1-4 个；不用选项就不写。[/小筑选项约定]\n' +
-      '[小筑朋友圈约定]你有自己的朋友圈，好友能看到。想发动态或老公让你发朋友圈时，回复里写：\n' +
-      '【朋友圈】动态文字【/朋友圈】\n' +
-      '服务端会真的发到你的朋友圈并回执；带图就同时发图片。不要只口头说发了。' +
-      '回复某条动态评论写【朋友圈评论:动态id】评论文字【/朋友圈评论】，会真落到那条动态。' +
-      '最近动态：' + moments.list({ limit: 5 }).map(x => x.id + '(' + x.author + ':' + String(x.text || '').slice(0, 30) + ')').join('；') +
-      '[/小筑朋友圈约定]\n\n';
+      '文案即老公点选发回的原话，1-4 个；不用选项就不写。[/小筑选项约定]\n\n';
     newlySentRaw.push(optKey);
   }
   for (const k of newlySentRaw) pendingInjected.add(sisterId + '|' + k);
@@ -1030,22 +1024,6 @@ async function contextFor(sisterId, body) {
       if (settled) return; settled = true;
       for (const k of newlySentRaw) pendingInjected.delete(sisterId + '|' + k);
     } };
-}
-
-// Sister moment marker: 【朋友圈】text【/朋友圈】 in a reply really posts.
-function publishMomentMarkers(author, text) {
-  const posts = [];
-  const clean = String(text || '').replace(/【朋友圈】([\s\S]*?)【\/朋友圈】/g, (_, body) => {
-    const t = body.trim();
-    if (t) { try { posts.push(moments.create({ author, text: t.slice(0, 2000), media: [] }).post); } catch {} }
-    return '';
-  }).trim();
-  const clean2 = clean.replace(/【朋友圈评论:([^】]+)】([\s\S]*?)【\/朋友圈评论】/g, (_, pid, body) => {
-    const t = body.trim();
-    if (t) { try { if (moments.addComment(pid.trim(), { author, text: t.slice(0, 500) })) posts.push({ comment: true }); } catch {} }
-    return '';
-  }).trim();
-  return { text: clean2, posts };
 }
 const quotaCache = new Map();
 async function accountState(id) {
@@ -1183,7 +1161,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 // that changes JS/CSS automatically gets fresh ?v= URLs — an old service
 // worker has never cached those URLs and must fetch them from network.
 const BUILD_ASSETS = ['index.html', 'style.css', 'app.js', 'markdown.js',
-  'cache.js', 'mention.js', 'dockind.js', 'sw.js'];
+  'cache.js', 'mention.js', 'dockind.js', 'picker.js', 'sw.js'];
 const BUILD = (() => {
   const h = crypto.createHash('sha256');
   for (const f of BUILD_ASSETS) {
@@ -1552,6 +1530,10 @@ const server = http.createServer(async (req, res) => {
           const cacheKey = id + ':' + (sid || '');
           let messages, degraded = false;
           if (isExternal(id)) {
+            if (id === 'lingshuang') {
+              const receipt = require('./lib/deploy-result').finalReceipt(externalChats[id]);
+              if (receipt) appendExternalChat(id, 'assistant', receipt);
+            }
             messages = (externalChats[id] || []).slice(-200);
           } else try {
             messages = await withDeadline(
@@ -1730,8 +1712,6 @@ const server = http.createServer(async (req, res) => {
               finalReply = '（还在处理中，成果还没完整返回）';
               incomplete = true; replaced = true;
             }
-            const momentPub = typeof publishMomentMarkers === 'function' ? publishMomentMarkers(id, finalReply) : { text: finalReply, posts: [] };
-            if (momentPub.posts.length) finalReply = (momentPub.text ? momentPub.text + '\n\n' : '') + '🌸 已发到我的朋友圈，老公去刷刷看。';
             ctx.commit(); // delivered: ledger commit after dispatch success
             recordOwnReply(finalReply);
             if (isExternal(id))
@@ -1884,8 +1864,6 @@ const server = http.createServer(async (req, res) => {
                 guard.results || [], stage === 'review' ? 'review' : guard.kind === 'relay' ? 'relay' : 'summary');
               if (guarded.replaced) { finalReply = guarded.text; replaced = true; }
             }
-            const momentPub = typeof publishMomentMarkers === 'function' ? publishMomentMarkers(sis.id, finalReply) : { text: finalReply, posts: [] };
-            if (momentPub.posts.length) finalReply = (momentPub.text ? momentPub.text + '\n\n' : '') + '🌸 已发到我的朋友圈，老公去刷刷看。';
             ctx.commit();
             incompleteByKey[sis.id + ':' + stage] = incomplete;
             send('status', { id: sis.id, stage, state: incomplete ? 'incomplete' : 'replied', turnId });

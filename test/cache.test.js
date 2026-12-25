@@ -108,3 +108,24 @@ function memStorage(limit = Infinity) {
 }
 
 console.log('cache.test.js OK');
+
+{
+  const local = new Map();
+  const storage = { getItem: k => local.get(k), setItem: (k, v) => local.set(k, v) };
+  const create = () => require('../public/cache').createCache(storage);
+  const c = create();
+  const rows = [{ role: 'user', text: '旧记录' }];
+  c.setHistory('moli', 'a', rows);
+  c.setHistory('moli', 'b', rows);
+  c.setGroup(rows);
+  c.applyClears({ 'moli:a': 100 });
+  assert.equal(create().getHistory('moli', 'a'), null);
+  assert.equal(create().getHistory('moli', 'b').length, 1);
+  c.applyClears({ group: 101 });
+  assert.deepEqual(create().getGroup(), []);
+  c.applyClears({ all: 102 });
+  assert.equal(create().getHistory('moli', 'b'), null);
+  c.setHistory('moli', 'a', [{ role: 'user', text: '新记录' }]);
+  c.applyClears({ all: 102 });
+  assert.equal(create().getHistory('moli', 'a')[0].text, '新记录');
+}

@@ -10,6 +10,7 @@ const assert = require('assert');
 
 const ROOT = path.join(__dirname, '..');
 const src = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+assert(fs.readFileSync(path.join(ROOT, 'lib/storage.js'), 'utf8').includes("file + '.bak'"));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ---------- source assertions ----------
@@ -20,7 +21,6 @@ const must = [
   [/'content-security-policy': "sandbox; default-src 'none'"/, 'media CSP sandbox'],
   // 2 atomic writes / corrupt isolation / shape validation
   [/function atomicWriteFile/, 'atomicWrite'],
-  [/file \+ '\.bak'/, 'atomicWrite keeps .bak'],
   [/\.corrupt-/, 'corrupt isolation'],
   [/function readDataJson/, 'shape-validated data load'],
   // 3 login rate limit / proxy / password compare

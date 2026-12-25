@@ -79,12 +79,17 @@ function openClearChat() {
   const target = view, sessionId = currentSession[target] || (isExternal(target) ? 'default' : null);
   const label = target === 'group' ? '小筑群聊' : sister(target).name + '的当前对话';
   openModal(`<h2>清除聊天记录</h2><p>仅清除小筑记录和缓存，保留姐妹账号记忆。</p>
-    <button class="btn" data-clear="${target}">清除${escapeHtml(label)}</button>
-    <button class="btn" data-clear="all">清除全部对话</button>`);
+    <button class="btn btn-danger" data-clear="${target}">清除${escapeHtml(label)}</button>
+    <button class="btn" data-clear="all">清除所有单聊和群聊</button>`);
   document.querySelectorAll('[data-clear]').forEach(btn => btn.onclick = async () => {
     if (busy) return toast('请等本轮回复结束再清除');
     const scope = btn.dataset.clear;
+    if (scope !== 'all' && scope !== 'group' && !sessionId)
+      return toast('请先选择要清除的对话');
     if (!await askHouse('确定' + btn.textContent + '？清除后无法恢复。')) return;
+    if (busy || view !== target || (scope !== 'all' && scope !== 'group' &&
+        !isExternal(target) && currentSession[target] !== sessionId))
+      return toast('对话状态已变化，请重新选择');
     btn.disabled = true;
     try {
       const { cleared } = await api('/api/chat/clear', { method: 'POST',
@@ -699,6 +704,7 @@ async function loadSessions(id, seq, { quiet = false, markRead = false } = {}) {
 // (caption match, dedupe keeps one). Throttled; failures stay silent.
 let lastGroupHealAt = 0, groupHealing = false;
 async function healGroupMedia(force = false) {
+  const epoch = clearEpoch;
   if (groupHealing || busy) return;
   if (!force && Date.now() - lastGroupHealAt < 60000) return;
   if (!chatCache.getGroup().some(m => m.who && m.who !== 'me')) return;
@@ -711,6 +717,7 @@ async function healGroupMedia(force = false) {
       if (!sid) continue;
       const { messages } = await api(
         `/api/accounts/${s.id}/history?session_id=${encodeURIComponent(sid)}`).catch(() => ({ messages: [] }));
+      if (epoch !== clearEpoch) return;
       if (!messages?.length) continue;
       const { messages: healed, changed } =
         SistersCache.healGroupMediaMessages(chatCache.getGroup(), s.id, messages);
@@ -2208,39 +2215,7 @@ async function loadMoments() {
     : '<div class="session-empty">还没有动态，发第一条吧 🌸</div>';
   bindMomentCards();
 }
-function openImageViewer(srcs, idx) {
-  document.querySelector('.img-viewer')?.remove();
-  const v = document.createElement('div'); v.className = 'img-viewer';
-  v.innerHTML = `<button class="iv-close" aria-label="关闭">✕</button>
-    <button class="iv-prev" aria-label="上一张">‹</button>
-    <img alt="图片"><button class="iv-next" aria-label="下一张">›</button>
-    <div class="iv-bar"><span class="iv-count"></span>
-    <a class="iv-save" download>保存</a></div>`;
-  document.body.append(v);
-  let i = idx, scale = 1, tx = 0;
-  const img = v.querySelector('img');
-  const show = () => { img.src = srcs[i]; scale = 1; tx = 0; img.style.transform = '';
-    v.querySelector('.iv-count').textContent = (i + 1) + ' / ' + srcs.length;
-    const save = v.querySelector('.iv-save'); save.href = srcs[i]; };
-  v.querySelector('.iv-close').onclick = () => v.remove();
-  v.querySelector('.iv-prev').onclick = () => { i = (i - 1 + srcs.length) % srcs.length; show(); };
-  v.querySelector('.iv-next').onclick = () => { i = (i + 1) % srcs.length; show(); };
-  img.ondblclick = () => { scale = scale > 1 ? 1 : 2; img.style.transform = `scale(${scale})`; };
-  let sx = 0, dist = 0;
-  img.ontouchstart = e => { sx = e.touches[0].clientX;
-    if (e.touches.length === 2) dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY); };
-  img.ontouchmove = e => { if (e.touches.length === 2) { const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-    scale = Math.min(4, Math.max(1, scale * d / (dist || d))); dist = d; img.style.transform = `scale(${scale})`; } };
-  img.ontouchend = e => { const dx = e.changedTouches[0].clientX - sx;
-    if (scale === 1 && Math.abs(dx) > 50) { i = (i + (dx < 0 ? 1 : -1) + srcs.length) % srcs.length; show(); } };
-  v.onclick = e => { if (e.target === v) v.remove(); };
-  show();
-}
 function bindMomentCards() {
-  document.querySelectorAll('.wx-imgs img').forEach(img => img.onclick = () => {
-    const srcs = [...img.closest('.wx-imgs').querySelectorAll('img')].map(x => x.src);
-    openImageViewer(srcs, srcs.indexOf(img.src));
-  });
   const rerender = () => { $('moments-list').innerHTML = momentsPosts.map(momentCard).join(''); bindMomentCards(); };
   document.querySelectorAll('[data-dots]').forEach(b => b.onclick = () => {
     const ops = document.querySelector(`[data-ops="${b.dataset.dots}"]`);
@@ -2259,14 +2234,7 @@ function bindMomentCards() {
         { method: 'POST', body: JSON.stringify({ author: momentCommentAuthor }) });
       const i = momentsPosts.findIndex(p => p.id === post.id);
       if (i >= 0) momentsPosts[i] = post;
-      const card = b.closest('.wx-post');
-      const tmp = document.createElement('div'); tmp.innerHTML = momentCard(post);
-      const fresh = tmp.firstElementChild;
-      card.querySelector('.wx-social')?.remove();
-      const social = fresh.querySelector('.wx-social');
-      if (social) card.querySelector('.wx-body').insertBefore(social, card.querySelector('.wx-comment-bar'));
-      b.textContent = (post.likes || []).includes(momentCommentAuthor) ? '♥ 取消' : '♡ 赞';
-      bindMomentCards();
+      rerender();
     } catch (e) { toast('点赞失败：' + e.message); }
   });
   document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
@@ -2559,11 +2527,11 @@ $('rail-settings').onclick = async () => {
       <label class="check-row"><input type="checkbox" id="automoments-enabled">
       开启自主朋友圈</label>
       <div class="notify-key-row"><span class="meta">频率</span>
-        <select id="automoments-freq" class="modal-input">
+        <house-picker id="automoments-freq" class="modal-input">
           <option value="low">克制（每人每天最多 1 条）</option>
           <option value="normal">自然（每人每天最多 2 条）</option>
           <option value="high">热闹（每人每天最多 3 条）</option>
-        </select></div></div></div>
+        </house-picker></div></div></div>
     </section><section hidden aria-label="偏好">
     <div class="account-row"><label class="check-row"><input type="checkbox" id="enter-send"
         ${safeStore.get('sisters-enter-send') === '1' ? 'checked' : ''}>
@@ -3313,14 +3281,14 @@ async function openTasksPanel() {
           <span class="${a.done ? 'task-done-text' : ''}">${escapeHtml(a.text)}</span></label>`).join('')}</div>` : ''}
       ${t.checkpoint ? `<div class="meta">检查点：${escapeHtml(t.checkpoint)}</div>` : ''}
       <div class="task-controls">
-        <select class="mode-select" data-task-status="${t.id}" title="任务状态">
+        <house-picker class="mode-select" data-task-status="${t.id}" title="任务状态">
           ${Object.entries(TASK_STATUS).map(([v, label]) =>
             `<option value="${v}" ${t.status === v ? 'selected' : ''}>${label}</option>`).join('')}
-        </select>
-        <select class="mode-select" data-task-assignee="${t.id}" title="负责人">
+        </house-picker>
+        <house-picker class="mode-select" data-task-assignee="${t.id}" title="负责人">
           <option value="" ${!t.assignee ? 'selected' : ''}>未派</option>
           ${SISTERS.map(s => `<option value="${s.id}" ${t.assignee === s.id ? 'selected' : ''}>${s.name}</option>`).join('')}
-        </select>
+        </house-picker>
         <button class="btn btn-ghost" data-task-claim="${t.id}">认领</button>
         <button class="btn btn-ghost" data-task-edit="${t.id}">编辑</button>
         <button class="btn btn-ghost" data-task-send="${t.id}">发到群聊</button>
@@ -3408,14 +3376,14 @@ function editTaskCard(task) {
   openModal(`<h2>${task ? '编辑任务卡' : '新建任务卡'}</h2>
     <input id="task-title" class="modal-input" placeholder="标题，如：修手机端同步慢" value="${escapeHtml(task?.title || '')}">
     <div class="notify-key-row wrap">
-      <select id="task-assignee" class="mode-select" title="负责人">
+      <house-picker id="task-assignee" class="mode-select" title="负责人">
         <option value="" ${!task?.assignee ? 'selected' : ''}>未派</option>
         ${SISTERS.map(s => `<option value="${s.id}" ${task?.assignee === s.id ? 'selected' : ''}>${s.name}</option>`).join('')}
-      </select>
-      <select id="task-status" class="mode-select" title="状态">
+      </house-picker>
+      <house-picker id="task-status" class="mode-select" title="状态">
         ${Object.entries(TASK_STATUS).map(([v, label]) =>
           `<option value="${v}" ${(task?.status || 'pending') === v ? 'selected' : ''}>${label}</option>`).join('')}
-      </select>
+      </house-picker>
     </div>
     <textarea id="task-expected" rows="3" placeholder="期望产出：交什么、交到哪…">${escapeHtml(task?.expectedOutput || '')}</textarea>
     <textarea id="task-acceptance" rows="4" placeholder="验收标准，一行一条，逐条可勾">${escapeHtml((task?.acceptance || []).map(a => a.text).join('\n'))}</textarea>
@@ -3600,6 +3568,7 @@ function openSearch() {
   setTimeout(() => $('search-q')?.focus(), 60);
 }
 async function highlightMessage(q, hitInfo) {
+  const epoch = clearEpoch;
   const find = () => [...document.querySelectorAll('#messages .bubble')]
     .find(b => (b.dataset.raw || '').toLowerCase().includes(q.toLowerCase()));
   let hit = find();
@@ -3610,6 +3579,7 @@ async function highlightMessage(q, hitInfo) {
       const { messages } = await api(
         `/api/accounts/${hitInfo.sisterId}/history?session_id=${encodeURIComponent(hitInfo.sessionId)}`,
         { timeoutMs: 30000, retries: 1 });
+      if (epoch !== clearEpoch) return;
       const cached = chatCache.getHistory(hitInfo.sisterId, hitInfo.sessionId) || [];
       const merged = SistersCache.mergeMessages(cached, messages);
       chatCache.setHistory(hitInfo.sisterId, hitInfo.sessionId, merged);
@@ -3852,14 +3822,14 @@ function editMemoryCard(card) {
       ${pinnedSourceText(card) ? ' · ' + escapeHtml(pinnedSourceText(card)) : ''}
       。保存后旧版标记为已被取代，在同步中心「显示旧版 / 查旧版」里可查。</div>` : ''}
     <div class="notify-key-row wrap">
-      <select id="mem-cat" class="mode-select">${MEMORY_CATS.map(cat =>
-        `<option ${card?.category === cat ? 'selected' : ''}>${cat}</option>`).join('')}</select>
-      ${pinned ? `<select id="mem-kind" class="mode-select" title="钉选类型">
+      <house-picker id="mem-cat" class="mode-select">${MEMORY_CATS.map(cat =>
+        `<option ${card?.category === cat ? 'selected' : ''}>${cat}</option>`).join('')}</house-picker>
+      ${pinned ? `<house-picker id="mem-kind" class="mode-select" title="钉选类型">
         ${Object.entries(PIN_KIND_LABEL).map(([v, label]) =>
-          `<option value="${v}" ${card.kind === v ? 'selected' : ''}>${label}</option>`).join('')}</select>
-      <select id="mem-trust" class="mode-select" title="可信度">
+          `<option value="${v}" ${card.kind === v ? 'selected' : ''}>${label}</option>`).join('')}</house-picker>
+      <house-picker id="mem-trust" class="mode-select" title="可信度">
         ${Object.entries(TRUST_LABEL).map(([v, label]) =>
-          `<option value="${v}" ${card.trust === v ? 'selected' : ''}>可信度${label}</option>`).join('')}</select>` : ''}
+          `<option value="${v}" ${card.trust === v ? 'selected' : ''}>可信度${label}</option>`).join('')}</house-picker>` : ''}
       <input id="mem-title" class="modal-input" placeholder="标题，如：称呼与语气" value="${escapeHtml(card?.title || '')}">
     </div>
     <textarea id="mem-content" rows="6" placeholder="要让姐妹们记住的内容，一条卡片一件事…">${escapeHtml(card?.content || '')}</textarea>
@@ -3906,16 +3876,16 @@ async function openPinModal({ who, name, text, wrap, btn }) {
     <div class="sub">钉成决定/事实/待定问题，进「共享 → 记忆同步」，
     带来源（${where} · ${escapeHtml(name)} · ${fmtTime(ts)}），以后改版不覆盖旧版。</div>
     <div class="notify-key-row wrap">
-      <select id="pin-kind" class="mode-select" title="钉选类型">
+      <house-picker id="pin-kind" class="mode-select" title="钉选类型">
         <option value="decision">📌 决定</option>
         <option value="fact">📌 事实</option>
         <option value="open_question">📌 待定问题</option>
-      </select>
-      <select id="pin-trust" class="mode-select" title="可信度">
+      </house-picker>
+      <house-picker id="pin-trust" class="mode-select" title="可信度">
         <option value="high" ${who === 'me' ? 'selected' : ''}>可信度高</option>
         <option value="medium" ${who !== 'me' ? 'selected' : ''}>可信度中</option>
         <option value="low">可信度低</option>
-      </select>
+      </house-picker>
       <input id="pin-title" class="modal-input" placeholder="标题（可改）"
         value="${escapeHtml(text.split('\n')[0].slice(0, 40))}">
     </div>
@@ -4185,14 +4155,14 @@ async function openScheduled() {
       : '<div class="session-empty">还没有定时消息</div>'}</div>
     <textarea id="sched-text" rows="3" placeholder="到点要发的内容…"></textarea>
     <div class="notify-key-row wrap">
-      <select id="sched-target" class="mode-select">
+      <house-picker id="sched-target" class="mode-select">
         <option value="group">群聊（大家）</option>
         ${SISTERS.map(s => `<option value="${s.id}">${s.name}</option>`).join('')}
-      </select>
+      </house-picker>
       <input id="sched-at" type="datetime-local" class="modal-input">
-      <select id="sched-repeat" class="mode-select">
+      <house-picker id="sched-repeat" class="mode-select">
         <option value="once">一次</option><option value="daily">每天</option><option value="weekly">每周</option>
-      </select>
+      </house-picker>
     </div>
     <div class="modal-actions wrap">
       <button class="btn btn-primary" id="sched-new">＋ 添加定时消息</button>

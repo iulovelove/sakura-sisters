@@ -52,6 +52,17 @@ const opts = { timeoutMs: 20000, settleMs: 120, shortSettleMs: 900, reconcileGra
   assert(reply.includes('完整的第二段回复'), 'second bubble not cut: ' + reply);
   assert(!meta?.incomplete, 'complete reply not flagged incomplete');
 
+  // Repeated history snapshots and intermediate idle must not settle a fragment.
+  const fragment = fakeConn([
+    [0, ev({ event: 'delta.message_done', payload: { text: '对，要' } })],
+    [5, ev({ event: 'agent.status', payload: { activity_code: 'idle' } })],
+    [350, ev({ event: 'delta.message_start', payload: {} })],
+    [380, ev({ event: 'delta.message_done', payload: { text: '对，要等完整结果回来。' } })],
+  ], '对，要');
+  const completed = await muse.sendChat(fragment, 's', '群聊问题', {
+    ...opts, timeoutMs: 2000, shortSettleMs: 60, settleMs: 50, historyPollMs: 30, softSettleMs: 800 });
+  assert(completed.includes('完整结果回来'), completed);
+
   // 2. Residue isolation on the real conn demux.
   const real = new muse.MuseConn({ addEventListener() {} }, {});
   real.dispatchEvent({ type: 'chunk', streamId: 1, data: Buffer.from('stale\n') });

@@ -7,7 +7,7 @@ const CACHE = 'yingli-shell-v5-' + BUILD;
 const SHELL = [
   '/', '/index.html',
   '/style.css?v=' + BUILD, '/app.js?v=' + BUILD, '/markdown.js?v=' + BUILD,
-  '/cache.js?v=' + BUILD, '/mention.js?v=' + BUILD, '/dockind.js?v=' + BUILD,
+  '/cache.js?v=' + BUILD, '/mention.js?v=' + BUILD, '/dockind.js?v=' + BUILD, '/picker.js?v=' + BUILD,
   '/favicon.svg?v=' + BUILD, '/manifest.webmanifest?v=' + BUILD,
   '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png',
   '/apple-touch-icon.png?v=' + BUILD,

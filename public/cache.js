@@ -518,7 +518,24 @@
   function healGroupMediaMessages(group, who, history) {
     const out = (group || []).map(m => ({ ...m, media: dedupeMedia(m.media || []) }));
     const changed = [];
+    // A short prefix or a timeout cannot identify its own history entry.
+    // Anchor it to a unique same-prompt send in this session and time window.
+    const prompts = new Map(out.filter(m => m.who === 'me' && m.clientMsgId && m.ts)
+      .map(m => [m.clientMsgId, m]));
+    let anchored = -1;
     for (const raw of history || []) {
+      if (raw.role === 'user') {
+        anchored = -1;
+        const prompt = cleanMessage(raw);
+        if (!prompt?.ts || !prompt.text) continue;
+        const matches = out.filter(g => {
+          const sent = prompts.get(g.turnId);
+          return g.who === who && !g.stage && !g.replaced && sent?.text === prompt.text &&
+            prompt.ts >= sent.ts - 5000 && prompt.ts <= g.ts + 5000;
+        });
+        if (matches.length === 1) anchored = out.indexOf(matches[0]);
+        continue;
+      }
       const h = cleanMessage(raw);
       if (!h || h.role === 'user' || (!(h.media || []).length && !identityText(h.text))) continue;
       const ht = identityText(h.text);
@@ -526,7 +543,13 @@
       let best = -1, bestScore = -1;
       for (let i = 0; i < out.length; i++) {
         const g = out[i];
-        if (g.who !== who || g.pendingReply) continue;
+        if (g.who !== who) continue;
+        if (i === anchored && (g.pendingReply || !ht || ht.startsWith(identityText(g.text)))) {
+          best = i;
+          bestScore = 150;
+          break;
+        }
+        if (g.pendingReply) continue;
         if (strongContradiction(g, { ...h, who })) continue;
         const gt = identityText(g.text);
         let score = -1;
@@ -568,6 +591,10 @@
         media: dedupeMedia([...out[best].media, ...(h.media || [])]),
         id: out[best].id || h.id,
         seq: Number.isFinite(out[best].seq) ? out[best].seq : h.seq };
+      if (out[best].pendingReply) {
+        delete out[best].pendingReply;
+        if (!changed.includes(best)) changed.push(best);
+      }
       if ((out[best].media.length > before || healText !== textBefore) && !changed.includes(best)) changed.push(best);
     }
     for (const m of out) if (!m.media.length) delete m.media;
@@ -743,6 +770,24 @@
       },
       getView() { return data.view; },
       setView(v) { data.view = v; save(); },
+      applyClears(markers = {}) {
+        const seen = data.cleared ||= {};
+        let changed = false;
+        for (const [key, at] of Object.entries(markers)) {
+          if (!(at > (seen[key] || 0))) continue;
+          changed = true;
+          seen[key] = at;
+          if (key === 'group' || key === 'all') data.group = [];
+          if (key === 'all') {
+            data.histories = {}; data.read = {}; data.sessions = {};
+          } else if (key !== 'group') {
+            delete data.histories[key];
+            delete data.read?.[key];
+          }
+        }
+        if (changed) save();
+        return changed;
+      },
       clearAll() { data = empty(); save(); },
       clearAccount(id) {
         delete data.sessions[id]; delete data.current[id];

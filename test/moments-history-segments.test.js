@@ -95,6 +95,16 @@ assert.strictEqual(store2.list({}).length, 0);
 assert.throws(() => store.create({ author: 'nobody', text: 'x' }), /请选择/);
 assert.throws(() => store.create({ author: 'me', text: '  ' }), /为空/);
 // 损坏文件隔离不覆盖
+const circle = new MomentsStore(path.join(dir, 'friends'));
+const people = ['me', 'moli', 'takagi', 'xiaolin', 'lingshuang', 'mingyue'];
+for (const author of people) circle.create({ author, text: author });
+for (const viewer of people) {
+  assert.equal(circle.list({ viewer }).length, 6);
+  for (const author of people)
+    assert.deepEqual(circle.list({ viewer, author }).map(p => p.author), [author]);
+}
+assert.deepEqual(circle.list({ viewer: 'unknown' }), []);
+assert.deepEqual(circle.list({ author: 'unknown' }), []);
 fs.writeFileSync(path.join(dir, 'moments.json'), '{broken');
 const store3 = new MomentsStore(dir);
 assert.strictEqual(store3.list({}).length, 0);
@@ -109,4 +119,17 @@ assert.ok(server.includes("p === '/api/moments'") && server.includes('like') &&
   server.includes('comments') && server.includes('moments\\/media'), 'moments routes');
 assert.ok(app.includes('openMoments') && app.includes('wx-cover'), 'moments UI');
 
+{
+  const nested = path.join(dir, 'nested', 'missing');
+  const timeline = new MomentsStore(nested);
+  const { post } = timeline.create({ author: 'me', text: '删除持久化' });
+  const file = timeline.file;
+  timeline.file = path.join(file, 'invalid');
+  assert.throws(() => timeline.deletePost(post.id), e => e.status === 503 && /保存失败/.test(e.message));
+  assert(timeline.get(post.id));
+  timeline.file = file;
+  timeline.deletePost(post.id);
+  assert(!new MomentsStore(nested).get(post.id));
+  assert(!fs.readdirSync(nested).some(name => name.includes('.tmp')));
+}
 console.log('moments-history-segments.test.js OK');

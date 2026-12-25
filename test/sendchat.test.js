@@ -64,3 +64,22 @@ function mockConn(historyReplies) {
   assert(Date.now() - t0 < 6000, 'settle after message_done, not full timeout');
   console.log('sendchat streaming ok');
 })().catch(e => { console.error(e); process.exit(1); });
+
+// A live transport can keep sending heartbeats even after the reply lands.
+(async () => {
+  for (const streamed of [true, false]) {
+    const conn = mockConn(1);
+    let frames = 0;
+    conn.nextEvent = async () => {
+      await new Promise(r => setTimeout(r, 10));
+      assert(++frames < 40, 'keepalives blocked completion or history polling');
+      const event = streamed && frames === 1
+        ? { event: 'delta.message_done', payload: { text: '圣诞快乐老公。' } }
+        : { event: 'heartbeat' };
+      return { type: 'chunk', streamId: 2, data: Buffer.from(JSON.stringify(event) + '\n') };
+    };
+    const result = await muse.sendChat(conn, 'sess1', '圣诞快乐 relay prompt',
+      { timeoutMs: 2000, historyPollMs: 60, settleMs: 50, shortSettleMs: 50, reconcileGraceMs: 5 });
+    assert.strictEqual(result, streamed ? '圣诞快乐老公。' : '圣诞快乐老公');
+  }
+})().catch(e => { console.error(e); process.exit(1); });

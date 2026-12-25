@@ -11,6 +11,10 @@ const PORT = 18787;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sisters-test-'));
 const env = { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, BARK_KEY: '', NOTIFY_POLL_MS: '0', SISTERS_MUSE_TIMEOUT_MS: '1000', CODEX_BIN: '/nonexistent-codex-bin', DEEPSEEK_API_KEY: '',
   SISTERS_PASSWORD: 'test-password-123', SISTERS_SECRET: 'test-secret-0123456789abcdef' };
+fs.writeFileSync(path.join(dataDir, 'round-claims.json'), JSON.stringify({
+  'chat:lingshuang:restart-dev-task': { at: Date.now(), done: false,
+    events: [{ event: 'dev-receipt', data: { text: '开发回执 abc1234' } }] },
+}));
 const srv = spawn('node', ['server.js'], { cwd: path.join(__dirname, '..'), env });
 let out = '';
 srv.stdout.on('data', d => out += d);
@@ -39,6 +43,18 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert.strictEqual(login.status, 200);
     const cookie = login.headers.get('set-cookie').split(';')[0];
     const auth = { cookie, 'content-type': 'application/json' };
+
+    const profile = base + '/api/moments/profiles/';
+    const put = body => ({ method: 'PUT', headers: auth, body });
+    assert.equal((await fetch(profile + 'me', put(JSON.stringify({signature:'初雪'})))).status, 200);
+    assert.equal((await (await fetch(profile + 'me', {headers:auth})).json()).signature, '初雪');
+    assert.equal((await (await fetch(profile + 'moli', {headers:auth})).json()).signature, '');
+    const cover = profile + 'moli/cover';
+    assert.equal((await fetch(cover, put('<svg/>'))).status, 400);
+    const image = fs.readFileSync(path.join(__dirname, '../public/icon-192.png'));
+    assert.equal((await fetch(cover, put(image))).status, 200);
+    assert.deepStrictEqual(Buffer.from(await (await fetch(cover, {headers:auth})).arrayBuffer()), image);
+    assert.equal((await fetch(profile + 'me/cover', {headers:auth})).status, 404);
 
     const state = await (await fetch(base + '/api/state', { headers: auth })).json();
     assert.strictEqual(state.accounts.length, 5);
@@ -321,6 +337,33 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const home3 = await (await fetch(base + '/')).text();
     assert(home3.includes('group-mode') && home3.includes('评审流') && home3.includes('指挥官'),
       'index must carry group mode picker');
+
+    const recovered = await (await fetch(base +
+      '/api/accounts/lingshuang/history?session_id=default', { headers: auth })).json();
+    assert(recovered.messages.some(m => m.text === '开发回执 abc1234'));
+    // Simulate a usage write failure after a successful provider response.
+    const usage = path.join(dataDir, 'extras.json');
+    fs.renameSync(usage, usage + '.saved');
+    fs.mkdirSync(usage);
+    const postChat = (url, body) => fetch(base + url, {
+      method: 'POST', headers: auth, body: JSON.stringify(body) });
+    const delivered = await (await postChat('/api/accounts/mingyue/chat', {
+      sessionId: 'default', clientMsgId: 'clear-test-mingyue', text: '测试溟月记录' })).text();
+    assert(delivered.includes('event: done') && !/event: error|ENOENT|EISDIR/.test(delivered), delivered);
+    const readChat = async () => (await (await fetch(base +
+      '/api/accounts/mingyue/history?session_id=default', { headers: auth })).json()).messages;
+    assert((await readChat()).length >= 2);
+    const clear = scope => postChat('/api/chat/clear', { scope, sessionId: 'default' });
+    assert.equal((await clear('invalid')).status, 400);
+    assert.equal((await clear('group')).status, 200);
+    assert((await readChat()).length >= 2);
+    assert.equal((await clear('mingyue')).status, 200);
+    assert.deepStrictEqual(await readChat(), []);
+    for (const file of ['external-chats.json', 'round-claims.json'])
+      assert(!fs.readFileSync(path.join(dataDir, file), 'utf8').includes('测试溟月记录'));
+    assert.equal((await clear('all')).status, 200);
+    assert(JSON.parse(fs.readFileSync(path.join(dataDir, 'chat-cleared.json'))).all);
+    assert.equal((await (await fetch(base + '/api/status-board', { headers: auth })).json()).memoryCards, 3);
 
     console.log('smoke test OK: lock, login, state, encrypted cookie store, fake-cookie rejection, uploads, shared CRUD/export/import, approvals/media guards, mention routing, PWA shell, bark settings');
   } finally {

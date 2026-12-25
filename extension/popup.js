@@ -2,10 +2,12 @@
   const $ = id => document.getElementById(id);
   const saved = await api.storage.local.get(['password', 'lastSister']);
   if (saved.password) $('password').value = saved.password;
-  if (saved.lastSister) $('sister').value = saved.lastSister;
+  const choices = [...$('sister').querySelectorAll('input')];
+  const savedChoice = choices.find(item => item.value === saved.lastSister);
+  if (savedChoice) savedChoice.checked = true;
 
   $('go').onclick = async () => {
-    const sister = $('sister').value;
+    const sister = choices.find(item => item.checked).value;
     const password = $('password').value.trim();
     const msg = $('msg');
     msg.className = ''; msg.textContent = '';

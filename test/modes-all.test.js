@@ -150,7 +150,7 @@ function assertNoDuplicate(who, text) {
   assert(gm.guardSummary(plan, plan, results).replaced, 'summary plan-repeat intercepted');
   assert(!gm.guardSummary('结论：姐妹们都陪老公洗澡啦。', plan, results).replaced);
 
-  // 8) 代码路径共用断言：单聊/群聊都 360s 上限 + 工具标题替换 + guard
+  // 8) 代码路径共用断言：单聊/群聊都 600s 上限 + 工具标题替换 + guard
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
   assert((server.match(/timeoutMs: 600000/g) || []).length >= 2,
     'single + group both 10min cap');

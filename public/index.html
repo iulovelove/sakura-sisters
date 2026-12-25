@@ -149,25 +149,25 @@ try {
         <div class="grow"><div id="main-title">Takagi</div>
         <div id="main-subtitle" class="main-subtitle"></div></div><span id="sync-indicator" class="sync-indicator hidden" title="正在后台同步姐妹们的聊天记录">同步中…</span>
         <span id="group-mode-wrap" class="group-mode-wrap hidden">
-          <select id="group-mode" class="mode-select" title="群聊模式">
+          <house-picker id="group-mode" class="mode-select" title="群聊模式">
             <option value="parallel">并行</option>
             <option value="relay">接力</option>
             <option value="review">评审流</option>
             <option value="commander">指挥官</option>
-          </select>
-          <select id="group-lead" class="mode-select hidden" title="谁评审 / 谁指挥">
+          </house-picker>
+          <house-picker id="group-lead" class="mode-select hidden" title="谁评审 / 谁指挥">
             <option value="takagi">Takagi 主持</option>
             <option value="moli">墨璃主持</option>
             <option value="xiaolin">小凛主持</option>
             <option value="lingshuang">凌霜主持</option>
             <option value="mingyue">溟月主持</option>
-          </select>
+          </house-picker>
         </span>
         <button id="distill-btn" class="btn btn-ghost hidden" title="把群聊结论存进共享知识库">沉淀结论</button>
         <button id="head-moments" class="head-icon-btn" title="朋友圈" aria-label="打开朋友圈">❀</button>
         <button id="head-search" class="head-icon-btn" title="全文搜索">⌕</button>
         <button id="head-export" class="head-icon-btn" title="导出当前对话">⬇</button>
-        <button id="chat-menu" class="head-icon-btn" aria-label="聊天菜单" title="聊天菜单">···</button>
+        <button id="chat-menu" class="head-icon-btn" aria-label="聊天菜单，清除聊天记录" title="聊天菜单">菜单</button>
       </div>
     </header>
     <div id="approval-area" class="approval-area hidden"></div>
@@ -238,6 +238,7 @@ try {
 <script src="/cache.js?v=__BUILD__"></script>
 <script src="/mention.js?v=__BUILD__"></script>
 <script src="/dockind.js?v=__BUILD__"></script>
+<script src="/picker.js?v=__BUILD__"></script>
 <script src="/app.js?v=__BUILD__"></script>
 </body>
 </html>
