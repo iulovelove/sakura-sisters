@@ -41,19 +41,38 @@ assert(app.includes("$('rail-more')?.addEventListener('click'"), 'rail-more togg
 // popover, grey like/comment bubble, slim comment bar.
 for (const cls of ['wx-cover', 'wx-cover-user', 'wx-cover-name', 'wx-post',
   'wx-name', 'wx-imgs', 'wx-meta', 'wx-dots', 'wx-ops', 'wx-social',
-  'wx-likes', 'wx-comment-bar', 'wx-id-switch', 'wx-filters']) {
+  'wx-likes', 'wx-comment-bar']) {
   assert(app.includes(cls) && css.includes('.' + cls), `wx moments ${cls}`);
 }
 assert(app.includes("momentAvatar(coverAuthor, 'wx-cover-av')"), 'cover avatar overlaps');
 assert(app.includes('樱璃小筑</span>'), 'time + place line');
 assert(!app.includes('moment-comment-author'), 'no identity dropdown in comment bar');
-assert(app.includes("let momentCommentAuthor = 'me'"), 'comment identity defaults to owner');
+assert(app.includes("const momentCommentAuthor = 'me'"), 'comment identity defaults to owner');
 assert(/\.wx-name\{color:#576b95/.test(css), 'wechat blue name');
 assert(/html\.dark \.wx-moments/.test(css), 'dark moments adapts');
 assert(/\.wx-imgs:not\(\.n1\):not\(\.n2\):not\(\.n4\)\{grid-template-columns:repeat\(3,1fr\)\}/.test(css), 'nine-grid images');
 // features preserved
 for (const fn of ['data-like', 'data-del', 'data-del-comment', 'data-comment',
-  'moment-files', 'moment-send', 'data-mfilter']) {
+  'moment-files', 'moment-send', 'data-profile']) {
   assert(app.includes(fn), `moments keeps ${fn}`);
 }
 console.log('ui-slim-moments.test.js OK');
+
+assert(app.includes('data-profile=') && !/moment-viewer|data-id-switch|moment-author-switch/.test(app));
+assert(!app.includes('wx-filters') && html.includes('id="side-moments"') && html.includes('id="head-moments"'));
+assert(app.includes('cover.style.background') && app.includes('wx-sign'));
+assert(app.includes('settings-layout') && css.includes('.settings-layout nav{flex-direction:row'));
+for (const section of ['账号', '通知', '朋友圈', '偏好'])
+  assert(app.includes('aria-label="' + section + '"'));
+assert(html.includes('id="clear-chat"') && app.includes("api('/api/chat/clear'"));
+assert(app.includes('setInterval(showProgress, 1000)') && app.includes('已用 '));
+assert(!/(^|[^.\w])(confirm|alert|prompt)\s*\(/m.test(app));
+assert(app.includes("askHouse('删除这条评论？')") && app.includes('dialog.showModal()'));
+assert(css.includes('.house-dialog::backdrop') && css.includes('.modal:has(.wx-moments){width:100vw;height:100dvh'));
+
+assert(html.includes('id="chat-menu"'));
+for (const id of ['menu-clear','settings-clear']) {
+  assert(app.includes('id="' + id + '">清除聊天记录'));
+  assert(app.includes("$('" + id + "').onclick = openClearChat"));
+}
+assert(app.includes('momentPortrait(coverAuthor)') && css.includes('object-fit:contain;object-position:50% 0'));

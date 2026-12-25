@@ -129,7 +129,7 @@ try {
         <div id="side-name" class="side-name">Takagi</div>
         <div id="side-desc" class="side-desc">银白发姐姐</div>
       </div>
-      <span id="side-status" class="status-dot"></span>
+      <span id="side-status" class="status-dot"></span><button id="side-moments" class="side-moments" title="她的朋友圈">❀ 朋友圈</button>
     </div>
     <div class="quota-card">
       <div class="quota-row"><span id="quota-label">额度</span><span id="quota-value">—</span></div>
@@ -164,8 +164,10 @@ try {
           </select>
         </span>
         <button id="distill-btn" class="btn btn-ghost hidden" title="把群聊结论存进共享知识库">沉淀结论</button>
+        <button id="head-moments" class="head-icon-btn" title="朋友圈" aria-label="打开朋友圈">❀</button>
         <button id="head-search" class="head-icon-btn" title="全文搜索">⌕</button>
         <button id="head-export" class="head-icon-btn" title="导出当前对话">⬇</button>
+        <button id="chat-menu" class="head-icon-btn" aria-label="聊天菜单" title="聊天菜单">···</button>
       </div>
     </header>
     <div id="approval-area" class="approval-area hidden"></div>
@@ -222,6 +224,7 @@ try {
   <div class="more-group">偏好</div>
   <button class="more-item" data-more="rail-tts"><span class="more-icon">♪</span><span id="more-tts-label">语音朗读回复</span></button>
   <button class="more-item" data-more="rail-theme"><span class="more-icon">◐</span>深浅主题切换</button>
+  <button class="more-item" id="clear-chat"><span class="more-icon">⌫</span>清除聊天记录</button>
   <button class="more-item" data-more="rail-settings"><span class="more-icon">⚙</span>设置</button>
 </div>
 

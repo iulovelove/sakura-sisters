@@ -29,7 +29,8 @@ try { docPreview = require('./lib/docpreview'); } catch {}
 const PORT = Number(process.env.PORT || 8787);
 const PASSWORD = process.env.SISTERS_PASSWORD || '';
 const SECRET = process.env.SISTERS_SECRET || '';
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const { dataDirectory, atomicWrite } = require('./lib/storage');
+const DATA_DIR = dataDirectory();
 const STORE_FILE = path.join(DATA_DIR, 'accounts.json');
 if (!PASSWORD || PASSWORD.length < 8) { console.error('SISTERS_PASSWORD 未设置或太短（至少 8 位）'); process.exit(1); }
 if (!SECRET || SECRET.length < 16) { console.error('SISTERS_SECRET 未设置或太短（至少 16 位）'); process.exit(1); }
@@ -59,16 +60,7 @@ function atomicWriteFile(file, data) {
     console.error('[data] refusing to overwrite un-isolatable corrupt file:', path.basename(file));
     return false;
   }
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-  try {
-    const fd = fs.openSync(tmp, 'w', 0o600);
-    try { fs.writeSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    if (fs.existsSync(file)) { try { fs.copyFileSync(file, file + '.bak'); } catch {} }
-    fs.renameSync(tmp, file);
-    try { fs.chmodSync(file, 0o600); } catch {}
-    return true;
-  } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
+  return atomicWrite(file, data, true);
 }
 const isPlainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
 function isolateCorrupt(file) {
@@ -182,7 +174,7 @@ let store = readDataJson(STORE_FILE, { accounts: {} }, v => {
   return v;
 });
 function saveStore() {
-  try { atomicWriteFile(STORE_FILE, JSON.stringify(store, null, 2)); } catch {}
+  atomicWriteFile(STORE_FILE, JSON.stringify(store, null, 2));
 }
 function getCookie(id) {
   const a = isPlainObject(store.accounts) ? store.accounts[id] : null;
@@ -214,7 +206,7 @@ let externalChats = readDataJson(EXTERNAL_CHATS_FILE, {}, v => {
 });
 for (const id of providers.EXTERNAL_IDS) externalChats[id] ||= [];
 function saveExternalChats() {
-  try { atomicWriteFile(EXTERNAL_CHATS_FILE, JSON.stringify(externalChats)); } catch {}
+  atomicWriteFile(EXTERNAL_CHATS_FILE, JSON.stringify(externalChats));
 }
 function appendExternalChat(id, role, text, extra = {}) {
   const rows = externalChats[id] || (externalChats[id] = []);
@@ -406,13 +398,14 @@ function enqueueSend(id, fn, signal) {
   return run;
 }
 function sendChatQueued(id, sessionId, text, opts = {}) {
+  const dev = id === 'lingshuang' && providers.isDevTask(text);
   let dispatched = false;
   const inner = enqueueSend(id, () => {
     dispatched = true;
     opts?.onDispatch?.(); // 真正开始派发（不再是排队中）
     if (isExternal(id)) {
       const sis = SISTERS.find(x => x.id === id) || { id };
-      return providers.sendExternal(sis, text, opts);
+      return providers.sendExternal(sis, text, dev ? { ...opts, timeoutMs: undefined } : opts);
     }
     return withConn(id, c => muse.sendChat(c, sessionId, text, opts), { retry: false });
   }, opts?.signal);
@@ -422,7 +415,9 @@ function sendChatQueued(id, sessionId, text, opts = {}) {
   // Deadline starts at DISPATCH, not enqueue: queue wait behind a
   // previous long tool turn must not eat this turn's 360s and turn
   // the inner send into a zombie whose result is discarded.
-  const deadlineMs = opts.timeoutMs || 360000;
+  // Dev commands have independent coding, test and deployment deadlines.
+  if (dev) return inner;
+  const deadlineMs = (opts.timeoutMs || 600000) + 15000; // allow final reconciliation
   let timer = null;
   const timeout = new Promise((_, reject) => {
     const arm = () => { timer = setTimeout(() => reject(Object.assign(
@@ -479,7 +474,7 @@ function sanitizeRoundMeta(meta) {
     contentHash: meta.contentHash || null,
     sessionIds: isPlainObject(meta.sessionIds) ? meta.sessionIds : {}, perSister };
 }
-function saveRounds() {
+function saveRounds(strict = false) {
   try {
     const build = () => {
       const obj = {};
@@ -501,8 +496,8 @@ function saveRounds() {
         r.events = r.events.filter(e => e.event !== 'delta' && e.event !== 'status');
       body = build();
     }
-    atomicWriteFile(ROUNDS_FILE, body);
-  } catch {}
+    if (!atomicWriteFile(ROUNDS_FILE, body)) throw new Error('聊天缓存清除失败');
+  } catch (e) { if (strict) throw e; }
 }
 {
   const saved = readDataJson(ROUNDS_FILE, {}, v => isPlainObject(v) ? v : null);
@@ -510,6 +505,19 @@ function saveRounds() {
     if (isPlainObject(r) && Date.now() - r.at < ROUND_TTL)
       rounds.set(k, { at: r.at, events: Array.isArray(r.events) ? r.events : [],
         done: !!r.done, listeners: new Set(), meta: sanitizeRoundMeta(r.meta), restored: true });
+}
+// A server rebuild may stop the process before the deploy script returns.
+// Recover the tested commit receipt for history and idempotent SSE replay.
+for (const [key, record] of rounds) {
+  if (record.done || !key.startsWith('chat:lingshuang:')) continue;
+  const checkpoint = record.events.find(e => e?.event === 'dev-receipt');
+  if (!checkpoint?.data?.text) continue;
+  const { text } = checkpoint.data;
+  if (!externalChats.lingshuang.some(m => m.role === 'assistant' && m.ts >= record.at && m.text === text))
+    appendExternalChat('lingshuang', 'assistant', text);
+  record.events = [{ event: 'done', data: { text, clientMsgId: key.slice('chat:lingshuang:'.length) } }];
+  record.done = true;
+  saveRounds();
 }
 function claimRound(key, contentHash) {
   if (!key) return { fresh: true, record: null };
@@ -552,6 +560,7 @@ function recordingSend(record, send) {
     if (record.events.length < 500 || critical) record.events.push({ event, data });
     for (const fn of record.listeners) { try { fn(event, data); } catch {} }
     send(event, data);
+    if (event === 'result') saveRounds();
   };
   const finish = () => { record.done = true; record.listeners.clear(); saveRounds(); };
   return { send: wrapped, finish };
@@ -580,10 +589,49 @@ const shared = new SharedStore(DATA_DIR);
 const memoryStore = new MemoryStore(DATA_DIR);
 const taskStore = new TaskStore(DATA_DIR);
 const extras = new ExtrasStore(DATA_DIR);
+function recordUsage(id, length) {
+  try { extras.recordUsage(id, length); }
+  catch (e) { console.warn('用量统计暂未保存', e.code); }
+}
+function publicError(e) {
+  return /ENOENT|EACCES|EROFS|ENOSPC/.test(e.code || e.message)
+    ? '小筑暂时无法读写文件，请检查数据目录和写入权限后重试' : e.message;
+}
 const moments = new MomentsStore(DATA_DIR);
 // Last good history payload per sister+session: served (marked
 // degraded) when upstream history fails, instead of a 502 toast.
 const lastGoodHistory = new Map();
+const CLEAR_FILE = path.join(DATA_DIR, 'chat-cleared.json');
+let cleared = readDataJson(CLEAR_FILE, {}, v => isPlainObject(v) ? v : null);
+function visibleHistory(id, sid, messages) {
+  const since = Math.max(cleared.all || 0, cleared[id + ':' + (sid || 'default')] || 0);
+  return since ? messages.filter(m => m.ts > since) : messages;
+}
+function clearChat(scope, sid) {
+  const all = scope === 'all', group = scope === 'group';
+  const key = all || group ? scope : scope + ':' + sid;
+  const next = { ...(all ? {} : cleared), [key]: Date.now() };
+  if (!atomicWriteFile(CLEAR_FILE, JSON.stringify(next))) throw new Error('清除记录失败');
+  cleared = next;
+  lastGoodHistory.clear();
+  historyCache.clear();
+  for (const [k, r] of rounds) {
+    const session = r.meta?.sessionIds?.[scope];
+    if (all || (group ? k.startsWith('group:') :
+        k.startsWith('chat:' + scope + ':') && (!session || session === sid))) rounds.delete(k);
+  }
+  saveRounds(true);
+  if (all || isExternal(scope)) {
+    for (const id of providers.EXTERNAL_IDS) if (all || scope === id) {
+      externalChats[id] = [];
+      providers.resetHistory(id);
+    }
+    if (!atomicWriteFile(EXTERNAL_CHATS_FILE, JSON.stringify(externalChats))) throw new Error('外部记录清除失败');
+    fs.rmSync(EXTERNAL_CHATS_FILE + '.bak', { force: true });
+  }
+  fs.rmSync(ROUNDS_FILE + '.bak', { force: true });
+  return cleared;
+}
 const HISTORY_DEADLINE_MS = Number(process.env.SISTERS_HISTORY_DEADLINE_MS || 14000);
 // 群聊路由防环：只约束姐妹触发的自动续聊，老公发言永不拦截。
 // 决策落 data/router-decisions.json（只存指纹）；冷却/hop 可用环境变量调。
@@ -1063,10 +1111,7 @@ async function refreshAvatars(cookie, { force = false } = {}) {
             () => new Error('avatar fetch timeout'));
           const bytes = got?.bytes;
           if (!bytes || bytes.length < 100 || bytes.length > 5 * 1024 * 1024 || !sniffImageMime(bytes)) continue;
-          fs.mkdirSync(AVATAR_DIR, { recursive: true });
-          const tmp = avatarFile(sis.id) + '.tmp';
-          fs.writeFileSync(tmp, bytes, { mode: 0o600 });
-          fs.renameSync(tmp, avatarFile(sis.id));
+          atomicWrite(avatarFile(sis.id), bytes);
           any = true;
         } catch {}
       }
@@ -1083,7 +1128,7 @@ function json(res, code, obj) {
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   res.end(body);
 }
-function readBody(req, limit = 1 << 20) {
+function readBody(req, limit = 1 << 20, binary = false) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = []; let settled = false;
     req.on('data', c => {
@@ -1095,7 +1140,7 @@ function readBody(req, limit = 1 << 20) {
         reject(Object.assign(new Error('请求内容太大了'), { status: 413, code: 'BODY_TOO_LARGE' }));
       } else chunks.push(c);
     });
-    req.on('end', () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString()); } });
+    req.on('end', () => { if (!settled) { settled = true; resolve(binary ? Buffer.concat(chunks) : Buffer.concat(chunks).toString()); } });
     req.on('error', e => { if (!settled) { settled = true; reject(e); } });
   });
 }
@@ -1231,11 +1276,19 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true });
       }
       maybeRenewSession(req, res); // sliding renewal (<2d left)
+      if (p === '/api/chat/clear' && req.method === 'POST') {
+        const { scope, sessionId } = await readJson(req);
+        if (!['all', 'group'].includes(scope) && (!SISTERS.some(s => s.id === scope) ||
+            typeof sessionId !== 'string' || !sessionId || sessionId.length > 512 ||
+            (isExternal(scope) && sessionId !== 'default')))
+          return json(res, 400, { error: '请选择要清除的对话' });
+        return json(res, 200, { cleared: clearChat(scope, sessionId) });
+      }
       if (p === '/api/state') {
         const accounts = [];
         for (const s of SISTERS) accounts.push({ ...s, ...(await accountState(s.id)) });
         warmConns();
-        return json(res, 200, { accounts, notify: notifySettings() });
+        return json(res, 200, { accounts, cleared, notify: notifySettings() });
       }
       if (p === '/api/presence' && req.method === 'POST') {
         const body = await readJson(req).catch(() => ({}));
@@ -1394,7 +1447,7 @@ const server = http.createServer(async (req, res) => {
                 { onApproval: () => notifyApprovalNeeded(sis) });
               recordOwnReply(reply);
               send('result', { id: sis.id, text: reply });
-            } catch (e) { send('result', { id: sis.id, error: e.message }); }
+            } catch (e) { send('result', { id: sis.id, error: publicError(e) }); }
           }));
           send('done', {});
         } finally { stop(); }
@@ -1463,7 +1516,9 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { sessionId: sid });
         }
         if (action === 'history' && req.method === 'GET') {
-          const sid = url.searchParams.get('session_id') || null;
+          const sid = url.searchParams.get('session_id') ||
+            (!isExternal(id) && Object.keys(cleared).some(k => k.startsWith(id + ':'))
+              ? await resolveSessionKey(id, {}) : null);
           const afterSeq = Number(url.searchParams.get('after_seq'));
           // History refresh must never hard-fail the chat view: during
           // a deploy restart the reverse proxy 502s, and an upstream
@@ -1489,6 +1544,7 @@ const server = http.createServer(async (req, res) => {
             degraded = true;
             messages = lastGoodHistory.get(cacheKey) || [];
           }
+          messages = visibleHistory(id, sid, messages);
           const seqs = messages.map(m => m.seq).filter(Number.isFinite);
           const cursor = seqs.length ? Math.max(...seqs) : null;
           // Incremental sync: only messages past the client's cursor.
@@ -1540,7 +1596,7 @@ const server = http.createServer(async (req, res) => {
               const out = docPreview.extractDocumentText(got.bytes, wantName, mime,
                 { maxBytes: 30 * 1024 * 1024 });
               return json(res, 200, { ok: true, ...out });
-            } catch (e) { return json(res, 422, { error: e.message || '这个文件预览不了，下载查看吧' }); }
+            } catch (e) { return json(res, 422, { error: publicError(e) || '这个文件预览不了，下载查看吧' }); }
           }
           const isSvg = mime === 'image/svg+xml' || /\.svg$/i.test(wantName);
           const inline = INLINE_MIMES.has(mime) && !isSvg;
@@ -1573,13 +1629,16 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, result);
         }
         if (action === 'export' && req.method === 'GET') {
-          const sid = url.searchParams.get('session_id') || null;
+          const sid = url.searchParams.get('session_id') ||
+            (!isExternal(id) && Object.keys(cleared).some(k => k.startsWith(id + ':'))
+              ? await resolveSessionKey(id, {}) : null);
           const fmt = url.searchParams.get('format') || 'md';
           const title = url.searchParams.get('title') || '对话';
-          const messages = isExternal(id)
+          let messages = isExternal(id)
             ? (externalChats[id] || []).slice(-200)
             : await withConn(id, c => muse.fetchHistory(c, sid, 200), { retry: true });
           const sis = SISTERS.find(x => x.id === id);
+          messages = visibleHistory(id, sid, messages);
           const stamp = new Date().toISOString().slice(0, 10);
           if (fmt === 'json') {
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8',
@@ -1612,12 +1671,16 @@ const server = http.createServer(async (req, res) => {
             } finally { sse0.stop(); }
             return res.end();
           }
+          if (claim.record) claim.record.meta.sessionIds = { [id]: body.sessionId || null };
           routerGuard.humanSpoke(); // 真人发言：取消排队中的群聊自动续聊
           if (isExternal(id))
             appendExternalChat(id, 'user',
               text.trim() + (atts.length
                 ? `（附件：${atts.map(a => a.name).join('、')}）` : ''));
-          const ctx = await contextFor(id, { ...body, sessionId: body.sessionId });
+          // Only a direct command may start a dev task. Keep private chat context out of its prompt.
+          const ctx = id === 'lingshuang' && providers.isDevTask(text)
+            ? { prefix: '', newlySent: [], commit() {}, rollback() {} }
+            : await contextFor(id, { ...body, sessionId: body.sessionId });
           const { send, finish } = recordingSend(claim.record, sse0.send);
           let incomplete = false, replyOptions = [];
           let dispatched = false, finished = false;
@@ -1627,9 +1690,14 @@ const server = http.createServer(async (req, res) => {
           res.on('close', () => { if (!dispatched && !finished) ac.abort(); });
           try {
             const reply = await sendChatQueued(id, body.sessionId || null, ctx.prefix + text.trim(), {
-              attachments: atts, timeoutMs: 360000, signal: ac.signal,
+              attachments: atts, timeoutMs: 600000, signal: ac.signal,
               onDispatch: () => { dispatched = true; },
               onStatus: st => send('status', { state: st }),
+              onCheckpoint: text => {
+                if (!claim.record) return;
+                claim.record.events.push({ event: 'dev-receipt', data: { text } });
+                saveRounds();
+              },
               onDelta: t => send('delta', { text: t }),
               onMedia: mItem => send('media', { media: mItem }),
               onApproval: a => send('approval', { approval: a }),
@@ -1644,12 +1712,13 @@ const server = http.createServer(async (req, res) => {
             recordOwnReply(finalReply);
             if (isExternal(id))
               appendExternalChat(id, 'assistant', finalReply, { options: replyOptions });
-            extras.recordUsage(id, finalReply.length);
+            recordUsage(id, finalReply.length);
+            if (claim.record) claim.record.events = claim.record.events.filter(e => e.event !== 'dev-receipt');
             send('done', { text: finalReply, incomplete, replaced, options: replyOptions, clientMsgId: body.clientMsgId || null,
               sentSkillKeys: ctx.newlySent });
           } catch (e) {
             if (e.sent) ctx.commit(); else ctx.rollback(); // undelivered: re-inject next time
-            send('error', { error: e.message, code: e.code });
+            send('error', { error: publicError(e), code: e.code });
           } finally { finished = true; dropUploads(atts); finish(); sse0.stop(); }
           return res.end();
         }
@@ -1752,6 +1821,7 @@ const server = http.createServer(async (req, res) => {
             saveRounds();
           }
           let incomplete = false, replyOptions = [];
+          const replyMedia = [];
           let dispatched = false;
           // 排队期间可被老公新发言（自动续聊）或客户端断开取消；
           // 真正派发后注销，不再取消。
@@ -1765,14 +1835,17 @@ const server = http.createServer(async (req, res) => {
               // Summary/review stages work from sisters' replies; do not
               // re-upload 老公's attachments for them.
               attachments: (stage === 'summary' || stage === 'review') ? [] : atts,
-              timeoutMs: 360000,
+              timeoutMs: 600000,
               signal: ac.signal,
               onDispatch: () => { dispatched = true; queuedAborters.delete(ac);
                 unregister?.();
                 if (guard.trigger === 'auto') routerGuard.noteAutoDispatch(sis.id); },
               onStatus: st => send('status', { id: sis.id, stage, state: st, turnId }),
               onDelta: t => send('delta', { id: sis.id, stage, text: t, turnId }),
-              onMedia: mItem => send('media', { id: sis.id, stage, media: mItem, turnId }),
+              onMedia: mItem => {
+                replyMedia.push(mItem);
+                send('media', { id: sis.id, stage, media: mItem, turnId });
+              },
               onApproval: a => send('approval', { id: sis.id, approval: a }),
               onMeta: m => { incomplete = !!m.incomplete; if (m.options?.length) replyOptions = m.options; },
             });
@@ -1791,9 +1864,9 @@ const server = http.createServer(async (req, res) => {
             incompleteByKey[sis.id + ':' + stage] = incomplete;
             send('status', { id: sis.id, stage, state: incomplete ? 'incomplete' : 'replied', turnId });
             recordOwnReply(finalReply);
-            extras.recordUsage(sis.id, finalReply.length);
+            recordUsage(sis.id, finalReply.length);
             send('result', { id: sis.id, stage, text: finalReply, incomplete, replaced,
-              options: replyOptions, turnId });
+              options: replyOptions, media: replyMedia, turnId });
             return sanitizeInternalMarkers(finalReply);
           } catch (e) {
             if (e.sent) ctx.commit(); else ctx.rollback();
@@ -1805,8 +1878,8 @@ const server = http.createServer(async (req, res) => {
             }
             const timeout = e.code === 'REPLY_TIMEOUT';
             send('status', { id: sis.id, stage, state: timeout ? 'timeout' : 'error', turnId });
-            send('result', { id: sis.id, stage, turnId,
-              error: timeout ? `${sis.name} 回复超时（消息已发送，不会重复发送；可单独重试查历史补全）` : e.message,
+            send('result', { id: sis.id, stage, turnId, media: replyMedia,
+              error: timeout ? `${sis.name} 回复超时（消息已发送，不会重复发送；可单独重试查历史补全）` : publicError(e),
               code: e.code, sent: !!e.sent, retryable: timeout });
             return null;
           } finally { queuedAborters.delete(ac); unregister?.(); }
@@ -1864,7 +1937,7 @@ const server = http.createServer(async (req, res) => {
           }
           send('done', { sentSkillKeys, mode, turnId, targets: targetSisters.map(s => s.id) });
         } catch (e) {
-          send('error', { error: e.message, code: e.code });
+          send('error', { error: publicError(e), code: e.code });
         } finally { dropUploads(atts); finish(); sse0.stop(); }
         return res.end();
       }
@@ -1887,6 +1960,8 @@ const server = http.createServer(async (req, res) => {
           || record?.meta?.perSister?.[sis.id + ':'];
         const sessionId = meta?.sessionId || body.sessionId || null;
         const afterTs = record?.meta?.createdAt || 0;
+        if (!record && (cleared.all || cleared.group))
+          return json(res, 200, { found: false, message: '该轮记录已清除或过期' });
         let turn = null;
         try {
           turn = await withConn(sis.id, async c => {
@@ -2011,7 +2086,7 @@ const server = http.createServer(async (req, res) => {
               recordOwnReply(reply);
               memoryStore.markSynced(cards.map(c => c.id), sis.id);
               send('result', { id: sis.id, text: reply });
-            } catch (e) { send('result', { id: sis.id, error: e.message }); }
+            } catch (e) { send('result', { id: sis.id, error: publicError(e) }); }
           }));
           send('done', { cards: memoryStore.list({ includeSuperseded: true }) });
         } finally { stop(); }
@@ -2035,7 +2110,7 @@ const server = http.createServer(async (req, res) => {
           send('done', { sisterId: sis.id, text: sanitizeInternalMarkers(reply),
             preview: parseMemoryText(sanitizeInternalMarkers(reply)) });
         } catch (e) {
-          if (e.code !== 'ABORTED') send('error', { error: e.message });
+          if (e.code !== 'ABORTED') send('error', { error: publicError(e) });
           else console.log('[harvest] cancelled by client, server work aborted');
         } finally { stop(); }
         return res.end();
@@ -2067,6 +2142,36 @@ const server = http.createServer(async (req, res) => {
       }
       if (promptM && req.method === 'DELETE')
         return json(res, 200, { ok: extras.deletePrompt(promptM[1]) });
+      const profileRoute = /^\/api\/moments\/profiles\/([a-z]+)(\/cover)?$/.exec(p);
+      if (profileRoute) {
+        const id = profileRoute[1];
+        if (id !== 'me' && !SISTERS.some(s => s.id === id))
+          return json(res, 404, { error: '成员不存在' });
+        const file = path.join(DATA_DIR, 'profiles', id);
+        const cover = file + '.image';
+        if (profileRoute[2] && req.method === 'GET') {
+          if (!fs.existsSync(cover)) return json(res, 404, { error: '未设置封面' });
+          const bytes = fs.readFileSync(cover);
+          res.writeHead(200, { 'Content-Type': sniffImageMime(bytes) || 'application/octet-stream',
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+          return res.end(bytes);
+        }
+        if (req.method === 'PUT') {
+          if (profileRoute[2]) {
+            const bytes = await readBody(req, 10 << 20, true);
+            if (!sniffImageMime(bytes)) return json(res, 400, { error: '请选择 JPG、PNG、GIF 或 WebP 图片' });
+            atomicWrite(cover, bytes);
+          } else {
+            const { signature } = await readJson(req);
+            if (typeof signature !== 'string' || signature.length > 100)
+              return json(res, 400, { error: '签名限 100 字' });
+            atomicWrite(file, signature.trim());
+          }
+        }
+        if (req.method === 'GET' || req.method === 'PUT')
+          return json(res, 200, { signature: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '',
+            version: fs.statSync(cover, { throwIfNoEntry: false })?.mtimeMs });
+      }
       if (p === '/api/moments/auto-settings' && req.method === 'GET')
         return json(res, 200, autoMomentsSettings());
       if (p === '/api/moments/auto-settings' && req.method === 'POST') {
@@ -2081,6 +2186,7 @@ const server = http.createServer(async (req, res) => {
       // ---- moments （朋友圈）: 老公+三姐妹图文动态/点赞/评论 ----
       if (p === '/api/moments' && req.method === 'GET') {
         return json(res, 200, { posts: moments.list({
+          viewer: url.searchParams.get('viewer') || 'me',
           author: url.searchParams.get('author') || null,
           before: url.searchParams.get('before') || null,
           limit: url.searchParams.get('limit') || 30 }) });
@@ -2217,7 +2323,7 @@ const server = http.createServer(async (req, res) => {
     // being missing/expired is a per-account state (409), never a logout.
     if (!res.headersSent) json(res,
       e instanceof muse.NeedsAuth ? 409 : (e.status || (Number.isInteger(e.code) ? e.code : 500)),
-      { error: e.message, code: e instanceof muse.NeedsAuth ? 'account_auth'
+      { error: publicError(e), code: e instanceof muse.NeedsAuth ? 'account_auth'
         : (typeof e.code === 'string' ? e.code : undefined) });
     else res.end();
   }
@@ -2262,7 +2368,7 @@ async function runSearch(q, type, only, job) {
         historyCacheSet(sis.id, sess, messages);
       }
       for (const hit of searchLib.searchMessages(
-        messages.map(mm => ({ ...mm, text: sanitizeInternalMarkers(mm.text) })), q, { type }))
+        visibleHistory(sis.id, sess.id, messages).map(mm => ({ ...mm, text: sanitizeInternalMarkers(mm.text) })), q, { type }))
         hitsBySister[sisterIndex].push({ seq, hit: { sisterId: sis.id, sisterName: sis.name,
           sessionId: sess.id, title: sess.title, ...hit } });
     }
@@ -2348,7 +2454,7 @@ const autoMoments = createAutoMoments(autoMomentsState, {
       });
       ctx.commit();
       recordOwnReply(reply);
-      extras.recordUsage(id, reply.length);
+      recordUsage(id, reply.length);
       return reply;
     } catch (e) {
       if (e.sent) ctx.commit(); else ctx.rollback();
@@ -2407,7 +2513,7 @@ async function runScheduled() {
           ctx.commit();
           extras.markScheduledTarget(item.id, sis.id, 'sent');
           recordOwnReply(reply);
-          extras.recordUsage(sis.id, reply.length);
+          recordUsage(sis.id, reply.length);
           outcomes.push(sis.name + ' 已回复');
         } catch (e) {
           if (ctx) { if (e.sent) ctx.commit(); else ctx.rollback(); }

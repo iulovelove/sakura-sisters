@@ -63,6 +63,39 @@ for (const s of SISTERS) {
   const cached = chatCache.getSessions(s.id);
   if (cached) sessionsCache[s.id] = cached;
 }
+let clearEpoch = 0;
+function applyChatClears(markers) {
+  if (!chatCache.applyClears(markers)) return;
+  clearEpoch++;
+  renderedKey = null;
+  if (markers.all || markers.group) lastGroupReplies = {};
+}
+$('chat-menu').onclick = () => {
+  openModal('<h2>聊天菜单</h2><button class="btn" id="menu-clear">清除聊天记录</button>');
+  $('menu-clear').onclick = openClearChat;
+};
+$('clear-chat').onclick = openClearChat;
+function openClearChat() {
+  const target = view, sessionId = currentSession[target] || (isExternal(target) ? 'default' : null);
+  const label = target === 'group' ? '小筑群聊' : sister(target).name + '的当前对话';
+  openModal(`<h2>清除聊天记录</h2><p>仅清除小筑记录和缓存，保留姐妹账号记忆。</p>
+    <button class="btn" data-clear="${target}">清除${escapeHtml(label)}</button>
+    <button class="btn" data-clear="all">清除全部对话</button>`);
+  document.querySelectorAll('[data-clear]').forEach(btn => btn.onclick = async () => {
+    if (busy) return toast('请等本轮回复结束再清除');
+    const scope = btn.dataset.clear;
+    if (!await askHouse('确定' + btn.textContent + '？清除后无法恢复。')) return;
+    btn.disabled = true;
+    try {
+      const { cleared } = await api('/api/chat/clear', { method: 'POST',
+        body: JSON.stringify({ scope, sessionId }) });
+      applyChatClears(cleared);
+      $('messages').replaceChildren();
+      selectView(view);
+      toast('聊天记录已清除');
+    } catch (e) { toast(friendlyNetError(e)); btn.disabled = false; }
+  });
+}
 let renderSeq = 0; // guards async renders against fast view switching
 let renderedKey = null; // view/session currently painted in #messages (incremental sync)
 let followBottom = true; // pinned to bottom; user scrolling up unpins
@@ -113,6 +146,7 @@ const MAX_UPLOAD_MB = 100;
 
 function friendlyNetError(e) {
   const m = String(e?.message || e || '');
+  if (/ENOENT|EACCES|EROFS|ENOSPC/.test(m)) return '小筑暂时无法读写文件，请稍后查看聊天记录';
   if (/Load failed|Failed to fetch|NetworkError|network|aborted|AbortError|timed out|timeout/i.test(m) || e?.name === 'AbortError')
     return '网络连接中断（可能是服务器正在更新或信号不好），已自动重试';
   return m;
@@ -282,6 +316,7 @@ async function boot() {
       : '连不上小筑服务器（网络问题），不是密码问题');
     return;
   }
+  applyChatClears(state.cleared);
   authExpired = false; appBooted = true;
   accounts = Object.fromEntries(state.accounts.map(a => [a.id, a]));
   if (state.notify) notifyState = state.notify;
@@ -709,6 +744,7 @@ function scheduleHistoryRetry(id, sessionId, attempt) {
 async function loadHistory(id, seq, { quiet = false, attempt = 0 } = {}) {
   const sessionId = currentSession[id];
   if (!sessionId) return false;
+  const epoch = clearEpoch;
   const cached = chatCache.getHistory(id, sessionId);
   const hadCache = !!(cached && cached.length);
   if (!hadCache && view === id)
@@ -724,6 +760,7 @@ async function loadHistory(id, seq, { quiet = false, attempt = 0 } = {}) {
     const after = cursor.maxSeq != null ? `&after_seq=${cursor.maxSeq - 1000}` : '';
     const { messages: incoming, degraded } = await api(
       `/api/accounts/${id}/history?session_id=${encodeURIComponent(sessionId)}${after}`);
+    if (epoch !== clearEpoch) return false;
     if (degraded) scheduleHistoryRetry(id, sessionId, attempt);
     const fresh = SistersCache.messagesAfter(incoming, after ? cursor : null);
     const merged = SistersCache.mergeMessages(cached || [], incoming);
@@ -981,8 +1018,8 @@ function addMsg(who, text, opts = {}) {
       if (opts.turnId) existing.dataset.turnId = opts.turnId;
       if (opts.id) existing.dataset.messageId = opts.id;
       const b = existing.querySelector('.bubble');
-      if (text && b.dataset.raw !== text &&
-          text.length >= (b.dataset.raw || '').length) {
+      if ((existing.dataset.pendingReply && !opts.pendingReply && (text || opts.media?.length)) ||
+          (text && b.dataset.raw !== text && text.length >= (b.dataset.raw || '').length)) {
         setBubble(b, text); b.classList.remove('hidden', 'thinking', 'typing');
       }
       appendOptionCard(b, opts.options);
@@ -1051,7 +1088,12 @@ function addMsg(who, text, opts = {}) {
     wrap.dataset.pendingReply = opts.turnId || opts.clientMsgId || '1';
     wrap.dataset.pendingSince = String(opts.ts || Date.now());
   }
-  if (opts.pendingReply && !text) setTyping(bubble);
+  if (opts.pendingReply && view === 'group') {
+    setBubble(bubble, text || '已送达，等待历史补全');
+    bubble._wrap = wrap;
+    addRetryButton(bubble, who, opts.stage || '', opts.turnId);
+    scheduleGroupRecovery(candidate);
+  } else if (opts.pendingReply && !text) setBubble(bubble, '已送达，等待历史补全');
   else { setBubble(bubble, text); if (!text) bubble.classList.add('hidden'); }
   appendOptionCard(bubble, opts.options);
   const area = wrap.querySelector('.media-area');
@@ -1197,15 +1239,14 @@ async function sse(path, body, handlers, opts = {}) {
       : ev + ':' + JSON.stringify(d);
     let kh = 5381; for (let i = 0; i < rawKey.length; i++)
       kh = ((kh << 5) + kh + rawKey.charCodeAt(i)) >>> 0;
-    const key = rawKey.length + ':' + kh.toString(36);
+    const key = ev === 'result' ? rawKey : rawKey.length + ':' + kh.toString(36);
     // phase too: reattach replay re-sent 指挥官模式/正在汇总 sys
     // lines, duplicating them in the group view (老公 22:48 重复）.
-    if (['done', 'error', 'result', 'media', 'phase'].includes(ev)) {
-      if (seenKeys.has(key)) return;
-      seenKeys.add(key);
-    }
-    if (ev === 'done' || ev === 'error') sawTerminal = true;
+    const dedupe = ['done', 'error', 'result', 'media', 'phase'].includes(ev);
+    if (dedupe && seenKeys.has(key)) return;
     fn(d);
+    if (dedupe) seenKeys.add(key);
+    if (ev === 'done' || ev === 'error') sawTerminal = true;
   };
   // Only idempotency-keyed sends (chat/group) may auto-retry; note/memory
   // sync endpoints have no dedupe key, retrying could double-send.
@@ -1263,22 +1304,59 @@ function viewGuard(sentView, sentSession) {
 }
 // Timeout/incomplete: retry ONE sister by checking history server-side.
 // The original message was already delivered, so this never resends it.
+const recoveringGroup = new Set();
+function scheduleGroupRecovery(row) {
+  const epoch = clearEpoch;
+  const key = SistersCache.messageKey(row);
+  if (!key || recoveringGroup.has(key)) return;
+  recoveringGroup.add(key);
+  const delays = [1000, 10000, 30000, 60000];
+  async function check() {
+    const current = chatCache.getGroup().find(m => SistersCache.messageKey(m) === key);
+    if (!current || (row.pendingReply && !current.pendingReply)) return recoveringGroup.delete(key);
+    try {
+      const r = await api('/api/group/retry', { method: 'POST', body: JSON.stringify({
+        sisterId: row.who, stage: row.stage, turnId: row.turnId, sessionId: currentSession[row.who] }) });
+      if (epoch !== clearEpoch) return recoveringGroup.delete(key);
+      if (r.found && r.text.length >= current.text.length) {
+        const media = SistersCache.dedupeMedia([...(current.media || []), ...(r.media || [])]);
+        const next = { ...current, pendingReply: false, text: r.text, media, options: r.options };
+        chatCache.appendGroup([next]);
+        if (view === 'group') {
+          const b = addMsg(row.who, r.text, next);
+          b.classList.remove('typing', 'thinking', 'hidden');
+          setBubble(b, r.text);
+          lastGroupReplies[row.who] = r.text;
+          scheduleFollow();
+        }
+        if (!r.incomplete) return recoveringGroup.delete(key);
+        row = next;
+      }
+    } catch {} // transient failure, bounded retries below
+    if (delays.length) setTimeout(check, delays.shift());
+    else recoveringGroup.delete(key);
+  }
+  setTimeout(check, delays.shift());
+}
 function addRetryButton(bubble, sisterId, stage, turnId) {
   const wrap = bubble._wrap; if (!wrap || wrap.querySelector('.act-retry-one')) return;
   const btn = document.createElement('button');
   btn.className = 'mini-btn act-retry-one';
   btn.textContent = '单独重试（不重复发送）';
   btn.onclick = async () => {
+    const epoch = clearEpoch;
     btn.disabled = true; btn.textContent = '正在查历史补全…';
     try {
       const r = await api('/api/group/retry', { method: 'POST',
         body: JSON.stringify({ sisterId, stage, turnId, sessionId: currentSession[sisterId] || null }) });
+      if (epoch !== clearEpoch) return;
       if (r.found) {
-        bubble.classList.remove('hidden', 'thinking');
+        bubble.classList.remove('hidden', 'thinking', 'typing');
+        for (const item of r.media || []) appendMedia(bubble, item, sisterId);
         setBubble(bubble, r.text); // final full text replaces, never appends
         lastGroupReplies[sisterId] = r.text;
         if (wrap) { delete wrap.dataset.pendingReply; delete wrap.dataset.pendingSince; }
-        chatCache.appendGroup([{ who: sisterId, text: r.text, ts: Date.now(), turnId, stage: stage || '', replaced: true }]);
+        chatCache.appendGroup([{ who: sisterId, text: r.text, media: r.media, options: r.options, ts: Date.now(), turnId, stage: stage || '', replaced: true }]);
         btn.remove(); toast(sister(sisterId).name + ' 的回复补全啦');
       } else {
         btn.disabled = false; btn.textContent = '单独重试（不重复发送）';
@@ -1301,7 +1379,7 @@ function detachedBubble() {
 // Attachment liveness: server restart / long compose used to surface as
 // '附件已过期' and kill the whole message. Verify before send; a stale
 // attachment whose File we still hold is re-uploaded automatically, one
-// we no longer hold is dropped with a clear prompt (text still sends).
+// we no longer hold is dropped with a clear message (text still sends).
 async function ensureAttachments(atts) {
   const ready = []; let dropped = 0, reuploaded = 0;
   for (const att of atts) {
@@ -1329,10 +1407,11 @@ function persistMediaOf(atts) {
     source: { type: 'upload', id: a.id } }));
 }
 function enrichPersistMedia(atts, apply) {
+  const epoch = clearEpoch;
   for (const a of atts) {
     if (a.kind !== 'image' || !a.file || a.file.size > 600 * 1024) continue;
     const reader = new FileReader();
-    reader.onload = () => apply({ kind: a.kind, mime: a.mime, name: a.name,
+    reader.onload = () => epoch === clearEpoch && apply({ kind: a.kind, mime: a.mime, name: a.name,
       size: a.size, source: { type: 'data', url: String(reader.result || '') } });
     try { reader.readAsDataURL(a.file); } catch {}
   }
@@ -1416,7 +1495,7 @@ async function send(opts = {}) {
   try {
     if (sentView === 'group') {
       const bubbles = {}; lastGroupReplies = {};
-      const groupMedia = {};
+      const groupMedia = {}, completed = {};
       const mention = SistersMention.parseMentions(text);
       const targets = forceTargets !== undefined ? forceTargets : mention.targets;
       if (targets && stillHere())
@@ -1430,11 +1509,12 @@ async function send(opts = {}) {
         // View switched away and back during a long tool turn: the
         // cached bubble node was destroyed by re-render; writing the
         // result into it lost the reply on screen (cache had it).
-        if (cur && stillHere() && cur._wrap && !cur._wrap.isConnected) {
+        if (cur && stillHere() && !cur._wrap?.isConnected) {
           const nb = addMsg(d.id, cur._fullText || '', { stage: d.stage, turnId });
           nb._fullText = cur._fullText || '';
           bubbles[key] = nb;
-          if (!nb._fullText) setTyping(nb);
+          if (!nb._fullText && !completed[key]) setTyping(nb);
+          for (const item of groupMedia[key] || []) appendMedia(nb, item, d.id);
         }
         if (!bubbles[key]) {
           bubbles[key] = stillHere() ? addMsg(d.id, '', { stage: d.stage, turnId }) : detachedBubble();
@@ -1446,38 +1526,64 @@ async function send(opts = {}) {
         mode: modeSnapshot, leadId: leadSnapshot, relay: modeSnapshot === 'relay',
         targets, roundId: turnId, turnId, clientMsgId, ...sharedPayload }, {
         phase: d => { if (stillHere()) addSys(d.text); },
-        status: d => { bubbleFor(d); if (stillHere()) scheduleFollow(); },
-        // Buffer only: dots stay until the complete reply lands.
-        delta: d => { const b = bubbleFor(d);
-          if ((d.text || '').length >= (b._fullText || '').length) b._fullText = d.text; },
-        media: d => { bubbleFor(d); pushMediaUnique(groupMedia[d.id + ':' + (d.stage || '')] ??= [], d.media); },
+        status: d => {
+          if (!d.id || completed[d.id + ':' + (d.stage || '')]) return;
+          bubbleFor(d);
+          if (stillHere()) scheduleFollow();
+        },
+        delta: d => {
+          if (completed[d.id + ':' + (d.stage || '')]) return;
+          const b = bubbleFor(d);
+          if (!d.text || d.text.length <= (b._fullText || '').length) return;
+          b._fullText = d.text;
+          // Buffer only: dots stay until the complete reply lands in other modes.
+          if (modeSnapshot === 'relay' && stillHere()) {
+            b.classList.remove('hidden', 'thinking', 'typing');
+            setBubble(b, d.text);
+            scheduleFollow();
+          }
+        },
+        media: d => {
+          const key = d.id + ':' + (d.stage || '');
+          const media = pushMediaUnique(groupMedia[d.id + ':' + (d.stage || '')] ??= [], d.media);
+          if (completed[key]) {
+            const row = chatCache.getGroup().find(m => m.turnId === turnId && m.who === d.id &&
+              (m.stage || '') === (d.stage || ''));
+            if (row) chatCache.appendGroup([{ ...row, media }]);
+          }
+          if (stillHere()) appendMedia(bubbleFor(d), d.media, d.id);
+        },
         approval: d => { showApprovalCard(d.id, d.approval); },
         result: d => {
+          const key = d.id + ':' + (d.stage || '');
+          const media = groupMedia[key] ??= [];
+          for (const item of d.media || []) pushMediaUnique(media, item);
           const b = bubbleFor(d);
-          b.classList.remove('hidden', 'thinking', 'typing');
           const timeout = d.code === 'REPLY_TIMEOUT';
-          // Result is authoritative (server deduped/cleaned it); the
-          // buffered delta snapshot only fills in when result is
-          // flagged incomplete and shorter.
-          const finalText = !d.error && d.incomplete && (b._fullText || '').length > (d.text || '').length
-            ? b._fullText : d.text;
-          const incomplete = d.incomplete || (!d.error && finalText !== d.text);
-          if (timeout) setTyping(b); // dots + retry button, no ⏳ bubble text
-          else setBubble(b, d.error ? '（' + d.error + '）'
-            : finalText + (incomplete ? '\n\n（这条可能还没说完，点下面「单独重试」查历史补全，不会重复发送）' : ''));
-          if (timeout) {
-            if (b._wrap) { b._wrap.dataset.pendingReply = turnId;
-              b._wrap.dataset.pendingSince = String(Date.now()); }
-            chatCache.appendGroup([{ who: d.id, text: '', pendingReply: true,
-              ts: Date.now(), turnId, stage: d.stage || '' }]);
+          const buffered = b._fullText || '';
+          const finalText = !d.replaced && (timeout || d.incomplete) && buffered.length > (d.text || '').length
+            ? buffered : d.text || '';
+          const incomplete = timeout || d.incomplete;
+          if (!d.error || timeout) {
+            const row = { who: d.id, text: finalText, ts: Date.now(), media, options: d.options,
+              turnId, stage: d.stage || '', replaced: !!d.replaced, pendingReply: timeout };
+            chatCache.appendGroup([row]);
+            completed[key] = row;
+            b._fullText = finalText;
+            if (incomplete && !d.replaced) scheduleGroupRecovery(row);
           }
-          if (!timeout && stillHere())
-            for (const mItem of groupMedia[d.id + ':' + (d.stage || '')] || []) appendMedia(b, mItem, d.id);
-          if (timeout || incomplete) addRetryButton(b, d.id, d.stage || '', turnId);
+          b.classList.remove('hidden', 'thinking', 'typing');
+          setBubble(b, timeout ? finalText || '已送达，正在查历史补全…'
+            : d.error ? '（' + d.error + '）' : finalText);
+          if (timeout && b._wrap) {
+            b._wrap.dataset.pendingReply = turnId;
+            b._wrap.dataset.pendingSince = String(Date.now());
+          }
+          if (stillHere()) for (const item of media) appendMedia(b, item, d.id);
+          if (incomplete && !d.replaced) addRetryButton(b, d.id, d.stage || '', turnId);
           if (!d.error) {
             lastGroupReplies[d.id] = finalText;
             appendOptionCard(b, d.options);
-            chatCache.appendGroup([{ who: d.id, text: finalText, ts: Date.now(), media: groupMedia[d.id + ':' + (d.stage || '')], options: d.options, turnId, stage: d.stage || '', replaced: !!d.replaced }]);
             if (ttsOn) speak(finalText, { queue: true });
           }
           if (stillHere()) scheduleFollow();
@@ -1487,35 +1593,73 @@ async function send(opts = {}) {
       // Their own session histories changed too; refresh lists in background.
       for (const s of SISTERS) if (canSync(s.id)) loadSessions(s.id, undefined, { quiet: true, markRead: true });
     } else {
-      const bubble = stillHere() ? addMsg(sentView, '', { turnId: clientMsgId }) : detachedBubble();
+      let bubble = stillHere() ? addMsg(sentView, '', { turnId: clientMsgId }) : detachedBubble();
       if (stillHere()) setTyping(bubble);
       let replyText = null, timedOut = false, replyOptions = []; const replyMedia = [];
-      await sse(`/api/accounts/${sentView}/chat`, { sessionId: sentSession || null, text, attachmentIds: attIds, clientMsgId, ...sharedPayload }, {
-        status: () => {},
-        delta: () => {}, // buffered server-side; full reply renders once on done
-        media: d => { pushMediaUnique(replyMedia, d.media); },
-        approval: d => showApprovalCard(sentView, d.approval),
-        done: d => { replyText = d.text; replyOptions = d.options || []; bubble.classList.remove('thinking', 'typing');
-          setBubble(bubble, d.text + (d.incomplete ? '\n\n（这条可能还没说完，稍后刷新历史可看完整版）' : ''));
-          if (stillHere()) for (const mItem of replyMedia) appendMedia(bubble, mItem, sentView);
-          appendOptionCard(bubble, replyOptions);
-          mergeSentSkillKeys({ [sentView]: d.sentSkillKeys }); if (ttsOn) speak(d.text, { queue: true }); if (stillHere()) scheduleFollow(); },
-        error: d => {
-          if (d.code === 'REPLY_TIMEOUT') {
-            // Delivered, just slow: waiting state, not 发送失败. The
-            // placeholder is replaced when her late reply syncs in.
-            timedOut = true;
-            setTyping(bubble); // keep dots; late reply replaces them
-            if (bubble._wrap) { bubble._wrap.dataset.pendingReply = clientMsgId;
-              bubble._wrap.dataset.pendingSince = String(Date.now()); }
-            toast('已发送，等她回复…');
-            return;
-          }
-          const m = friendlyNetError(new Error(d.error));
-          bubble.classList.remove('thinking', 'typing');
-          setBubble(bubble, '（发送失败：' + m + '）'); toast('发送失败：' + m);
-        },
-      });
+      const started = Date.now();
+      const dev = sentView === 'lingshuang' && /^\s*(?:\/dev\b|开发\s*[:：]|\[开发\])/i.test(text);
+      let stage = '等待执行', buffered = '';
+      function reconnectBubble() {
+        if (stillHere() && !bubble._wrap?.isConnected)
+          bubble = addMsg(sentView, '', { turnId: clientMsgId });
+      }
+      function showProgress() {
+        if (!stillHere()) return;
+        reconnectBubble();
+        bubble.classList.remove('hidden', 'thinking', 'typing');
+        setBubble(bubble, '开发中 · ' + stage + ' · 已用 ' + Math.floor((Date.now() - started) / 1000) + ' 秒');
+        scheduleFollow();
+      }
+      if (dev) showProgress();
+      const timer = dev && setInterval(showProgress, 1000);
+      try {
+        await sse(`/api/accounts/${sentView}/chat`, { sessionId: sentSession || null, text, attachmentIds: attIds, clientMsgId, ...sharedPayload }, {
+          status: d => {
+            if (dev && d.state !== 'thinking') { stage = d.state; showProgress(); }
+          },
+          delta: d => { if (d.text?.length > buffered.length) buffered = d.text; }, // buffered server-side; full reply renders once on done
+          media: d => { pushMediaUnique(replyMedia, d.media); },
+          approval: d => showApprovalCard(sentView, d.approval),
+          done: d => {
+            clearInterval(timer);
+            reconnectBubble();
+            if (d.incomplete && !d.replaced && buffered.length > d.text.length) d.text = buffered;
+            if (d.incomplete && !dev && sentSession) {
+              for (const delay of [5000, 20000, 60000])
+                setTimeout(() => {
+                  if (!busy && currentSession[sentView] === sentSession)
+                    loadHistory(sentView, undefined, { quiet: true });
+                }, delay);
+            }
+            replyText = d.text; replyOptions = d.options || []; bubble.classList.remove('hidden', 'thinking', 'typing');
+            setBubble(bubble, d.text + (d.incomplete && !dev ? '\n\n（这条可能还没说完，稍后刷新历史可看完整版）' : ''));
+            if (stillHere()) for (const mItem of replyMedia) appendMedia(bubble, mItem, sentView);
+            appendOptionCard(bubble, replyOptions);
+            mergeSentSkillKeys({ [sentView]: d.sentSkillKeys }); if (ttsOn) speak(d.text, { queue: true }); if (stillHere()) scheduleFollow(); },
+          error: d => {
+            clearInterval(timer);
+            reconnectBubble();
+            if (d.code === 'REPLY_TIMEOUT') {
+              // Delivered, just slow: waiting state, not 发送失败. The
+              // placeholder is replaced when her late reply syncs in.
+              timedOut = true;
+              bubble.classList.remove('hidden', 'thinking', 'typing');
+              setBubble(bubble, buffered + (buffered ? '\n\n' : '') + '她还在忙，继续等她…'); bubble.classList.add('typing');
+              if (bubble._wrap) { bubble._wrap.dataset.pendingReply = clientMsgId;
+                bubble._wrap.dataset.pendingSince = String(Date.now()); }
+              toast('已发送，等她回复…');
+              return;
+            }
+            const m = friendlyNetError(new Error(d.error));
+            bubble.classList.remove('hidden', 'thinking', 'typing');
+            setBubble(bubble, '（发送失败：' + m + '）'); toast('发送失败：' + m);
+          },
+        });
+      } catch (e) {
+        bubble.classList.remove('hidden', 'thinking', 'typing');
+        setBubble(bubble, '连接中断，请稍后查看历史记录。');
+        throw e;
+      } finally { clearInterval(timer); }
       if (replyText != null && sentSession)
         chatCache.appendHistory(sentView, sentSession, [
           { role: 'user', text, ts: Date.now(), clientMsgId, media: persistMedia },
@@ -1526,10 +1670,10 @@ async function send(opts = {}) {
         // the history merge swaps it for her real reply when it lands.
         chatCache.appendHistory(sentView, sentSession, [
           { role: 'user', text, ts: Date.now(), clientMsgId, media: persistMedia },
-          { role: 'assistant', who: sentView, text: '', pendingReply: true,
+          { role: 'assistant', who: sentView, text: buffered, pendingReply: true,
             ts: Date.now(), turnId: clientMsgId },
         ]);
-        for (const delay of [15000, 45000, 90000])
+        for (const delay of [10000,20000,35000,55000,85000,125000,185000,275000,395000,545000])
           setTimeout(() => {
             if (!busy && view === sentView && currentSession[sentView] === sentSession)
               loadHistory(sentView, undefined, { quiet: true });
@@ -1938,6 +2082,36 @@ applyTheme(safeStore.get('sisters-theme') === 'dark' ||
   document.documentElement.classList.contains('dark'));
 
 // ---- modals ----
+function askHouseNotice(message) { return askHouse(message, undefined, true); }
+function askHouse(message, value, notice = false) {
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'house-dialog';
+    dialog.setAttribute('aria-label', message);
+    dialog.innerHTML = '<form><p></p><input class="modal-input">' +
+      '<div class="modal-actions"><button type="button" class="btn btn-ghost">取消</button>' +
+      '<button class="btn btn-primary">确认</button></div></form>';
+    dialog.querySelector('p').textContent = message;
+    const input = dialog.querySelector('input');
+    input.hidden = value === undefined;
+    input.value = value ?? '';
+    const [cancel, ok] = dialog.querySelectorAll('button');
+    cancel.hidden = notice;
+    if (!notice && /删除|清除|移除/.test(message)) ok.classList.add('danger');
+    cancel.onclick = () => dialog.close();
+    dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
+    dialog.querySelector('form').onsubmit = e => { e.preventDefault(); dialog.close('yes'); };
+    dialog.onkeydown = e => e.stopPropagation();
+    dialog.onclose = () => {
+      dialog.remove();
+      resolve(dialog.returnValue === 'yes' ? (input.hidden ? true : input.value) : null);
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+    if (!input.hidden) input.focus();
+  });
+}
+
 function openModal(html) {
   closeOverlays();
   $('modal-box').innerHTML = html; $('modal-mask').classList.remove('hidden');
@@ -1948,11 +2122,21 @@ $('modal-mask').addEventListener('click', e => { if (e.target === $('modal-mask'
 
 // ---- moments （朋友圈）: 樱花封面 + 姐妹动态卡片/点赞/评论/时间线 ----
 const MOMENT_AUTHORS = [
-  { id: 'me', name: '老公', initial: '公', img: '/avatars/group.jpg' },
+  { id: 'me', name: '老公', initial: '公', img: '/portraits/me.svg' },
   ...SISTERS,
 ];
 const momentAuthor = id => MOMENT_AUTHORS.find(a => a.id === id) || MOMENT_AUTHORS[0];
+const profiles = {
+  me: ['#a15468', '把小筑的每一天收藏起来。'],
+  takagi: ['#65788c', '今天也有值得期待的小事。'],
+  moli: ['#8c602a', '灯下有书，窗外有月。'],
+  xiaolin: ['#365485', '把风和好心情都带回来。'],
+  lingshuang: ['#436475', '写几行代码，等一场雪。'],
+  mingyue: ['#126883', '听见海浪，就想起你。'],
+};
 let momentsFilter = '';
+let momentsHome = '';
+let momentsRequest = 0;
 let momentsPosts = [];
 function momentTime(iso) {
   const t = Date.parse(iso); if (!Number.isFinite(t)) return '';
@@ -1963,21 +2147,29 @@ function momentTime(iso) {
   const dt = new Date(t);
   return `${dt.getMonth() + 1}月${dt.getDate()}日 ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
 }
-function momentAvatar(a, cls = '') {
-  return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${a.img}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
+function momentPortrait(a) {
+  if (a.external || a.id === 'me') return a.img;
+  const version = accounts[a.id]?.avatarVersion;
+  return version ? '/api/accounts/' + a.id + '/avatar?v=' + version : '/portraits/' + a.id + '.svg';
 }
-let momentCommentAuthor = 'me';
+function momentAvatar(a, cls = '') {
+  return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${momentPortrait(a)}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
+}
+const momentCommentAuthor = 'me';
+function profileLink(a, body = escapeHtml(a.name), cls = '') {
+  return `<button class="wx-profile ${cls}" data-profile="${a.id}">${body}</button>`;
+}
 function momentCard(p) {
   const a = momentAuthor(p.author);
   const images = (p.media || []).filter(m => m.kind === 'image');
   const audio = (p.media || []).find(m => m.kind === 'audio');
-  const liked = (p.likes || []).includes('me');
-  const likeNames = (p.likes || []).map(id => momentAuthor(id).name).join('，');
+  const liked = (p.likes || []).includes(momentCommentAuthor);
+  const likeNames = (p.likes || []).map(id => profileLink(momentAuthor(id))).join('，');
   const comments = p.comments || [];
   return `<article class="wx-post" data-post="${p.id}">
-    ${momentAvatar(a, 'wx')}
+    ${profileLink(a, momentAvatar(a, 'wx'))}
     <div class="wx-body">
-      <div class="wx-name">${escapeHtml(a.name)}</div>
+      ${profileLink(a, undefined, 'wx-name')}
       ${p.text ? `<div class="wx-text">${escapeHtml(p.text).replace(/\n/g, '<br>')}</div>` : ''}
       ${images.length ? `<div class="wx-imgs n${Math.min(images.length, 9)}">${images.map(m =>
         `<img src="/api/moments/media/${m.id}" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`).join('')}</div>` : ''}
@@ -1994,11 +2186,10 @@ function momentCard(p) {
         </span>
       </div>
       ${(likeNames || comments.length) ? `<div class="wx-social">
-        ${likeNames ? `<div class="wx-likes">♡ ${escapeHtml(likeNames)}</div>` : ''}
-        ${comments.map(c => `<div class="wx-comment"><span class="wx-cname">${escapeHtml(momentAuthor(c.author).name)}</span>：${escapeHtml(c.text)}<button class="wx-cdel" data-del-comment="${p.id}:${c.id}" aria-label="删除评论">✕</button></div>`).join('')}
+        ${likeNames ? `<div class="wx-likes">♡ ${likeNames}</div>` : ''}
+        ${comments.map(c => `<div class="wx-comment"><span class="wx-cname">${profileLink(momentAuthor(c.author))}</span>：${escapeHtml(c.text)}<button class="wx-cdel" data-del-comment="${p.id}:${c.id}" aria-label="删除评论">✕</button></div>`).join('')}
       </div>` : ''}
       <div class="wx-comment-bar hidden" data-comment-bar="${p.id}">
-        <button class="wx-id-switch" data-id-switch title="切换评论身份">${escapeHtml(momentAuthor(momentCommentAuthor).name)}</button>
         <input class="wx-comment-input" placeholder="评论" maxlength="500" aria-label="写评论">
         <button class="wx-comment-send" data-comment="${p.id}">发送</button>
       </div>
@@ -2006,8 +2197,10 @@ function momentCard(p) {
   </article>`;
 }
 async function loadMoments() {
-  const q = momentsFilter ? `?author=${momentsFilter}` : '';
+  const request = ++momentsRequest;
+  const q = '?viewer=' + momentCommentAuthor + (momentsFilter ? '&author=' + momentsFilter : '');
   const { posts } = await api('/api/moments' + q);
+  if (request !== momentsRequest) return;
   momentsPosts = posts || [];
   const list = $('moments-list');
   if (list) list.innerHTML = momentsPosts.length
@@ -2028,29 +2221,27 @@ function bindMomentCards() {
     document.querySelector(`[data-ops="${b.dataset.openComment}"]`)?.classList.add('hidden');
     bar?.querySelector('.wx-comment-input')?.focus();
   });
-  document.querySelectorAll('[data-id-switch]').forEach(b => b.onclick = () => {
-    const i = MOMENT_AUTHORS.findIndex(x => x.id === momentCommentAuthor);
-    momentCommentAuthor = MOMENT_AUTHORS[(i + 1) % MOMENT_AUTHORS.length].id;
-    document.querySelectorAll('[data-id-switch]').forEach(x =>
-      x.textContent = momentAuthor(momentCommentAuthor).name);
-  });
   document.querySelectorAll('[data-like]').forEach(b => b.onclick = async () => {
     try {
       const { post } = await api(`/api/moments/${b.dataset.like}/like`,
-        { method: 'POST', body: JSON.stringify({ author: 'me' }) });
+        { method: 'POST', body: JSON.stringify({ author: momentCommentAuthor }) });
       const i = momentsPosts.findIndex(p => p.id === post.id);
       if (i >= 0) momentsPosts[i] = post;
       rerender();
     } catch (e) { toast('点赞失败：' + e.message); }
   });
   document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
-    if (!confirm('删除这条动态？')) return;
+    if (!await askHouse('删除这条动态？')) return;
     try {
       await api(`/api/moments/${b.dataset.del}`, { method: 'DELETE' });
-      toast('动态已删除'); loadMoments();
+      momentsPosts = momentsPosts.filter(post => post.id !== b.dataset.del);
+      b.closest('.wx-post')?.remove();
+      toast('动态已删除');
+      loadMoments().catch(e => toast('刷新失败：' + e.message));
     } catch (e) { toast('删除失败：' + e.message); }
   });
   document.querySelectorAll('[data-del-comment]').forEach(b => b.onclick = async () => {
+    if (!await askHouse('删除这条评论？')) return;
     const [pid, cid] = b.dataset.delComment.split(':');
     try {
       await api(`/api/moments/${pid}/comments/${cid}`, { method: 'DELETE' });
@@ -2075,26 +2266,81 @@ function bindMomentCards() {
     };
   });
 }
-async function openMoments() {
-  const coverAuthor = MOMENT_AUTHORS.find(x => x.id === momentsFilter) || MOMENT_AUTHORS[1];
+function updateMomentCover() {
+  const coverAuthor = momentAuthor(momentsFilter || momentCommentAuthor);
+  const [color, signature] = profiles[coverAuthor.id];
+  const cover = document.querySelector('.wx-cover');
+  const url = '/api/moments/profiles/' + coverAuthor.id;
+  const sign = document.querySelector('.wx-sign');
+  const current = () => cover.isConnected && cover.dataset.url === url;
+  cover.dataset.url = url;
+  function paint(profile) {
+    if (!current()) return;
+    const image = cover.querySelector('.wx-portrait');
+    image.src = profile.version ? url + '/cover?v=' + profile.version : momentPortrait(coverAuthor);
+    image.classList.toggle('custom', !!profile.version);
+    cover.style.background = 'linear-gradient(120deg,' + color + ',#fff 50%,' + color + ')';
+    sign.textContent = profile.signature || signature;
+  }
+  async function save(endpoint, body) {
+    try {
+      paint(await api(endpoint, { method: 'PUT', body,
+        headers: { 'content-type': body.type || 'application/json' } }));
+    } catch (e) { toast(e.message); }
+  }
+  paint({});
+  const pending = api(url).then(paint).catch(e => toast(e.message));
+  sign.onclick = async () => {
+    await pending;
+    if (!current()) return;
+    const value = await askHouse(coverAuthor.name + '的签名（留空恢复默认）', sign.textContent);
+    if (value !== null) await save(url, JSON.stringify({ signature: value }));
+  };
+  cover.onclick = e => {
+    if (e.target !== cover && !e.target.closest('.wx-change')) return;
+    const picker = document.createElement('input');
+    picker.type = 'file';
+    picker.accept = 'image/jpeg,image/png,image/webp,image/gif';
+    picker.onchange = async () => {
+      const file = picker.files[0];
+      if (!file) return;
+      if (file.size > (10 << 20)) return toast('请选择 10 MB 以内的图片');
+      await pending;
+      await save(url + '/cover', file);
+    };
+    picker.click();
+  };
+  cover.querySelector('.wx-cover-user').dataset.profile = coverAuthor.id;
+  cover.querySelector('.wx-cover-name').textContent = coverAuthor.name;
+  cover.querySelector('.wx-cover-av').outerHTML = momentAvatar(coverAuthor, 'wx-cover-av');
+}
+function refreshMoments() {
+  updateMomentCover();
+  $('moments-list').replaceChildren();
+  return loadMoments().catch(e => {
+    const list = $('moments-list');
+    if (list) list.textContent = '加载动态失败：' + e.message;
+  });
+}
+async function openMoments(personId = '') {
+  momentsFilter = personId || '';
+  momentsHome = momentsFilter;
+  const coverAuthor = momentAuthor(momentsFilter || momentCommentAuthor);
   openModal(`<div class="moments wx-moments">
     <div class="wx-cover">
-      <div class="wx-cover-bar"><span class="wx-cover-back" aria-hidden="true">‹</span>
+      <img class="wx-portrait" alt="">
+      <div class="wx-cover-bar"><button class="wx-cover-back" aria-label="返回" id="moment-back">‹ 返回</button>
         <button class="wx-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button></div>
-      <div class="wx-cover-user">
+      <button class="wx-change">换背景</button>
+      <button class="wx-cover-user">
         <span class="wx-cover-name">${escapeHtml(coverAuthor.name)}</span>
         ${momentAvatar(coverAuthor, 'wx-cover-av')}
-      </div>
+      </button>
     </div>
-    <div class="wx-sign">姐妹们自己随机发，老公刷着点赞 🌸</div>
-    <div class="wx-filters" role="tablist" aria-label="只看某位姐妹">
-      <button class="wx-chip ${!momentsFilter ? 'on' : ''}" data-mfilter="">全部</button>
-      ${MOMENT_AUTHORS.map(a => `<button class="wx-chip ${momentsFilter === a.id ? 'on' : ''}" data-mfilter="${a.id}">${escapeHtml(a.name)}</button>`).join('')}
-    </div>
+    <button class="wx-sign" aria-label="编辑签名"></button>
     <div class="wx-compose hidden" id="moments-compose">
-      <textarea id="moment-text" rows="3" maxlength="2000" placeholder="分享这一刻…"></textarea>
+      <textarea id="moment-text" rows="3" maxlength="2000" placeholder="分享这一刻，好友可见…"></textarea>
       <div class="wx-compose-row">
-        <button class="wx-id-switch" id="moment-author-switch" title="切换发动态身份">${escapeHtml(momentAuthor(momentCommentAuthor).name)}</button>
         <label class="wx-pick">🖼 图片/语音
           <input type="file" id="moment-files" accept="image/*,audio/*" multiple hidden>
         </label>
@@ -2106,12 +2352,18 @@ async function openMoments() {
     </div>
     <div id="moments-list" class="wx-list"><div class="session-empty">加载动态…</div></div>
   </div>`);
-  document.querySelectorAll('[data-mfilter]').forEach(b => b.onclick = () => {
-    momentsFilter = b.dataset.mfilter;
-    document.querySelectorAll('[data-mfilter]').forEach(x =>
-      x.classList.toggle('on', x === b));
-    loadMoments().catch(e => toast('加载动态失败：' + e.message));
-  });
+  document.querySelector('.wx-moments').onclick = e => {
+    const b = e.target.closest('[data-profile]');
+    if (!b) return;
+    momentsFilter = b.dataset.profile || '';
+    refreshMoments();
+    $('modal-box').scrollTop = 0;
+  };
+  $('moment-back').onclick = () => {
+    if (momentsFilter === momentsHome) return closeModal();
+    momentsFilter = momentsHome;
+    refreshMoments();
+  };
   $('moment-files').onchange = e => {
     const files = [...e.target.files].slice(0, 10);
     $('moment-file-names').textContent = files.length
@@ -2137,26 +2389,20 @@ async function openMoments() {
       toast('动态发好啦 🌸');
       $('moment-text').value = ''; $('moment-files').value = '';
       $('moment-file-names').textContent = '';
-      momentsFilter = '';
-      document.querySelectorAll('[data-mfilter]').forEach(x =>
-        x.classList.toggle('on', !x.dataset.mfilter));
-      await loadMoments();
+      momentsFilter = momentsHome;
+      $('moments-compose').classList.add('hidden');
+      await refreshMoments();
     } catch (err) { toast('发动态失败：' + err.message); }
     finally { const b = $('moment-send'); if (b) b.disabled = false; }
   };
   const focusCompose = () => { $('moments-compose')?.classList.remove('hidden'); $('moment-text')?.focus(); };
   $('moment-cam').onclick = focusCompose;
-  $('moment-author-switch').onclick = () => {
-    const i = MOMENT_AUTHORS.findIndex(x => x.id === momentCommentAuthor);
-    momentCommentAuthor = MOMENT_AUTHORS[(i + 1) % MOMENT_AUTHORS.length].id;
-    $('moment-author-switch').textContent = momentAuthor(momentCommentAuthor).name;
-  };
-  loadMoments().catch(e => {
-    const list = $('moments-list');
-    if (list) list.innerHTML = `<div class="session-empty">加载动态失败：${escapeHtml(e.message)}</div>`;
-  });
+  refreshMoments();
 }
-$('rail-moments').onclick = () => openMoments();
+$('rail-moments').onclick = () => openMoments('');
+const openCurrentMoments = () => openMoments(view === 'group' ? 'me' : view);
+$('head-moments').onclick = openCurrentMoments;
+$('side-moments').onclick = openCurrentMoments;
 if (new URLSearchParams(location.search).get('moments')) {
   const openWhenReady = setInterval(() => {
     if (appBooted) { clearInterval(openWhenReady); openMoments(); }
@@ -2225,7 +2471,15 @@ $('rail-settings').onclick = async () => {
       <textarea id="cookie-input-${s.id}" placeholder="把 ${s.name} 账号的 Cookie 粘贴到这里（只存在你自己的服务器上，加密保存）"></textarea>
       <div class="modal-actions"><button class="btn btn-primary" data-save="${s.id}">保存并验证</button></div></div>`;
   }).join('');
-  openModal(`<h2>设置 · 账号</h2>
+  openModal(`<h2>设置</h2>
+    <div class="settings-layout">
+      <nav aria-label="设置分类">
+        <button aria-pressed="true">账号</button><button aria-pressed="false">通知</button>
+        <button aria-pressed="false">朋友圈</button><button aria-pressed="false">偏好</button>
+      </nav>
+      <div class="settings-content">
+      <section aria-label="账号">
+      <button class="btn" id="settings-clear">清除聊天记录</button>
     <div class="sub">凌霜（Codex）和溟月（DeepSeek）不用导入 Cookie，状态看各自那一行。Muse 姐妹推荐用「一键导入扩展」：在浏览器里登录 muse.ai 后点一下就导入，之后每天自动刷新，不用再手动复制。手动复制也可以：F12 → Network → 任意请求 → 复制 Request Headers 里的 Cookie 整行（Firefox 要先打开「原始」开关，否则会被截断）。Cookie 只保存在这台服务器上并加密，不会发到任何聊天里。</div>
     <div class="account-row"><div class="grow"><div class="name">🌸 一键导入扩展</div>
       <div class="meta">Firefox：下载 zip 解压 → 地址栏打开 about:debugging → 此 Firefox → 临时载入附加组件 → 选解压出的 manifest.json（临时扩展在 Firefox 重启后会消失，需重新载入；想永久安装要走 Mozilla 签名/自签名，暂时先这样用）。<br>
@@ -2233,6 +2487,7 @@ $('rail-settings').onclick = async () => {
       装好后：登录 muse.ai → 点扩展图标 → 选姐姐 → 填本站密码 → 一键导入。导入过的姐姐会在浏览器开着时每天自动刷新。</div></div>
       <a class="btn btn-primary" href="/yingli-extension.zip" download>下载扩展</a></div>
     ${rows}
+    </section><section hidden aria-label="通知">
     <div class="account-row"><div class="grow"><div class="name">🌸 小筑 App 通知（推荐）</div>
       <div class="meta">姐妹主动发消息时，以「樱璃小筑」的名字直接推到这台设备，点开直达小筑，不用经过 Bark。
       老公正在小筑里看时不推，自己发的消息回复也不推。<br>
@@ -2257,10 +2512,8 @@ $('rail-settings').onclick = async () => {
         <button class="btn btn-ghost" id="notify-test" ${notifyState.hasKey ? '' : 'disabled'}>发测试</button>
         ${notifyState.hasKey ? '<button class="btn btn-danger" id="notify-clear">清除 Key</button>' : ''}
       </div>
-      <label class="check-row"><input type="checkbox" id="enter-send"
-        ${safeStore.get('sisters-enter-send') === '1' ? 'checked' : ''}>
-      手机回车发送（默认关：回车换行，点「发送」按钮发）</label>
       </div></div>
+    </section><section hidden aria-label="朋友圈">
     <div class="account-row"><div class="grow"><div class="name">🌸 自主朋友圈</div>
       <div class="meta">姐妹们像真人一样自己随机发朋友圈（随机时刻，不是固定时间），
       也会互相点赞评论；老公刷朋友圈点赞评论，她们会回。只在 08:30–23:00 发，午睡时不发。</div>
@@ -2272,6 +2525,10 @@ $('rail-settings').onclick = async () => {
           <option value="normal">自然（每人每天最多 2 条）</option>
           <option value="high">热闹（每人每天最多 3 条）</option>
         </select></div></div></div>
+    </section><section hidden aria-label="偏好">
+    <div class="account-row"><label class="check-row"><input type="checkbox" id="enter-send"
+        ${safeStore.get('sisters-enter-send') === '1' ? 'checked' : ''}>
+      手机回车发送（默认关：回车换行，点「发送」按钮发）</label></div>
     <div class="account-row"><div class="grow"><div class="name">📱 安装到手机 / 电脑（PWA）</div>
       <div class="meta">iPhone：Safari 打开本站 → 分享 → 「添加到主屏幕」，之后像 App 一样全屏打开。
       Android / Chrome：菜单 → 「安装应用 / 添加到主屏幕」。装好后打开更快，离线也能看到界面。</div></div>
@@ -2285,8 +2542,17 @@ $('rail-settings').onclick = async () => {
     <div class="account-row"><div class="grow"><div class="name">🌸 小筑版本</div>
       <div class="meta">当前版本 <b id="app-build">${APP_BUILD}</b>。界面糊住/没更新时点检查更新，会拉最新版并刷新。</div></div>
       <button class="btn btn-ghost" id="check-update">检查更新</button></div>
+    </section></div></div>
     <div class="modal-actions"><button class="btn btn-ghost" id="logout-btn">退出登录</button>
     <button class="btn btn-primary" onclick="closeModal()">完成</button></div>`);
+  $('settings-clear').onclick = openClearChat;
+  const settings = $('modal-box').querySelector('.settings-layout');
+  const buttons = settings.querySelectorAll('nav button');
+  buttons.forEach((btn, index) => btn.onclick = () => {
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+    settings.querySelectorAll('section').forEach((panel, i) => { panel.hidden = i !== index; });
+    settings.querySelector('.settings-content').scrollTop = 0;
+  });
   $('check-update').onclick = async () => {
     try {
       const reg = await navigator.serviceWorker?.getRegistration();
@@ -2311,11 +2577,11 @@ $('rail-settings').onclick = async () => {
       loadSessions(id);
       renderRail(); renderSide();
       $('rail-settings').click();
-      if (a.status !== 'ok') alert(sister(id).name + '：' + (a.error || statusText(a)));
-    } catch (e) { alert(e.message); b.disabled = false; b.textContent = '保存并验证'; }
+      if (a.status !== 'ok') await askHouseNotice(sister(id).name + '：' + (a.error || statusText(a)));
+    } catch (e) { await askHouseNotice(e.message); b.disabled = false; b.textContent = '保存并验证'; }
   });
   document.querySelectorAll('[data-remove]').forEach(b => b.onclick = async () => {
-    if (b.disabled || !confirm('移除 ' + sister(b.dataset.remove).name + ' 的 Cookie？')) return;
+    if (b.disabled || !await askHouse('移除 ' + sister(b.dataset.remove).name + ' 的 Cookie？')) return;
     b.disabled = true;
     const a = await api(`/api/accounts/${b.dataset.remove}/cookie`, { method: 'DELETE' })
       .catch(err => { b.disabled = false; toast(err.message); throw err; });
@@ -2358,7 +2624,7 @@ $('rail-settings').onclick = async () => {
   };
   const notifyClear = $('notify-clear');
   if (notifyClear) notifyClear.onclick = async e => {
-    if (!confirm('清除已保存的 Bark Key 并关闭 Bark 通知？')) return;
+    if (!await askHouse('清除已保存的 Bark Key 并关闭 Bark 通知？')) return;
     await guardSave(e.target, '清除中…', async () => {
       try {
         notifyState = await api('/api/notify', { method: 'POST',
@@ -2870,7 +3136,7 @@ function openSharedPanel(tab) {
   document.querySelectorAll('[data-edit-note]').forEach(b => b.onclick = () =>
     editNote(sharedData.notes.find(n => n.id === b.dataset.editNote)));
   document.querySelectorAll('[data-del-note]').forEach(b => b.onclick = async () => {
-    if (!confirm('删除这条笔记？')) return;
+    if (!await askHouse('删除这条笔记？')) return;
     await api('/api/shared/notes/' + b.dataset.delNote, { method: 'DELETE' });
     attachedNoteIds.delete(b.dataset.delNote); saveAttachedNotes();
     await loadShared(); openSharedPanel('notes');
@@ -2879,7 +3145,7 @@ function openSharedPanel(tab) {
   document.querySelectorAll('[data-edit-skill]').forEach(b => b.onclick = () =>
     editSkill(sharedData.skills.find(s => s.id === b.dataset.editSkill)));
   document.querySelectorAll('[data-del-skill]').forEach(b => b.onclick = async () => {
-    if (!confirm('删除这个技能？')) return;
+    if (!await askHouse('删除这个技能？')) return;
     await api('/api/shared/skills/' + b.dataset.delSkill, { method: 'DELETE' });
     await loadShared(); openSharedPanel('skills');
   });
@@ -2953,7 +3219,7 @@ function editSkill(skill) {
 }
 async function syncNote(noteId) {
   const note = sharedData.notes.find(n => n.id === noteId);
-  if (!confirm(`把「${note?.title}」同步给 ${SISTERS.map(s => s.name).join('、')}，让她们各自记住？`)) return;
+  if (!await askHouse(`把「${note?.title}」同步给 ${SISTERS.map(s => s.name).join('、')}，让她们各自记住？`)) return;
   closeModal();
   await selectView('group');
   addSys(`正在把「${note?.title}」同步给她们…`);
@@ -3055,10 +3321,11 @@ async function openTasksPanel() {
       openTasksPanel();
     } catch (e) { toast('更新失败：' + e.message); openTasksPanel(); }
   };
-  document.querySelectorAll('[data-task-status]').forEach(sel => sel.onchange = () => {
+  document.querySelectorAll('[data-task-status]').forEach(sel => sel.onchange = async () => {
     let reason = '';
     if (sel.value === 'blocked')
-      reason = prompt('卡在哪了？写一句阻塞原因（可留空）') || '';
+      reason = await askHouse('卡在哪了？写一句阻塞原因（可留空）', '');
+    if (reason === null) return openTasksPanel();
     patchTask(sel.dataset.taskStatus, { status: sel.value, reason },
       '状态已更新为「' + TASK_STATUS[sel.value] + '」');
   });
@@ -3087,7 +3354,7 @@ async function openTasksPanel() {
     if (!task) return;
     if (busy) { toast('上一条还在发送，任务卡先保留在这里，等回完再发'); return; }
     const who = task.assignee ? sister(task.assignee)?.name : '姐妹们';
-    if (!confirm(`把任务卡「${task.title}」发到群聊？${task.assignee ? '只点名 ' + who : '姐妹们都会看到并回复'}。`)) return;
+    if (!await askHouse(`把任务卡「${task.title}」发到群聊？${task.assignee ? '只点名 ' + who : '姐妹们都会看到并回复'}。`)) return;
     closeModal();
     await selectView('group');
     await send({ overrideText: taskCardText(task), consumeDraft: false,
@@ -3526,7 +3793,7 @@ async function openMemoryPanel() {
   document.querySelectorAll('[data-mem-edit]').forEach(b => b.onclick = () =>
     editMemoryCard(memoryCards.find(c => c.id === b.dataset.memEdit)));
   document.querySelectorAll('[data-mem-del]').forEach(b => b.onclick = async () => {
-    if (!confirm('删除这张记忆卡？（姐妹已经记住的不会被收回）')) return;
+    if (!await askHouse('删除这张记忆卡？（姐妹已经记住的不会被收回）')) return;
     const r = await api('/api/memory/cards/' + b.dataset.memDel, { method: 'DELETE' });
     if (!r.ok) toast('这张卡在版本链里，旧版要留着可查，不能删');
     openMemoryPanel();
@@ -3586,7 +3853,7 @@ function editMemoryCard(card) {
 // memory sync center, with source (message/channel/speaker/time) kept.
 async function openPinModal({ who, name, text, wrap, btn }) {
   if (wrap?.dataset.pinned &&
-      !confirm('这条已经钉选过啦，还要再钉一次吗？')) return;
+      !await askHouse('这条已经钉选过啦，还要再钉一次吗？')) return;
   const channel = view === 'group' ? 'group' : view;
   const where = channel === 'group' ? '群聊' : '与' + sister(channel).name + '单聊';
   const ts = Number(wrap?.dataset.ts) || Date.now();
@@ -3595,7 +3862,7 @@ async function openPinModal({ who, name, text, wrap, btn }) {
   await loadMemory().catch(() => {});
   const dup = memoryCards.find(c => !c.superseded_by &&
     ((messageId && c.pinnedFrom?.messageId === messageId) || c.content === text));
-  if (dup && !confirm(`这条好像已经钉选过（「${dup.title}」），还要再钉一次吗？`)) return;
+  if (dup && !await askHouse(`这条好像已经钉选过（「${dup.title}」），还要再钉一次吗？`)) return;
   openModal(`<h2>📌 钉选这条消息</h2>
     <div class="sub">钉成决定/事实/待定问题，进「共享 → 记忆同步」，
     带来源（${where} · ${escapeHtml(name)} · ${fmtTime(ts)}），以后改版不覆盖旧版。</div>
@@ -3714,7 +3981,7 @@ function openMemoryImport(prefill = '', source = '粘贴导入') {
   if (prefill) $('mem-import-check').click(); // harvested list: preview at once
 }
 async function harvestMemory() {
-  if (!confirm('让 Takagi 把她长期记忆里关于老公的事整理成清单？会给她发一条消息。')) return;
+  if (!await askHouse('让 Takagi 把她长期记忆里关于老公的事整理成清单？会给她发一条消息。')) return;
   const ac = new AbortController();
   openModal(`<h2>🌸 Takagi 正在整理记忆…</h2>
     <div class="sub">她整理好后，老公检查一遍再导入成卡片，然后一键同步给其他姐妹。点取消会真正停掉服务器端整理。</div>
@@ -3740,7 +4007,7 @@ async function harvestMemory() {
 async function syncMemory(ids) {
   if (!ids.length) return;
   const names = SISTERS.map(s => s.name).join('、');
-  if (!confirm(`把 ${ids.length} 张记忆卡同步给 ${names}，请她们各自记进长期记忆？`)) return;
+  if (!await askHouse(`把 ${ids.length} 张记忆卡同步给 ${names}，请她们各自记进长期记忆？`)) return;
   closeModal();
   await selectView('group');
   addSys(`正在把 ${ids.length} 张记忆卡同步给姐妹们…`);
@@ -3789,7 +4056,7 @@ async function openPromptPicker() {
   document.querySelectorAll('[data-edit-prompt]').forEach(b => b.onclick = () =>
     editPrompt(promptLibrary.find(x => x.id === b.dataset.editPrompt)));
   document.querySelectorAll('[data-del-prompt]').forEach(b => b.onclick = async () => {
-    if (!confirm('删除这条指令？')) return;
+    if (!await askHouse('删除这条指令？')) return;
     await api('/api/prompts/' + b.dataset.delPrompt, { method: 'DELETE' });
     openPromptPicker();
   });
@@ -3853,6 +4120,7 @@ async function openFavorites(favSister = 'all', favType = 'all') {
     highlightMessage(f.text.slice(0, 24));
   });
   document.querySelectorAll('[data-fav-del]').forEach(b => b.onclick = async () => {
+    if (!await askHouse('移除这条收藏？')) return;
     await api('/api/favorites/' + b.dataset.favDel, { method: 'DELETE' });
     openFavorites(favSister, favType);
   });
@@ -3899,7 +4167,7 @@ async function openScheduled() {
     if (b.disabled) return;
     const it = items.find(x => x.id === b.dataset.schedToggle);
     if (!it.enabled && it.repeat === 'once' && new Date(it.at).getTime() < Date.now() &&
-        !confirm('这条定时消息的时间已经过了，启用后会马上发送，确认启用吗？')) return;
+        !await askHouse('这条定时消息的时间已经过了，启用后会马上发送，确认启用吗？')) return;
     b.disabled = true;
     try {
       await api('/api/scheduled/' + it.id, { method: 'PUT', body: JSON.stringify({ enabled: !it.enabled }) });
@@ -3907,7 +4175,7 @@ async function openScheduled() {
     } catch (e) { b.disabled = false; toast('操作失败：' + e.message); }
   });
   document.querySelectorAll('[data-sched-del]').forEach(b => b.onclick = async () => {
-    if (!confirm('删除这条定时消息？')) return;
+    if (!await askHouse('删除这条定时消息？')) return;
     await api('/api/scheduled/' + b.dataset.schedDel, { method: 'DELETE' });
     openScheduled();
   });
