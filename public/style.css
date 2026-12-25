@@ -311,6 +311,15 @@ body.dark .side-brand-name{background:linear-gradient(120deg,#c7d2fe,#a5b4fc 45%
   font-size:13px;font-weight:600;color:var(--accent);background:var(--accent-soft);
   border:1px dashed rgba(91,108,255,.45)}
 .msg.me .widget-chip{color:#fff;background:rgba(255,255,255,.22);border-color:rgba(255,255,255,.55)}
+.option-card{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+.option-btn{display:block;width:100%;min-height:44px;padding:10px 14px;text-align:left;
+  font-size:14px;font-weight:600;line-height:1.45;color:var(--accent);
+  background:var(--accent-soft);border:1px dashed rgba(91,108,255,.5);
+  border-radius:14px;cursor:pointer;transition:background .15s,border-color .15s}
+.option-btn:hover:not(:disabled){background:rgba(91,108,255,.16);border-style:solid}
+.option-btn:disabled{cursor:default;opacity:.55}
+.option-btn.selected{opacity:1;color:#fff;background:var(--grad);border-style:solid;border-color:transparent}
+.option-card.answered .option-btn:not(.selected){opacity:.4}
 .relay-toggle{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:99px;
   font-size:13px;font-weight:700;color:var(--muted);background:var(--glass-strong);
   border:1px solid var(--glass-border);box-shadow:var(--shadow-sm);white-space:nowrap}

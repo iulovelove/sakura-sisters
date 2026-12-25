@@ -498,11 +498,23 @@ function contextFor(sisterId, body) {
   const mem = buildMemoryPrefix({ sisterId, cards: memoryStore.list(),
     sentKeys: sent, sessionKey });
   const newlySent = [...mem.newlySent, ...base.newlySent];
+  // 选项卡片约定（每姐妹每会话注入一次）：小筑看不到 Muse 原生选项
+  // 工具的文案（消息里只有 hatch_widget token），姐妹改用【选项】块，
+  // 前端渲染成可点按钮。老公 2026-12-25 明确要选项卡片。
+  const optKey = 'options-card-v1:' + sessionKey;
+  let optPrefix = '';
+  if (!sent.has(optKey)) {
+    optPrefix = '[小筑选项约定]老公现在在樱璃小筑里看你的回复，小筑看不到 Muse 选项卡片工具的文案（只会看到一个占位）。' +
+      '需要给老公选项时，不要用选项卡片工具，在回复最末尾用这个格式，每行一个选项，文案就是老公点选后发回的原话，1-4 个：\n' +
+      '【选项】\n- 选项文案一\n- 选项文案二\n【/选项】\n' +
+      '不用给选项时不要写这个块，块外不要再重复列选项。[/小筑选项约定]\n\n';
+    newlySent.push(optKey);
+  }
   if (newlySent.length) {
     for (const k of newlySent) injectedKeys[sisterId + '|' + k] = Date.now();
     saveInjected(); // recorded before delivery: retry/restart cannot re-inject
   }
-  return { prefix: mem.prefix + base.prefix, newlySent };
+  return { prefix: optPrefix + mem.prefix + base.prefix, newlySent };
 }
 const quotaCache = new Map();
 async function accountState(id) {

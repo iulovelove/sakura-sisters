@@ -310,7 +310,7 @@ async function selectView(v) {
     $('messages').innerHTML = ''; renderedKey = 'group';
     if (cachedGroup.length) {
       for (const m of SistersCache.dedupeMessages(cachedGroup))
-        addMsg(m.who === 'me' ? 'me' : m.who, m.text, { media: m.media, ts: m.ts, sisterId: m.who, clientMsgId: m.clientMsgId, id: m.id, turnId: m.turnId, stage: m.stage, seq: m.seq, pendingReply: m.pendingReply, noScroll: true });
+        addMsg(m.who === 'me' ? 'me' : m.who, m.text, { media: m.media, ts: m.ts, sisterId: m.who, clientMsgId: m.clientMsgId, id: m.id, turnId: m.turnId, stage: m.stage, seq: m.seq, pendingReply: m.pendingReply, options: m.options, noScroll: true });
       scrollBottom({ force: true, notify: false });
     } else {
       addSys('群聊模式：' + GROUP_MODE_LABEL[groupMode] + '。右上角可切换并行/接力/评审流/指挥官');
@@ -358,7 +358,7 @@ function renderHistoryMessages(id, messages, { preserveScroll = false, increment
     const b = addMsg(m.role === 'user' || m.who === 'me' ? 'me' : (m.who || id), m.text,
       { media: m.media, ts: m.ts, sisterId: m.who || id, clientMsgId: m.clientMsgId,
         id: m.id, turnId: m.turnId, stage: m.stage, seq: m.seq,
-        pendingReply: m.pendingReply, noScroll: true });
+        pendingReply: m.pendingReply, options: m.options, noScroll: true });
     if (b?._wrap) wrapsInOrder.push(b._wrap);
   }
   // Incremental render appends genuinely new bubbles at the bottom; an
@@ -517,7 +517,7 @@ async function healGroupMedia(force = false) {
           const m = healed[i];
           addMsg(m.who, m.text, { media: m.media, ts: m.ts, sisterId: m.who,
             clientMsgId: m.clientMsgId, id: m.id, turnId: m.turnId,
-            stage: m.stage, seq: m.seq, noScroll: true });
+            stage: m.stage, seq: m.seq, options: m.options, noScroll: true });
         }
     }
   } catch {} finally { groupHealing = false; }
@@ -674,7 +674,62 @@ function setBubble(bubble, text) {
     toast('代码已复制');
   });
   bubble.querySelectorAll('img.md-img').forEach(img => { img.onclick = () => openLightbox(img.src); img.onload = () => scheduleFollow(); });
+  applyOptionStates();
 }
+// ---- 选项卡片：点选即把文案作为老公的回复发送（单聊/群聊一致） ----
+// 已选记录按气泡原文哈希存 localStorage，刷新/重开仍标记已选；
+// 老公在选项之后打过字（手动回复）则旧选项自动失效，不重复点。
+function optionPickKey(raw) {
+  let h = 5381; const s = String(raw || '');
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(36) + ':' + s.length;
+}
+function loadOptionPicks() {
+  try { return JSON.parse(localStorage.getItem('sisters-option-picks') || '{}'); } catch { return {}; }
+}
+function applyOptionStates() {
+  const picks = loadOptionPicks();
+  for (const card of document.querySelectorAll('#messages .option-card')) {
+    const wrap = card.closest('.msg');
+    const raw = wrap?.querySelector('.bubble')?.dataset.raw || '';
+    const picked = picks[optionPickKey(raw)];
+    let answered = false;
+    if (wrap) {
+      let n = wrap.nextElementSibling;
+      while (n) { if (n.classList?.contains('msg') && n.dataset.who === 'me') { answered = true; break; } n = n.nextElementSibling; }
+    }
+    card.classList.toggle('answered', !!picked || answered);
+    for (const btn of card.querySelectorAll('.option-btn')) {
+      const isPicked = picked && btn.dataset.option === picked;
+      btn.classList.toggle('selected', !!isPicked);
+      btn.disabled = !!picked || answered;
+    }
+  }
+}
+// Structured options arriving with history entries (if the runtime ever
+// sends them) render the same card as the 【选项】 text convention.
+function appendOptionCard(bubble, options) {
+  if (!bubble || !Array.isArray(options) || !options.length) return;
+  if (bubble.querySelector('.option-card')) return;
+  bubble.insertAdjacentHTML('beforeend', SistersMarkdown.renderOptionCard(options));
+  applyOptionStates();
+}
+$('messages').addEventListener('click', e => {
+  const btn = e.target.closest?.('.option-btn');
+  if (!btn || btn.disabled) return;
+  if (busy) { toast('等姐姐回完这条再点选项'); return; }
+  const label = btn.dataset.option || '';
+  if (!label) return;
+  const card = btn.closest('.option-card');
+  const raw = card?.closest('.msg')?.querySelector('.bubble')?.dataset.raw || '';
+  const picks = loadOptionPicks();
+  picks[optionPickKey(raw)] = label;
+  const keys = Object.keys(picks);
+  if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete picks[k];
+  try { localStorage.setItem('sisters-option-picks', JSON.stringify(picks)); } catch {}
+  applyOptionStates();
+  send({ overrideText: label, consumeDraft: false });
+});
 // Muse-style typing indicator: three animated dots while she is
 // generating, then the complete reply appears at once. No partial
 // streaming text, no ⏳ placeholder bubble (user explicitly asked).
@@ -728,6 +783,7 @@ function addMsg(who, text, opts = {}) {
           text.length >= (b.dataset.raw || '').length) {
         setBubble(b, text); b.classList.remove('hidden', 'thinking', 'typing');
       }
+      appendOptionCard(b, opts.options);
       if (!opts.pendingReply && (text || (opts.media || []).length)) {
         delete existing.dataset.pendingReply; delete existing.dataset.pendingSince;
         existing.querySelector('.act-retry-one')?.remove();
@@ -794,6 +850,7 @@ function addMsg(who, text, opts = {}) {
   }
   if (opts.pendingReply && !text) setTyping(bubble);
   else { setBubble(bubble, text); if (!text) bubble.classList.add('hidden'); }
+  appendOptionCard(bubble, opts.options);
   const area = wrap.querySelector('.media-area');
   for (const m of SistersCache.dedupeMedia(opts.media || [])) area.appendChild(renderMedia(m, opts.sisterId || who));
   wrap.querySelector('.act-copy')?.addEventListener('click', () => {

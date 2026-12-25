@@ -6,7 +6,7 @@ const token = '[[hatch_widget:widget-985a2ab0-e6d3-465c-a8fb-24865a049b7b]]';
 // sanitizer: complete token -> friendly placeholder, no raw token left
 assert.strictEqual(
   sanitizeInternalMarkers(`要发语音吗？\n\n${token}`),
-  '要发语音吗？\n\n「选项卡片 · 在小筑里直接打字回复即可」');
+  '要发语音吗？\n\n「选项卡片 · 旧版文案未同步，直接打字回复即可」');
 assert(!sanitizeInternalMarkers(token + token).includes('hatch_widget'));
 
 // other internal markers
@@ -27,7 +27,7 @@ assert.strictEqual(sanitizeInternalMarkers(null), '');
 // render: chip HTML, no raw token, surrounding markdown intact
 const html = renderMarkdown(`**早安**老公\n\n${token}`);
 assert(html.includes('class="widget-chip"'), html);
-assert(html.includes('选项卡片 · 在小筑里直接打字回复即可'), html);
+assert(html.includes('选项卡片 · 旧版文案未同步，直接打字回复即可'), html);
 assert(!html.includes('hatch_widget') && !html.includes('985a2ab0'), html);
 assert(html.includes('<strong>早安</strong>'), html);
 
