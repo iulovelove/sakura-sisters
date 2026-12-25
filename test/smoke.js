@@ -9,7 +9,7 @@ const assert = require('assert');
 
 const PORT = 18787;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sisters-test-'));
-const env = { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, BARK_KEY: '', NOTIFY_POLL_MS: '0',
+const env = { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, BARK_KEY: '', NOTIFY_POLL_MS: '0', SISTERS_MUSE_TIMEOUT_MS: '1000',
   SISTERS_PASSWORD: 'test-password-123', SISTERS_SECRET: 'test-secret-0123456789abcdef' };
 const srv = spawn('node', ['server.js'], { cwd: path.join(__dirname, '..'), env });
 let out = '';

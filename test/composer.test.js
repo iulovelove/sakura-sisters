@@ -20,7 +20,8 @@ assert(app.includes("if (!t.value) { t.style.height = ''; return; }"), 'placehol
 console.log('composer.test.js ok');
 // parity + composer polish regressions
 assert(!css.includes('#distill-btn{display:none}'), 'distill visible on mobile');
-assert(css.includes('.sync-indicator{display:none}'), 'sync indicator hidden on mobile so group top bar is not squeezed');
+assert(!css.includes('.sync-indicator{display:none}'), 'sync indicator visible on mobile (parity)');
+assert(css.includes('.sync-indicator{font-size:10px'), 'sync indicator compact on mobile');
 assert(css.includes('#prompt-btn{display:none}'), 'prompt btn moved to more on mobile');
 assert(css.includes('max-height:120px') && app.includes('Math.min(120, t.scrollHeight)'), 'autoGrow unified 120');
 assert(app.includes('已就绪'), 'uploading hint explicit');
