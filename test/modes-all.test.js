@@ -152,8 +152,8 @@ function assertNoDuplicate(who, text) {
 
   // 8) 代码路径共用断言：单聊/群聊都 360s 上限 + 工具标题替换 + guard
   const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
-  assert((server.match(/timeoutMs: 360000/g) || []).length >= 2,
-    'single + group both 6min cap');
+  assert((server.match(/timeoutMs: 600000/g) || []).length >= 2,
+    'single + group both 10min cap');
   assert((server.match(/isToolTitleText\(finalReply\)/g) || []).length >= 2,
     'single + group both replace tool-title bubbles');
   assert(server.includes("stage === 'review'") && server.includes("guard.kind === 'relay'"),

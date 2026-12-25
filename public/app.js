@@ -2208,7 +2208,39 @@ async function loadMoments() {
     : '<div class="session-empty">还没有动态，发第一条吧 🌸</div>';
   bindMomentCards();
 }
+function openImageViewer(srcs, idx) {
+  document.querySelector('.img-viewer')?.remove();
+  const v = document.createElement('div'); v.className = 'img-viewer';
+  v.innerHTML = `<button class="iv-close" aria-label="关闭">✕</button>
+    <button class="iv-prev" aria-label="上一张">‹</button>
+    <img alt="图片"><button class="iv-next" aria-label="下一张">›</button>
+    <div class="iv-bar"><span class="iv-count"></span>
+    <a class="iv-save" download>保存</a></div>`;
+  document.body.append(v);
+  let i = idx, scale = 1, tx = 0;
+  const img = v.querySelector('img');
+  const show = () => { img.src = srcs[i]; scale = 1; tx = 0; img.style.transform = '';
+    v.querySelector('.iv-count').textContent = (i + 1) + ' / ' + srcs.length;
+    const save = v.querySelector('.iv-save'); save.href = srcs[i]; };
+  v.querySelector('.iv-close').onclick = () => v.remove();
+  v.querySelector('.iv-prev').onclick = () => { i = (i - 1 + srcs.length) % srcs.length; show(); };
+  v.querySelector('.iv-next').onclick = () => { i = (i + 1) % srcs.length; show(); };
+  img.ondblclick = () => { scale = scale > 1 ? 1 : 2; img.style.transform = `scale(${scale})`; };
+  let sx = 0, dist = 0;
+  img.ontouchstart = e => { sx = e.touches[0].clientX;
+    if (e.touches.length === 2) dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY); };
+  img.ontouchmove = e => { if (e.touches.length === 2) { const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+    scale = Math.min(4, Math.max(1, scale * d / (dist || d))); dist = d; img.style.transform = `scale(${scale})`; } };
+  img.ontouchend = e => { const dx = e.changedTouches[0].clientX - sx;
+    if (scale === 1 && Math.abs(dx) > 50) { i = (i + (dx < 0 ? 1 : -1) + srcs.length) % srcs.length; show(); } };
+  v.onclick = e => { if (e.target === v) v.remove(); };
+  show();
+}
 function bindMomentCards() {
+  document.querySelectorAll('.wx-imgs img').forEach(img => img.onclick = () => {
+    const srcs = [...img.closest('.wx-imgs').querySelectorAll('img')].map(x => x.src);
+    openImageViewer(srcs, srcs.indexOf(img.src));
+  });
   const rerender = () => { $('moments-list').innerHTML = momentsPosts.map(momentCard).join(''); bindMomentCards(); };
   document.querySelectorAll('[data-dots]').forEach(b => b.onclick = () => {
     const ops = document.querySelector(`[data-ops="${b.dataset.dots}"]`);
@@ -2227,7 +2259,14 @@ function bindMomentCards() {
         { method: 'POST', body: JSON.stringify({ author: momentCommentAuthor }) });
       const i = momentsPosts.findIndex(p => p.id === post.id);
       if (i >= 0) momentsPosts[i] = post;
-      rerender();
+      const card = b.closest('.wx-post');
+      const tmp = document.createElement('div'); tmp.innerHTML = momentCard(post);
+      const fresh = tmp.firstElementChild;
+      card.querySelector('.wx-social')?.remove();
+      const social = fresh.querySelector('.wx-social');
+      if (social) card.querySelector('.wx-body').insertBefore(social, card.querySelector('.wx-comment-bar'));
+      b.textContent = (post.likes || []).includes(momentCommentAuthor) ? '♥ 取消' : '♡ 赞';
+      bindMomentCards();
     } catch (e) { toast('点赞失败：' + e.message); }
   });
   document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
