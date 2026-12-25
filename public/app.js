@@ -56,6 +56,9 @@ const chatCache = SistersCache.createCache((() => {
   try { return window.localStorage; } catch { return null; }
 })());
 let view = chatCache.getView() || 'takagi'; // sister id or 'group'
+// Slim nav: the five sisters share one 成员 entry (rail + tab bar); it
+// shows the current/last single-chat sister's avatar + summed badge.
+let lastSingleView = SISTERS.some(s => s.id === view) ? view : 'takagi';
 let currentSession = { ...chatCache.getCurrent() }; // sisterId -> sessionId
 let sessionsCache = {};
 let showArchived = false;
@@ -77,17 +80,170 @@ let mutedChats = loadJsonSet('sakura-muted-chats');
 let statusOverrides = (() => { try { return JSON.parse(safeStore.get('sakura-status') || '{}'); } catch { return {}; } })();
 let recalledKeys = loadJsonSet('sakura-recalled');
 let pendingQuote = null; // {view, name, text}
-// ---- 微信式本地资料层（本机保存，手机/网页同一套代码同一份逻辑）----
+// ---- 微信式资料层（服务端同步、跨设备；本机只作缓存 + 离线队列）----
+// 状态/签名/挂件/生日/群昵称/群公告/纪念日/表情收藏/皮肤/聊天背景/投票
+// 的真相源在服务端 data/prefs.json（/api/prefs，登录门禁）：先按本机
+// 缓存即时渲染，登录后拉服务端覆盖；改动先落缓存、再只 PUT 改动的分区
+// （别的设备改的分区不被冲掉）；推失败记 dirty 分区，联网/回前台补推。
+// 首次打开把本机旧值走 /api/prefs/migrate 合并上去（服务端已有值优先、
+// 列表并集，每台设备只迁一次，已删除的不会被旧缓存复活）。
 const WX_KEY = 'sakura-wechat-v1';
+const wxDefaults = () => ({ profiles: {}, anniversaries: [], stickers: [],
+  groupAnnounce: '', skin: 'auto', chatBg: {}, votes: {} });
 let wxData = (() => {
   try {
     const d = JSON.parse(safeStore.get(WX_KEY) || '{}');
-    return { profiles: {}, anniversaries: [], stickers: [], groupAnnounce: '',
-      skin: 'auto', chatBg: {}, votes: {}, ...d };
-  } catch { return { profiles: {}, anniversaries: [], stickers: [],
-    groupAnnounce: '', skin: 'auto', chatBg: {}, votes: {} }; }
+    return { ...wxDefaults(), ...(d && typeof d === 'object' ? d : {}) };
+  } catch { return wxDefaults(); }
 })();
-function wxSave() { safeStore.set(WX_KEY, JSON.stringify(wxData)); }
+const PREF_SECTIONS = ['profiles', 'anniversaries', 'stickers',
+  'groupAnnounce', 'skin', 'chatBg', 'votes', 'statusOverrides'];
+const prefsDoc = () => ({ ...wxData, statusOverrides });
+const prefsClone = v => JSON.parse(JSON.stringify(v));
+// 首次拉取完成前的改动以开机快照为基准算 dirty，不拿旧缓存冲服务端。
+const prefsBootSnapshot = prefsClone(prefsDoc());
+let prefsSynced = null;   // 服务端已确认的整份资料
+let prefsRevision = 0;
+let prefsLoaded = false;  // 首次拉取/迁移完成前不推
+let prefsLoading = false, prefsSyncing = false, prefsSyncTimer = 0;
+let prefsSyncWarned = false, prefsRefreshAt = 0;
+function wxCache() {
+  safeStore.set(WX_KEY, JSON.stringify(wxData));
+  safeStore.set('sakura-status', JSON.stringify(statusOverrides));
+}
+function wxSave() { wxCache(); schedulePrefsSync(); }
+function dirtySections() {
+  try {
+    const v = JSON.parse(safeStore.get('sakura-prefs-dirty') || '[]');
+    return Array.isArray(v) ? v.filter(x => PREF_SECTIONS.includes(x)) : [];
+  } catch { return []; }
+}
+function setDirtySections(list) {
+  const uniq = [...new Set(list)];
+  if (uniq.length) safeStore.set('sakura-prefs-dirty', JSON.stringify(uniq));
+  else safeStore.remove('sakura-prefs-dirty');
+}
+function changedSections() {
+  const base = prefsSynced || prefsBootSnapshot;
+  const doc = prefsDoc();
+  return PREF_SECTIONS.filter(sec =>
+    JSON.stringify(doc[sec]) !== JSON.stringify(base[sec]));
+}
+function adoptPrefsSection(sec, value) {
+  if (sec === 'statusOverrides') statusOverrides = prefsClone(value || {});
+  else wxData[sec] = prefsClone(value);
+}
+function adoptPrefs(prefs, revision) {
+  const doc = { ...wxDefaults(), statusOverrides: {}, ...(prefs || {}) };
+  wxData = { profiles: doc.profiles, anniversaries: doc.anniversaries,
+    stickers: doc.stickers, groupAnnounce: doc.groupAnnounce,
+    skin: doc.skin, chatBg: doc.chatBg, votes: doc.votes };
+  statusOverrides = doc.statusOverrides || {};
+  prefsSynced = prefsClone(doc);
+  prefsRevision = revision || 0;
+  wxCache();
+}
+function renderPrefsUi() {
+  renderRail(); renderSide(); renderMainStatus();
+  applySkin(); applyChatBg(); renderGroupAnnounce();
+}
+function schedulePrefsSync() {
+  if (!prefsLoaded) {
+    setDirtySections([...dirtySections(), ...changedSections()]);
+    return;
+  }
+  clearTimeout(prefsSyncTimer);
+  prefsSyncTimer = setTimeout(syncPrefs, 250);
+}
+async function syncPrefs() {
+  if (prefsSyncing || !prefsLoaded) return;
+  const changed = changedSections();
+  if (!changed.length) { setDirtySections([]); return; }
+  setDirtySections(changed);
+  prefsSyncing = true;
+  const doc = prefsDoc(), sent = {};
+  for (const sec of changed) sent[sec] = prefsClone(doc[sec]);
+  let ok = false;
+  try {
+    const r = await api('/api/prefs', { method: 'PUT', retries: 2,
+      timeoutMs: 10000, body: JSON.stringify(sent) });
+    prefsSynced = prefsClone(r.prefs); prefsRevision = r.revision;
+    // 服务端规范化修剪过的值（空字段等）：本机没再改就以服务端为准，
+    // 免得同一分区反复推。
+    let adopted = false;
+    for (const sec of changed) {
+      if (JSON.stringify(prefsDoc()[sec]) === JSON.stringify(sent[sec]) &&
+          JSON.stringify(r.prefs[sec]) !== JSON.stringify(sent[sec])) {
+        adoptPrefsSection(sec, r.prefs[sec]); adopted = true;
+      }
+    }
+    if (adopted) { wxCache(); renderPrefsUi(); }
+    setDirtySections(changedSections());
+    prefsSyncWarned = false; ok = true;
+  } catch (e) {
+    setDirtySections([...dirtySections(), ...changed]);
+    if (!prefsSyncWarned && e.status !== 401) {
+      prefsSyncWarned = true;
+      toast('资料已存本机，联网后会自动同步到其他设备');
+    }
+  } finally { prefsSyncing = false; }
+  if (ok && changedSections().length) schedulePrefsSync(); // 推送期间又改了
+}
+function prefsMeaningful(doc) {
+  return JSON.stringify(doc) !== JSON.stringify(
+    { ...wxDefaults(), statusOverrides: {} });
+}
+async function loadPrefs() {
+  if (prefsLoading) return;
+  prefsLoading = true;
+  try {
+    const dirty = dirtySections();
+    const localDoc = prefsClone(prefsDoc());
+    const migrate = () => api('/api/prefs/migrate', { method: 'POST',
+      retries: 2, timeoutMs: 10000,
+      body: JSON.stringify({ deviceId, prefs: localDoc }) });
+    let r;
+    if (safeStore.get('sakura-prefs-migrated') !== '1') {
+      r = await migrate(); // 首次：本机旧值合并上服务端
+    } else {
+      r = await api('/api/prefs', { retries: 1, timeoutMs: 10000 });
+      // 服务端还没有资料（新部署/数据重置）：本机旧值迁上去，
+      // 不能被服务端的空值覆盖掉。
+      if (!r.revision && prefsMeaningful(localDoc)) r = await migrate();
+    }
+    adoptPrefs(r.prefs, r.revision);
+    // 上次没推成功 / 拉取前刚改的分区以本机为准，其余以服务端为准。
+    for (const sec of dirty) adoptPrefsSection(sec, localDoc[sec]);
+    if (dirty.length) wxCache();
+    safeStore.set('sakura-prefs-migrated', '1');
+    prefsLoaded = true;
+    renderPrefsUi();
+    if (changedSections().length) schedulePrefsSync();
+    else setDirtySections([]);
+  } catch (e) {
+    // 拉不到先用本机缓存；迁移/dirty 标记都不动，回前台/联网再试。
+  } finally { prefsLoading = false; }
+}
+// 回到前台时看一眼别的设备有没有改过（有未推改动则先推自己的）。
+async function refreshPrefs() {
+  if (!appBooted) return;
+  if (!prefsLoaded) { loadPrefs(); return; }
+  if (prefsSyncing) return;
+  if (changedSections().length) { schedulePrefsSync(); return; }
+  if (Date.now() - prefsRefreshAt < 10000) return;
+  prefsRefreshAt = Date.now();
+  try {
+    const r = await api('/api/prefs', { retries: 1, timeoutMs: 8000 });
+    if (r.revision !== prefsRevision && !changedSections().length) {
+      adoptPrefs(r.prefs, r.revision); renderPrefsUi();
+    }
+  } catch {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshPrefs();
+});
+window.addEventListener('focus', refreshPrefs);
+window.addEventListener('online', refreshPrefs);
 const wxProfile = id => wxData.profiles[id] || {};
 function wxSetProfile(id, patch) {
   wxData.profiles[id] = { ...wxProfile(id), ...patch }; wxSave();
@@ -166,7 +322,7 @@ function openChatMenu() {
   document.querySelectorAll('[data-status]').forEach(b => b.onclick = () => {
     if (b.dataset.status) statusOverrides[view] = b.dataset.status;
     else delete statusOverrides[view];
-    safeStore.set('sakura-status', JSON.stringify(statusOverrides));
+    wxSave();
     renderMainStatus(); renderSide(); openChatMenu();
   });
   $('menu-poke').onclick = () => pokeSister();
@@ -424,7 +580,8 @@ async function boot() {
   accounts = Object.fromEntries(state.accounts.map(a => [a.id, a]));
   if (state.notify) notifyState = state.notify;
   showApp(); renderRail(); selectView(view);
-  applySkin(); refreshMomentsNotify(); checkBirthdayReminders();
+  applySkin(); refreshMomentsNotify();
+  loadPrefs().finally(() => checkBirthdayReminders());
   if (preservedDraft) {
     const { view: dv, text } = preservedDraft; preservedDraft = null;
     safeStore.set(draftKey(dv), text);
@@ -448,34 +605,66 @@ function chatBadge(id) {
   const count = (unread[id] || 0) + (approvalCounts[id] || 0);
   return badgeHtml(count, mutedChats.has(id));
 }
+// Summed single-chat badge for the collapsed 成员 entry: a number while
+// any sister with unread is unmuted, a muted dot when only muted chats
+// have unread (same rule chatBadge applies per sister).
+function membersBadge() {
+  let total = 0, loud = 0;
+  for (const s of SISTERS) {
+    const n = (unread[s.id] || 0) + (approvalCounts[s.id] || 0);
+    total += n;
+    if (n && !mutedChats.has(s.id)) loud += n;
+  }
+  return badgeHtml(total, total > 0 && loud === 0);
+}
+function currentMember() {
+  if (sister(view)) lastSingleView = view;
+  return sister(lastSingleView) || SISTERS[0];
+}
 function renderRail() {
-  $('rail-sisters').innerHTML = SakuraChat.sortChats(SISTERS, pinnedChats).map(s => {
-    const st = presenceFor(s.id);
-    const dot = chatBadge(s.id) ||
-      `<span class="presence-dot presence-${st.key}" title="${st.label}"></span>`;
-    const marks = (pinnedChats.has(s.id) ? '📌' : '') + (mutedChats.has(s.id) ? '🔕' : '');
-    return `<button class="rail-btn ${view === s.id ? 'active' : ''}" data-sister="${s.id}" title="${s.name} · ${st.label}">
-      ${avatarHtml(s, dot)}<span class="rail-label">${marks}${s.name}</span></button>`;
-  }).join('');
-  document.querySelectorAll('[data-sister]').forEach(b => b.onclick = () => selectView(b.dataset.sister));
+  const cur = currentMember();
+  const rm = $('rail-members');
+  if (rm) {
+    rm.classList.toggle('active', view !== 'group');
+    rm.title = `成员单聊 · 当前 ${cur.name}`;
+    $('rail-members-av').innerHTML = avatarHtml(cur, membersBadge());
+  }
   $('rail-group').classList.toggle('active', view === 'group');
   const gb = $('rail-group-badge'); if (gb) gb.innerHTML = chatBadge('group');
+  renderMembersSheet();
   renderTabbar();
 }
 
-// Mobile bottom tab bar mirrors the rail (same badges / active state).
-function renderTabbar() {
-  const el = $('tab-sisters');
+// 成员 picker sheet (shared by rail popover + mobile sheet): one row per
+// sister, tap = enter her single chat. Pin/mute marks, presence and
+// per-sister unread badges carry over from the old per-sister tabs.
+function renderMembersSheet() {
+  const el = $('members-list');
   if (!el) return;
   el.innerHTML = SakuraChat.sortChats(SISTERS, pinnedChats).map(s => {
     const st = presenceFor(s.id);
     const dot = chatBadge(s.id) ||
       `<span class="presence-dot presence-${st.key}" title="${st.label}"></span>`;
     const marks = (pinnedChats.has(s.id) ? '📌' : '') + (mutedChats.has(s.id) ? '🔕' : '');
-    return `<button class="tab-btn ${view === s.id ? 'active' : ''}" data-tab-sister="${s.id}" title="${s.name} · ${st.label}">
-      <span class="tab-av-wrap">${avatarHtml(s, dot)}</span><span class="tab-label">${marks}${s.name}</span></button>`;
+    return `<button class="more-item member-item ${view === s.id ? 'active' : ''}" data-member="${s.id}" title="跟${s.name}单聊">
+      ${avatarHtml(s, dot)}
+      <span class="member-meta"><span class="member-name">${marks}${escapeHtml(s.name)}</span><span class="member-sub">${st.label}</span></span>
+      ${view === s.id ? '<span class="member-cur">当前</span>' : ''}</button>`;
   }).join('');
-  el.querySelectorAll('[data-tab-sister]').forEach(b => b.onclick = () => { closeOverlays(); selectView(b.dataset.tabSister); });
+  el.querySelectorAll('[data-member]').forEach(b =>
+    b.onclick = () => { closeOverlays(); selectView(b.dataset.member); });
+}
+
+// Mobile bottom tab bar mirrors the rail: 成员 / 群聊 / 通讯录 / 更多
+// (same badges / active state; 通讯录 + 更多 are static buttons).
+function renderTabbar() {
+  const cur = currentMember();
+  const tm = $('tab-members');
+  if (tm) {
+    tm.classList.toggle('active', view !== 'group');
+    tm.title = `成员单聊 · 当前 ${cur.name}`;
+    $('tab-members-av').innerHTML = avatarHtml(cur, membersBadge());
+  }
   $('tab-group').classList.toggle('active', view === 'group');
   $('tab-group-badge').innerHTML = chatBadge('group');
 }
@@ -484,6 +673,7 @@ let overlayHistoryPushed = false, suppressPopClose = false, pendingHistoryConsum
 function anyOverlayOpen() {
   return document.body.classList.contains('drawer-open') ||
     document.body.classList.contains('more-open') ||
+    document.body.classList.contains('members-open') ||
     !$('modal-mask')?.classList.contains('hidden') ||
     !$('lightbox')?.classList.contains('hidden');
 }
@@ -495,9 +685,11 @@ function noteOverlayOpened() {
   try { history.pushState({ yingliOverlay: 1 }, ''); overlayHistoryPushed = true; } catch {}
 }
 function closeOverlays() {
-  document.body.classList.remove('drawer-open', 'more-open');
+  document.body.classList.remove('drawer-open', 'more-open', 'members-open');
   $('tab-more')?.setAttribute('aria-expanded', 'false');
   $('rail-more')?.setAttribute('aria-expanded', 'false');
+  $('tab-members')?.setAttribute('aria-expanded', 'false');
+  $('rail-members')?.setAttribute('aria-expanded', 'false');
   $('drawer-btn')?.setAttribute('aria-expanded', 'false');
 }
 // Close drawer + more sheet + modal + lightbox and clear every scrim.
@@ -2204,21 +2396,45 @@ $('rail-group').onclick = () => selectView('group');
 // ---- mobile navigation: drawer (session list) + bottom tabs + more sheet ----
 $('drawer-btn').onclick = () => {
   const open = document.body.classList.toggle('drawer-open');
-  document.body.classList.remove('more-open');
+  document.body.classList.remove('more-open', 'members-open');
   $('drawer-btn').setAttribute('aria-expanded', String(open));
+  $('tab-more')?.setAttribute('aria-expanded', 'false');
+  $('rail-more')?.setAttribute('aria-expanded', 'false');
+  $('tab-members')?.setAttribute('aria-expanded', 'false');
+  $('rail-members')?.setAttribute('aria-expanded', 'false');
   if (open) noteOverlayOpened(); else closeAllOverlays();
 };
 $('tab-group').onclick = () => { closeOverlays(); selectView('group'); };
+// 成员 picker toggle, shared by tab bar + rail; mutually exclusive with
+// the drawer and the more sheet, same history handling as 更多.
+function toggleMembersSheet() {
+  const open = document.body.classList.toggle('members-open');
+  document.body.classList.remove('drawer-open', 'more-open');
+  $('tab-members')?.setAttribute('aria-expanded', String(open));
+  $('rail-members')?.setAttribute('aria-expanded', String(open));
+  $('tab-more')?.setAttribute('aria-expanded', 'false');
+  $('rail-more')?.setAttribute('aria-expanded', 'false');
+  $('drawer-btn')?.setAttribute('aria-expanded', 'false');
+  if (open) { renderMembersSheet(); noteOverlayOpened(); } else closeAllOverlays();
+}
+$('tab-members').onclick = toggleMembersSheet;
+$('rail-members')?.addEventListener('click', toggleMembersSheet);
 $('tab-more').onclick = () => {
   const open = document.body.classList.toggle('more-open');
-  document.body.classList.remove('drawer-open');
+  document.body.classList.remove('drawer-open', 'members-open');
   $('tab-more').setAttribute('aria-expanded', String(open));
+  $('rail-more')?.setAttribute('aria-expanded', String(open));
+  $('tab-members')?.setAttribute('aria-expanded', 'false');
+  $('rail-members')?.setAttribute('aria-expanded', 'false');
   if (open) noteOverlayOpened(); else closeAllOverlays();
 };
 $('rail-more')?.addEventListener('click', () => {
   const open = document.body.classList.toggle('more-open');
-  document.body.classList.remove('drawer-open');
+  document.body.classList.remove('drawer-open', 'members-open');
   $('rail-more').setAttribute('aria-expanded', String(open));
+  $('tab-more')?.setAttribute('aria-expanded', String(open));
+  $('tab-members')?.setAttribute('aria-expanded', 'false');
+  $('rail-members')?.setAttribute('aria-expanded', 'false');
   if (open) noteOverlayOpened(); else closeAllOverlays();
 });
 $('scrim').onclick = () => closeAllOverlays();
@@ -3520,7 +3736,7 @@ function openVoteCast(card) {
   const key = card.question + '|' + (card.options || []).join('|');
   const tally = wxData.votes[key] || { counts: {}, mine: '' };
   openModal(`<h2>🗳 ${escapeHtml(card.question)}</h2>
-    <div class="sub">点选项投票（本机计票），结果会发到聊天里让姐妹们看。</div>
+    <div class="sub">点选项投票（计票跨设备同步），结果会发到聊天里让姐妹们看。</div>
     <div class="menu-list">${(card.options || []).map(o =>
       `<button class="btn menu-item" data-vote="${escapeHtml(o)}">${escapeHtml(o)}
        <span class="meta">${tally.counts[o] || 0} 票${tally.mine === o ? ' · 你投的' : ''}</span></button>`).join('')}
@@ -3545,7 +3761,7 @@ function applyChatBg() {
 function openChatBg() {
   const cur = wxData.chatBg[view] || '';
   openModal(`<h2>🖼 设置当前聊天背景</h2>
-    <div class="sub">只影响这个聊天（本机保存），手机和网页一样。</div>
+    <div class="sub">只影响这个聊天，手机和网页跨设备同步。</div>
     <div class="bg-grid">${SakuraChat.CHAT_BGS.map(b =>
       `<button class="bg-cell ${b.key === cur ? 'on' : ''}" data-bg="${b.key}"
         style="background:${b.css || 'var(--glass)'}"><span>${b.label}</span></button>`).join('')}
@@ -3647,7 +3863,7 @@ function openProfileEdit(id) {
       await api('/api/moments/profiles/' + encodeURIComponent(id),
         { method: 'PUT', body: JSON.stringify({ signature }) });
       toast('资料保存好啦 🌸');
-    } catch (e) { toast('本地已保存，朋友圈签名同步失败：' + friendlyError(e)); }
+    } catch (e) { toast('资料已保存，朋友圈签名同步失败：' + friendlyError(e)); }
     openProfile(id);
   };
 }

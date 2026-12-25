@@ -163,13 +163,17 @@ const parity = [
   ['rail-theme', 'data-more="rail-theme"'],
   ['rail-settings', 'data-more="rail-settings"'],
   ['rail-group', 'id="tab-group"'],
+  ['rail-members', 'id="tab-members"'],
+  ['rail-contacts', 'id="tab-contacts"'],
+  ['rail-more', 'id="tab-more"'],
   ['prompt-btn', 'id="more-prompts"'],
 ];
 for (const [desktop, mobile] of parity) {
   assert(html.includes(`id="${desktop}"`), 'desktop entry ' + desktop);
   assert(html.includes(mobile), 'mobile counterpart for ' + desktop + ': ' + mobile);
 }
-has(html, 'id="tab-sisters"', 'mobile sister tabs');
+has(html, 'id="members-sheet"', 'members picker sheet (sisters collapsed)');
+assert(!html.includes('id="tab-sisters"'), 'no per-sister mobile tabs');
 // 老公拍板顶部简洁：搜索/导出收进聊天菜单，顶部不再放按钮
 assert(!html.includes('id="head-search"') && !html.includes('id="head-export"'),
   'head slim: search/export in chat menu');

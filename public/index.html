@@ -98,14 +98,19 @@ try {
         <circle cx="32" cy="34" r="4.5" fill="#fff"/>
       </svg>
     </div>
-    <div id="rail-sisters"></div>
+    <!-- slim nav (rail + mobile tab bar share it): 成员 / 群聊 / 通讯录 / 更多.
+         Five sisters collapse into the 成员 picker sheet; everything else
+         (朋友圈 included) lives in 更多, head ❀ still opens moments. -->
+    <button class="rail-btn" id="rail-members" title="成员单聊" aria-haspopup="true" aria-expanded="false">
+      <span class="rail-members-av" id="rail-members-av"><span class="rail-icon">🌸</span></span><span class="rail-label">成员</span>
+    </button>
     <button class="rail-btn" id="rail-group" title="Sakura群聊">
       <span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" onerror="this.remove()"><span id="rail-group-badge"></span></span><span class="rail-label">群聊</span>
     </button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="rail-contacts" title="通讯录"><span class="rail-icon">👥</span><span class="rail-label">通讯录</span></button>
-    <button class="rail-btn" id="rail-moments" title="朋友圈"><span class="rail-icon rail-icon-dot">❀<span class="wx-dot hidden" id="rail-moments-dot"></span></span><span class="rail-label">朋友圈</span></button>
     <button class="rail-btn" id="rail-more" title="更多功能" aria-haspopup="true" aria-expanded="false"><span class="rail-icon">···</span><span class="rail-label">更多</span></button>
+    <button class="rail-btn rail-hidden" id="rail-moments" aria-hidden="true" tabindex="-1" title="朋友圈"><span class="rail-icon rail-icon-dot">❀<span class="wx-dot hidden" id="rail-moments-dot"></span></span><span class="rail-label">朋友圈</span></button>
     <button class="rail-btn rail-hidden" id="rail-search" aria-hidden="true" tabindex="-1" title="全文搜索"><span class="rail-icon">⌕</span><span class="rail-label">搜索</span></button>
     <button class="rail-btn rail-hidden" id="rail-status" aria-hidden="true" tabindex="-1" title="姐妹状态与用量"><span class="rail-icon">❀</span><span class="rail-label">状态</span></button>
     <button class="rail-btn rail-hidden" id="rail-favorites" aria-hidden="true" tabindex="-1" title="收藏消息"><span class="rail-icon">☆</span><span class="rail-label">收藏</span></button>
@@ -198,7 +203,12 @@ try {
 <!-- mobile only: drawer scrim, bottom tab bar, more sheet -->
 <div id="scrim" class="scrim"></div>
 <nav id="tabbar" class="tabbar" aria-label="主导航">
-  <div id="tab-sisters" class="tab-sisters"></div>
+  <!-- 4 core tabs only (was 8: 5 sisters + 群聊 + 通讯录 + 更多, too
+       crowded on narrow phones): 成员 opens the picker sheet below. -->
+  <button class="tab-btn" id="tab-members" title="成员单聊" aria-haspopup="true" aria-expanded="false">
+    <span class="tab-av-wrap" id="tab-members-av"><span class="tab-more-icon">🌸</span></span>
+    <span class="tab-label">成员</span>
+  </button>
   <button class="tab-btn" id="tab-group" title="Sakura群聊">
     <span class="tab-av-wrap"><span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" onerror="this.remove()"></span><span id="tab-group-badge"></span></span>
     <span class="tab-label">群聊</span>
@@ -212,6 +222,10 @@ try {
     <span class="tab-label">更多</span>
   </button>
 </nav>
+<div id="members-sheet" class="members-sheet glass" role="menu" aria-label="成员单聊">
+  <div class="more-group">成员 · 单聊</div>
+  <div id="members-list"></div>
+</div>
 <div id="more-sheet" class="more-sheet glass" role="menu" aria-label="更多功能">
   <div class="more-group">常用</div>
   <button class="more-item" data-more="rail-moments"><span class="more-icon">❀</span>朋友圈<span class="wx-dot more-dot hidden" id="more-moments-dot"></span></button>

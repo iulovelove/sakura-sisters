@@ -10,15 +10,15 @@ const app = read('public/app.js');
 // Closed scrim/sheet/sidebar must be visibility:hidden — iOS Safari
 // applies backdrop-filter blur even at opacity:0.
 assert(/\.scrim\{[^}]*visibility:hidden/.test(css), 'closed scrim visibility hidden');
-assert(/body\.drawer-open \.scrim,body\.more-open \.scrim\{[^}]*visibility:visible/.test(css),
+assert(/body\.drawer-open \.scrim,body\.more-open \.scrim,body\.members-open \.scrim\{[^}]*visibility:visible/.test(css),
   'open scrim visible');
-assert(/\.more-sheet\{[^}]*visibility:hidden/.test(css), 'closed more-sheet hidden');
-assert(/body\.more-open \.more-sheet\{[^}]*visibility:visible/.test(css), 'open more-sheet visible');
+assert(/\.more-sheet,\.members-sheet\{[^}]*visibility:hidden/.test(css), 'closed sheets hidden');
+assert(/body\.more-open \.more-sheet,body\.members-open \.members-sheet\{[^}]*visibility:visible/.test(css), 'open sheet visible');
 assert(/\.sidebar\{[^}]*visibility:hidden/.test(css), 'closed drawer hidden');
 assert(/body\.drawer-open \.sidebar\{[^}]*visibility:visible/.test(css), 'open drawer visible');
 // Stacking: scrim above tab bar (55), sheet/drawer above scrim.
 const z = sel => Number(new RegExp(sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\{[^}]*z-index:(\\d+)').exec(css)[1]);
-assert(z('.tabbar') < z('.scrim') && z('.scrim') < z('.more-sheet') && z('.scrim') < z('.sidebar'),
+assert(z('.tabbar') < z('.scrim') && z('.scrim') < z('.more-sheet,.members-sheet') && z('.scrim') < z('.sidebar'),
   'tabbar < scrim < sheet/drawer');
 
 // Opening a conversation clears every overlay/scrim.

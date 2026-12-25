@@ -169,12 +169,12 @@ html.dark .login-card h1{background:linear-gradient(120deg,#c7d2fe,#a5b4fc 40%,#
   margin-bottom:12px;
 }
 .rail-logo .logo{width:38px;height:38px}
-#rail-sisters{display:flex;flex-direction:column;gap:7px}
+.rail-members-av{display:inline-flex}
 .rail-btn{
   display:flex;flex-direction:column;align-items:center;gap:5px;
   padding:7px 4px;border-radius:19px;width:66px;position:relative;flex:none;
 }
-#rail-sisters .avatar{width:44px;height:44px}
+#rail-members .avatar{width:44px;height:44px}
 .rail-btn:hover{background:var(--accent-soft);transform:translateY(-1px)}
 .rail-btn.active{background:var(--glass-strong);box-shadow:var(--shadow-sm)}
 .rail-btn.active .avatar{box-shadow:0 0 0 2.5px var(--glass-strong),0 0 0 5px var(--accent),0 8px 18px rgba(51,65,110,.25)}
@@ -552,7 +552,7 @@ html.dark .composer{box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255
    Desktop: these elements are hidden and layout is untouched.
    <=900px: sidebar becomes a slide-over drawer.
    <=768px: rail is replaced by a bottom tab bar, chat is full-width. */
-.drawer-btn,.tabbar,.more-sheet,.scrim{display:none}
+.drawer-btn,.tabbar,.more-sheet,.members-sheet,.scrim{display:none}
 :root{--tabbar-h:calc(62px + env(safe-area-inset-bottom,0px))}
 
 @media(max-width:900px){
@@ -588,7 +588,7 @@ html.dark .composer{box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255
     opacity:0;visibility:hidden;pointer-events:none;
     transition:opacity .28s ease,visibility 0s linear .28s;
   }
-  body.drawer-open .scrim,body.more-open .scrim{opacity:1;visibility:visible;pointer-events:auto;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);transition:opacity .28s ease}
+  body.drawer-open .scrim,body.more-open .scrim,body.members-open .scrim{opacity:1;visibility:visible;pointer-events:auto;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);transition:opacity .28s ease}
   .session-item{min-height:48px;display:flex;align-items:center}
   .new-chat{min-height:48px}
 }
@@ -666,7 +666,6 @@ html.dark .composer{box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255
     transition:transform .25s ease;
   }
   body.kb-open .tabbar{transform:translateY(110%)}
-  .tab-sisters{display:contents}
   .tab-btn{
     flex:1 1 0;min-width:0;min-height:52px;border-radius:16px;position:relative;padding:0 1px;
     display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
@@ -679,7 +678,7 @@ html.dark .composer{box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255
   .tab-btn.active .avatar{box-shadow:0 0 0 2px var(--glass-strong),0 0 0 4px var(--accent)}
   .tab-btn .badge{right:-9px;top:-6px;min-width:17px;height:17px;font-size:10px;border-width:2px}
   .tab-btn .dot{right:-2px;top:-2px;width:10px;height:10px}
-  .tab-label{font-size:11px;line-height:1.2;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+  .tab-label{font-size:12px;line-height:1.2;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
   .tab-more-icon{
     width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;
     font-size:17px;font-weight:800;letter-spacing:1px;color:var(--muted);
@@ -687,8 +686,8 @@ html.dark .composer{box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255
   }
   .tab-btn.active .tab-more-icon{color:var(--accent)}
 
-  /* more sheet */
-  .more-sheet{
+  /* more / members sheets */
+  .more-sheet,.members-sheet{
     display:flex;flex-direction:column;position:fixed;z-index:59;
     left:10px;right:10px;bottom:calc(var(--tabbar-h) + 8px);
     border-radius:24px;padding:8px;background:var(--glass-strong);
@@ -697,7 +696,7 @@ html.dark .composer{box-shadow:0 16px 44px rgba(0,0,0,.5),inset 0 1px 0 rgba(255
     backdrop-filter:none;-webkit-backdrop-filter:none;
     transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .22s ease,visibility 0s linear .28s;
   }
-  body.more-open .more-sheet{transform:none;opacity:1;visibility:visible;pointer-events:auto;backdrop-filter:blur(22px) saturate(1.5);-webkit-backdrop-filter:blur(22px) saturate(1.5);transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .22s ease}
+  body.more-open .more-sheet,body.members-open .members-sheet{transform:none;opacity:1;visibility:visible;pointer-events:auto;backdrop-filter:blur(22px) saturate(1.5);-webkit-backdrop-filter:blur(22px) saturate(1.5);transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .22s ease}
   .more-item{
     display:flex;align-items:center;gap:13px;min-height:54px;text-align:left;
     padding:10px 14px;border-radius:16px;font-size:15px;font-weight:600;
@@ -949,7 +948,7 @@ html.dark .login-help{color:#9aa8bd}
   .composer-wrap{padding-left:calc(10px + var(--safe-l));padding-right:calc(10px + var(--safe-r))}
   .messages{padding-left:calc(12px + var(--safe-l));padding-right:calc(12px + var(--safe-r))}
   .tabbar{padding-left:calc(6px + var(--safe-l));padding-right:calc(6px + var(--safe-r))}
-  .more-sheet{left:calc(10px + var(--safe-l));right:calc(10px + var(--safe-r))}
+  .more-sheet,.members-sheet{left:calc(10px + var(--safe-l));right:calc(10px + var(--safe-r))}
   .modal{padding-left:calc(18px + var(--safe-l));padding-right:calc(18px + var(--safe-r))}
   .composer-icon{width:44px;height:44px}
   .head-icon-btn{width:44px;height:44px}
@@ -1008,18 +1007,21 @@ html.dark .login-help{color:#9aa8bd}
 .moment-comment-input{flex:1;min-width:0;min-height:44px}
 .moment-comment-send{min-height:44px}
 
-/* narrow phones: seven tab entries (5 sisters + group + more) keep a
-   >=44px hit area; shrink the avatar/label, not the button */
-@media(max-width:380px){
-  .tab-btn .avatar,.tab-more-icon{width:28px;height:28px}
-  .tab-label{font-size:10.5px}
-}
+/* narrow phones: 4 core tabs （成员/群聊/通讯录/更多） stay >=44px hit
+   areas with full-size avatar/label even at 320px — no shrink needed */
 
-/* ---- UI slimming: rail keeps members/group/moments/more only ---- */
+/* ---- UI slimming: rail + tab bar keep 成员/群聊/通讯录/更多 only ---- */
 .rail-hidden{display:none!important}
 .more-group{padding:12px 14px 4px;font-size:12px;font-weight:800;letter-spacing:.18em;color:var(--muted)}
+.member-item{width:100%}
+.member-item .avatar{width:40px;height:40px;font-size:14px;flex:none}
+.member-item.active{background:var(--accent-soft)}
+.member-meta{display:flex;flex-direction:column;gap:1px;min-width:0}
+.member-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.member-sub{font-size:12px;font-weight:500;color:var(--muted)}
+.member-cur{margin-left:auto;flex:none;font-size:11px;font-weight:800;color:var(--accent);background:var(--glass-strong);border:1px solid var(--glass-border);border-radius:99px;padding:3px 9px}
 @media(min-width:769px){
-  .more-sheet{
+  .more-sheet,.members-sheet{
     display:flex;flex-direction:column;position:fixed;z-index:59;
     left:96px;bottom:22px;width:264px;border-radius:24px;padding:8px;
     background:var(--glass-strong);border:1px solid var(--glass-border);
@@ -1027,12 +1029,13 @@ html.dark .login-help{color:#9aa8bd}
     transform:translateX(-14px);opacity:0;visibility:hidden;pointer-events:none;
     transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .22s ease,visibility 0s linear .28s;
   }
-  body.more-open .more-sheet{transform:none;opacity:1;visibility:visible;pointer-events:auto;backdrop-filter:blur(22px) saturate(1.5);-webkit-backdrop-filter:blur(22px) saturate(1.5);transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .22s ease}
+  body.more-open .more-sheet,body.members-open .members-sheet{transform:none;opacity:1;visibility:visible;pointer-events:auto;backdrop-filter:blur(22px) saturate(1.5);-webkit-backdrop-filter:blur(22px) saturate(1.5);transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .22s ease}
+  #members-sheet{top:92px;bottom:auto;max-height:calc(100dvh - 114px)}
   .more-item{display:flex;align-items:center;gap:13px;min-height:50px;text-align:left;padding:8px 14px;border-radius:16px;font-size:15px;font-weight:600}
   .more-item:hover{background:var(--accent-soft)}
   .more-icon{width:38px;height:38px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:17px;background:var(--accent-soft);color:var(--accent)}
   .scrim{display:block;position:fixed;inset:0;z-index:58;background:rgba(18,24,44,.22);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .28s ease,visibility 0s linear .28s}
-  body.more-open .scrim{opacity:1;visibility:visible;pointer-events:auto}
+  body.more-open .scrim,body.members-open .scrim{opacity:1;visibility:visible;pointer-events:auto}
 }
 
 /* ---- moments redesign per mockup: sakura cover, glass cards ---- */

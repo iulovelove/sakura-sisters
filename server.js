@@ -22,6 +22,7 @@ const { TaskStore } = require('./lib/tasks');
 const { DispatchProgressStore } = require('./lib/dispatch-progress');
 const { ExtrasStore } = require('./lib/extras');
 const { MomentsStore } = require('./lib/moments');
+const { PrefsStore } = require('./lib/prefs');
 const { createAutoMoments } = require('./lib/automoments');
 const searchLib = require('./lib/search');
 const providers = require('./lib/providers');
@@ -631,6 +632,7 @@ function publicError(e) {
   return sakuraLib.friendlyError(e, '暂时没成功，稍后再试一次');
 }
 const moments = new MomentsStore(DATA_DIR);
+const prefsStore = new PrefsStore(DATA_DIR); // 跨设备同步资料（状态/挂件/生日/公告…）
 // Last good history payload per sister+session: served (marked
 // degraded) when upstream history fails, instead of a 502 toast.
 const lastGoodHistory = new Map();
@@ -2152,6 +2154,16 @@ const server = http.createServer(async (req, res) => {
           else console.log('[harvest] cancelled by client, server work aborted');
         } finally { stop(); }
         return res.end();
+      }
+      // ---- 跨设备同步资料：状态/挂件/生日/群昵称/公告/纪念日/
+      // 表情收藏/皮肤/背景（以前存本机 localStorage）。登录门禁同 /api/。
+      if (p === '/api/prefs' && req.method === 'GET')
+        return json(res, 200, prefsStore.get());
+      if (p === '/api/prefs' && req.method === 'PUT')
+        return json(res, 200, prefsStore.update(await readJson(req, 256 << 10)));
+      if (p === '/api/prefs/migrate' && req.method === 'POST') {
+        const body = await readJson(req, 256 << 10);
+        return json(res, 200, prefsStore.migrate(body.deviceId, body.prefs));
       }
       // ---- 轻量任务卡 (login-gated like everything under /api/) ----
       if (p === '/api/tasks' && req.method === 'GET')

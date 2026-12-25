@@ -1,6 +1,8 @@
 // UI slimming + moments mockup redesign regression （墨璃）
-// Rail keeps only members/group/moments/more visible; secondary features
-// live in the grouped more sheet (desktop popover + mobile sheet).
+// Rail + mobile tab bar keep only 成员/群聊/通讯录/更多 visible (tab bar
+// was 8 entries: 5 sisters + 群聊 + 通讯录 + 更多, too crowded narrow);
+// the five sisters collapse into the 成员 picker sheet, everything else
+// （朋友圈 included) lives in the grouped more sheet.
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
@@ -9,14 +11,15 @@ const html = fs.readFileSync(path.join(root, 'public/index.html'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'public/style.css'), 'utf8');
 const app = fs.readFileSync(path.join(root, 'public/app.js'), 'utf8');
 
-// visible rail entries: group, moments, more (sisters render into #rail-sisters)
-for (const id of ['rail-group', 'rail-moments', 'rail-more']) {
+// visible rail entries: members, group, contacts, more
+for (const id of ['rail-members', 'rail-group', 'rail-contacts', 'rail-more']) {
   assert(html.includes(`id="${id}"`), `rail keeps ${id}`);
   assert(!html.includes(`rail-hidden" id="${id}"`), `${id} stays visible`);
 }
 // secondary rail buttons hidden but present for handler reuse
-for (const id of ['rail-search', 'rail-status', 'rail-favorites', 'rail-scheduled',
-  'rail-broadcast', 'rail-shared', 'rail-tts', 'rail-theme', 'rail-settings']) {
+for (const id of ['rail-moments', 'rail-search', 'rail-status', 'rail-favorites',
+  'rail-scheduled', 'rail-broadcast', 'rail-shared', 'rail-tts', 'rail-theme',
+  'rail-settings']) {
   assert(html.includes(`rail-hidden" id="${id}"`), `${id} hidden from rail`);
 }
 assert(/\.rail-hidden\{display:none!important\}/.test(css), 'rail-hidden css');
@@ -33,8 +36,44 @@ for (const id of ['more-favorites', 'more-scheduled', 'more-prompts']) {
   assert(html.includes(`id="${id}"`), `more reaches ${id}`);
 }
 // desktop popover + mobile sheet share the same more-sheet
-assert(/@media\(min-width:769px\)\{[\s\S]*?\.more-sheet\{/.test(css), 'desktop more popover');
+assert(/@media\(min-width:769px\)\{[\s\S]*?\.more-sheet,\.members-sheet\{/.test(css), 'desktop more/members popover');
 assert(app.includes("$('rail-more')?.addEventListener('click'"), 'rail-more toggles sheet');
+
+// mobile tab bar: exactly 4 core tabs, in order, contacts retained;
+// no per-sister tabs anywhere (rail or tab bar)
+const tabbar = html.slice(html.indexOf('id="tabbar"'), html.indexOf('id="members-sheet"'));
+assert.deepStrictEqual(
+  [...tabbar.matchAll(/class="tab-btn" id="(tab-[a-z]+)"/g)].map(m => m[1]),
+  ['tab-members', 'tab-group', 'tab-contacts', 'tab-more'], 'tab bar 4 core tabs');
+assert(!html.includes('tab-sisters') && !html.includes('rail-sisters'),
+  'per-sister nav containers gone');
+assert(!app.includes('data-tab-sister') && !app.includes('data-sister='),
+  'per-sister nav buttons gone');
+// 成员 picker sheet: shared by rail + tab bar, rows enter single chats,
+// summed badge + current-member avatar on the collapsed entry
+assert(html.includes('id="members-sheet"') && html.includes('id="members-list"'),
+  'members sheet present');
+assert(app.includes('function renderMembersSheet()') &&
+  app.includes('data-member="${s.id}"') &&
+  app.includes('selectView(b.dataset.member)'), 'member rows enter single chat');
+assert(app.includes("$('tab-members').onclick = toggleMembersSheet") &&
+  app.includes("$('rail-members')?.addEventListener('click', toggleMembersSheet)"),
+  'members toggle wired both ends');
+assert(app.includes('function membersBadge()') &&
+  app.includes("$('rail-members-av').innerHTML = avatarHtml(cur, membersBadge())") &&
+  app.includes("$('tab-members-av').innerHTML = avatarHtml(cur, membersBadge())"),
+  'collapsed members entry shows avatar + summed badge');
+// sheets mutually exclusive + centrally closed (scrim/Esc/back via closeAllOverlays)
+assert(app.includes("classList.contains('members-open')"), 'members sheet is an overlay');
+assert(app.includes("remove('drawer-open', 'more-open', 'members-open')"),
+  'closeOverlays closes members sheet');
+assert(/body\.members-open \.members-sheet\{[^}]*visibility:visible/.test(css),
+  'open members sheet visible');
+assert(/\.more-sheet,\.members-sheet\{[^}]*visibility:hidden/.test(css),
+  'closed sheets hidden');
+// moments function not lost: more sheet + head entry remain
+assert(html.includes('data-more="rail-moments"') && html.includes('id="head-moments"'),
+  'moments reachable via more + head');
 
 // moments WeChat-style structure: cover + overlapping avatar/name,
 // no big cards, left avatar right content, blue name, two-dot ops
