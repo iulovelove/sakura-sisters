@@ -19,7 +19,7 @@ try {
   assert.strictEqual(reopened.listNotes().length, 1);
   assert.strictEqual(reopened.listSkills().length, 1);
 
-  // context prefix: skill once per session, notes every time
+  // context prefix: hidden context once per session (skill + notes), never per message
   const sent = new Set();
   let ctx = buildContextPrefix({ sisterId: 'takagi', skills: reopened.listSkills(),
     notes: reopened.listNotes(), sentSkillKeys: sent, sessionKey: 's1' });
@@ -29,7 +29,7 @@ try {
   ctx = buildContextPrefix({ sisterId: 'takagi', skills: reopened.listSkills(),
     notes: reopened.listNotes(), sentSkillKeys: sent, sessionKey: 's1' });
   assert(!ctx.prefix.includes('[共享技能'), 'skill re-injected in same session');
-  assert(ctx.prefix.includes('[共享知识'));
+  assert(!ctx.prefix.includes('[共享知识'), 'note re-injected in same session');
   ctx = buildContextPrefix({ sisterId: 'moli', skills: reopened.listSkills(), notes: [], sentSkillKeys: sent, sessionKey: 's1' });
   assert.strictEqual(ctx.prefix, '', 'skill leaked to disabled sister');
 

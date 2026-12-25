@@ -11,15 +11,20 @@ const chatCache = SistersCache.createCache(window.localStorage);
 let view = chatCache.getView() || 'takagi'; // sister id or 'group'
 let currentSession = { ...chatCache.getCurrent() }; // sisterId -> sessionId
 let sessionsCache = {};
+let showArchived = false;
 for (const s of SISTERS) {
   const cached = chatCache.getSessions(s.id);
   if (cached) sessionsCache[s.id] = cached;
 }
 let renderSeq = 0; // guards async renders against fast view switching
+let renderedKey = null; // view/session currently painted in #messages (incremental sync)
+let followBottom = true; // pinned to bottom; user scrolling up unpins
+let followRaf = 0;
 let busy = false;
 let sharedData = { notes: [], skills: [] };
-let attachedNoteIds = new Set(JSON.parse(localStorage.getItem('sisters-attached-notes') || '[]'));
-let sentSkillKeys = new Set(JSON.parse(localStorage.getItem('sisters-sent-skills') || '[]'));
+function loadStoredSet(key){try{const v=JSON.parse(localStorage.getItem(key)||'[]');return new Set(Array.isArray(v)?v.filter(x=>typeof x==='string'):[])}catch{return new Set()}}
+let attachedNoteIds = loadStoredSet('sisters-attached-notes');
+let sentSkillKeys = loadStoredSet('sisters-sent-skills');
 let pendingAttachments = []; // {localId,id,name,mime,size,kind,url,progress,error}
 // Send is enabled with text OR any ready attachment (image-only counts);
 // disabled while busy or while an attachment is still uploading.
@@ -44,7 +49,9 @@ let lastGroupReplies = {};
 let ttsOn = localStorage.getItem('sisters-tts') === '1';
 let groupMode = localStorage.getItem('sisters-group-mode') ||
   (localStorage.getItem('sisters-relay') === '1' ? 'relay' : 'parallel');
+if (!['parallel','relay','review','commander'].includes(groupMode)) groupMode = 'parallel';
 let groupLead = localStorage.getItem('sisters-group-lead') || 'takagi';
+if (!SISTERS.some(s => s.id === groupLead)) groupLead = 'takagi';
 let relayOn = groupMode === 'relay'; // legacy flag kept in sync
 const GROUP_MODE_LABEL = { parallel: '并行：三位姐姐同时回', relay: '接力：依次回复，能互相接话',
   review: '评审流：两位先答，主持评审汇总', commander: '指挥官：主持拆解指挥，另两位执行后汇总' };
@@ -52,47 +59,96 @@ let notifyState = { enabled: false, hasKey: false, keySource: null };
 let deferredInstallPrompt = null;
 const MAX_UPLOAD_MB = 100;
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { 'content-type': 'application/json' }, ...opts });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    // Only the site session check may kick back to login. Per-account Muse
-    // auth failures (expired/not-imported cookie) must stay in the app.
-    if (res.status === 401 && path === '/api/state') showLogin();
-    const err = new Error(data.error || ('HTTP ' + res.status));
-    err.status = res.status; err.code = data.code;
-    throw err;
-  }
-  return data;
+function friendlyNetError(e) {
+  const m = String(e?.message || e || '');
+  if (/Load failed|Failed to fetch|NetworkError|network|aborted|AbortError|timed out|timeout/i.test(m) || e?.name === 'AbortError')
+    return '网络连接中断（可能是服务器正在更新或信号不好），已自动重试';
+  return m;
 }
-function showLogin() { $('login').classList.remove('hidden'); $('app').classList.add('hidden'); }
-function showApp() { $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+async function api(path, opts = {}) {
+  const { timeoutMs = 20000, retries, ...fetchOpts } = opts;
+  const method = (fetchOpts.method || 'GET').toUpperCase();
+  // Only idempotent reads auto-retry; writes rely on their own idempotency
+  // keys (chat/group SSE) or explicit user action.
+  const maxTry = retries ?? (method === 'GET' ? 3 : 1);
+  let lastErr;
+  for (let attempt = 0; attempt < maxTry; attempt++) {
+    if (attempt) await sleepMs(600 * 2 ** (attempt - 1) + Math.random() * 300);
+    try {
+      const res = await fetch(path, { headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs), ...fetchOpts });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 401 && path === '/api/state') showLogin();
+        const err = new Error(data.error || ('HTTP ' + res.status));
+        err.status = res.status; err.code = data.code;
+        if (![502, 503, 504].includes(res.status)) throw err;
+        lastErr = err; continue; // deploy restart window: retry reads
+      }
+      return data;
+    } catch (e) {
+      if (e.code === 'ATTACHMENT_EXPIRED') throw e;
+      if (e.status && ![502, 503, 504].includes(e.status)) throw e;
+      lastErr = e;
+    }
+  }
+  const err = new Error(friendlyNetError(lastErr));
+  err.status = lastErr?.status; err.code = lastErr?.code; err.cause = lastErr;
+  throw err;
+}
+function hideBootSkeleton() { $('boot-skeleton')?.classList.add('hidden'); }
+function showLogin() { hideBootSkeleton(); $('login').classList.remove('hidden'); $('app').classList.add('hidden'); setTimeout(() => $('login-password')?.focus(), 60); }
+function showApp() { hideBootSkeleton(); $('login').classList.add('hidden'); $('app').classList.remove('hidden'); }
 
-$('login-btn').onclick = login;
-$('login-password').addEventListener('keydown', e => {
-  if (e.key === 'Enter') login();
-  if (e.getModifierState) $('caps-hint').classList.toggle('hidden', !e.getModifierState('CapsLock'));
-});
-$('login-password').addEventListener('keyup', e => {
+let loginBusy = false;
+$('login-form').addEventListener('submit', e => { e.preventDefault(); login(); });
+$('login-password').addEventListener('input', () => { $('login-error').textContent = ''; });
+for (const ev of ['keydown', 'keyup']) $('login-password').addEventListener(ev, e => {
   if (e.getModifierState) $('caps-hint').classList.toggle('hidden', !e.getModifierState('CapsLock'));
 });
 $('login-eye').onclick = () => {
-  const input = $('login-password');
+  const input = $('login-password'), eye = $('login-eye');
   const show = input.type === 'password';
   input.type = show ? 'text' : 'password';
-  $('login-eye').querySelector('.eye-open').classList.toggle('hidden', show);
-  $('login-eye').querySelector('.eye-closed').classList.toggle('hidden', !show);
+  eye.querySelector('.eye-open').classList.toggle('hidden', show);
+  eye.querySelector('.eye-closed').classList.toggle('hidden', !show);
+  eye.setAttribute('aria-pressed', String(show));
+  eye.title = show ? '隐藏密码' : '显示密码';
+  eye.setAttribute('aria-label', show ? '隐藏密码' : '显示密码');
   input.focus();
 };
+function shakeLogin() {
+  const card = $('login-card');
+  card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake');
+}
 async function login() {
+  if (loginBusy) return;
+  const password = $('login-password').value;
+  if (!password) {
+    $('login-error').textContent = '请输入访问密码';
+    shakeLogin(); $('login-password').focus(); return;
+  }
+  loginBusy = true;
+  const btn = $('login-btn');
+  btn.disabled = true; btn.setAttribute('aria-busy', 'true');
+  btn.querySelector('.login-spinner').classList.remove('hidden');
+  $('login-btn-text').textContent = '正在进入…';
+  $('login-error').textContent = '';
   try {
-    await api('/api/login', { method: 'POST', body: JSON.stringify({ password: $('login-password').value }) });
-    $('login-error').textContent = '';
+    await api('/api/login', { method: 'POST', body: JSON.stringify({ password }) });
     await boot();
   } catch (e) {
-    $('login-error').textContent = e.message;
-    const card = $('login-card');
-    card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake');
+    $('login-error').textContent = e.status === 401
+      ? '密码不对，再检查一下（注意大小写）'
+      : e.status === 429 ? '尝试次数过多，请 10 分钟后再试'
+      : '暂时进不去，请检查网络后重试';
+    shakeLogin();
+  } finally {
+    loginBusy = false;
+    btn.disabled = false; btn.removeAttribute('aria-busy');
+    btn.querySelector('.login-spinner').classList.add('hidden');
+    $('login-btn-text').textContent = '进入小筑';
   }
 }
 
@@ -108,9 +164,7 @@ async function boot() {
   loadShared(); pollApprovals(); updateTtsBtn();
   if (!window.__approvalTimer) window.__approvalTimer = setInterval(pollApprovals, 20000);
   warmUpAll(); // preload every sister so switching is instant
-  if (!window.__warmTimer) window.__warmTimer = setInterval(() => {
-    if (document.visibilityState === 'visible' && !busy) warmUpAll();
-  }, 60000);
+  scheduleWarm();
   // refresh quota/status in background for accounts with cookie
   for (const s of SISTERS) if (accounts[s.id]?.hasCookie)
     api(`/api/accounts/${s.id}/validate`, { method: 'POST', body: '{}' })
@@ -149,11 +203,77 @@ function renderTabbar() {
   $('tab-group-badge').innerHTML = gBadge ? `<span class="badge">${gBadge > 9 ? '9+' : gBadge}</span>` : '';
 }
 const isMobile = () => window.matchMedia('(max-width:768px)').matches;
+let overlayHistoryPushed = false, suppressPopClose = false, pendingHistoryConsume = null;
+function anyOverlayOpen() {
+  return document.body.classList.contains('drawer-open') ||
+    document.body.classList.contains('more-open') ||
+    !$('modal-mask')?.classList.contains('hidden') ||
+    !$('lightbox')?.classList.contains('hidden');
+}
+function noteOverlayOpened() {
+  // Reopened within the same tick (close -> open another modal): reuse
+  // the history entry instead of back()+pushState() racing each other.
+  if (pendingHistoryConsume) { clearTimeout(pendingHistoryConsume); pendingHistoryConsume = null; }
+  if (overlayHistoryPushed) return;
+  try { history.pushState({ yingliOverlay: 1 }, ''); overlayHistoryPushed = true; } catch {}
+}
 function closeOverlays() {
   document.body.classList.remove('drawer-open', 'more-open');
   $('tab-more')?.setAttribute('aria-expanded', 'false');
+  $('drawer-btn')?.setAttribute('aria-expanded', 'false');
+}
+// Close drawer + more sheet + modal + lightbox and clear every scrim.
+// Internal transitions (more sheet -> modal) keep the history entry so
+// the back button still closes the modal; user closes consume it.
+function closeAllOverlays({ keepHistory = false, fromPop = false } = {}) {
+  const wasOpen = anyOverlayOpen();
+  closeOverlays();
+  $('modal-mask')?.classList.add('hidden');
+  $('lightbox')?.classList.add('hidden');
+  if (fromPop) { overlayHistoryPushed = false; return; }
+  // Even if already closed (more-sheet action opened nothing), a pushed
+  // history entry must still be consumed or back becomes a dead press.
+  if (!wasOpen && !overlayHistoryPushed) return;
+  if (!keepHistory && overlayHistoryPushed && !pendingHistoryConsume) {
+    pendingHistoryConsume = setTimeout(() => {
+      pendingHistoryConsume = null;
+      if (anyOverlayOpen() || !overlayHistoryPushed) return;
+      overlayHistoryPushed = false; suppressPopClose = true;
+      try { history.back(); } catch { suppressPopClose = false; }
+    }, 60);
+  }
 }
 
+// Drawer portal: sidebar lives inside #app, scrim is a body-level sibling.
+// On iOS Safari the scrim's backdrop-filter composites over the drawer
+// (whole page incl. conversation list blurred) despite z-index 60 > 58,
+// because they sit in different stacking contexts. At drawer widths move
+// the sidebar to body level so z-order is honoured; restore on desktop.
+const drawerMq = window.matchMedia('(max-width:900px)');
+function placeDrawer() {
+  const sidebar = document.querySelector('.sidebar');
+  const appEl = $('app');
+  if (!sidebar || !appEl) return;
+  if (drawerMq.matches) {
+    if (sidebar.parentElement !== document.body) document.body.appendChild(sidebar);
+  } else if (sidebar.parentElement === document.body) {
+    appEl.insertBefore(sidebar, appEl.querySelector('.main'));
+    closeAllOverlays({ fromPop: true });
+  }
+}
+drawerMq.addEventListener?.('change', placeDrawer);
+placeDrawer();
+
+// bfcache restore can resurrect body.drawer-open from before navigation,
+// stranding the blurred scrim over the chat. Always start clean.
+window.addEventListener('pageshow', () => closeAllOverlays({ fromPop: true }));
+window.addEventListener('popstate', () => {
+  if (suppressPopClose) { suppressPopClose = false; return; }
+  if (anyOverlayOpen()) closeAllOverlays({ fromPop: true });
+  else overlayHistoryPushed = false;
+});
+
+const APP_BUILD = '__BUILD__'; // stamped by server at serve time
 function sister(id) { return SISTERS.find(s => s.id === id); }
 function avatarHtml(s, extra = '') {
   // Current Muse avatar via authenticated endpoint; static image as fallback.
@@ -168,6 +288,8 @@ function groupAvatarHtml(extra = '') {
 
 
 async function selectView(v) {
+  closeAllOverlays();
+  followBottom = true; hideNewMsgPill();
   view = v; unread[v] = 0; chatCache.setView(v);
   const seq = ++renderSeq;
   renderRail(); renderSide();
@@ -175,6 +297,7 @@ async function selectView(v) {
   $('group-mode-wrap').classList.toggle('hidden', v !== 'group');
   updateGroupModeUi();
   restoreDraft(v);
+  updateMentionHint();
   renderApprovals();
   if (v === 'group') {
     $('main-title').textContent = '小筑群聊';
@@ -183,14 +306,15 @@ async function selectView(v) {
     const cachedGroup = chatCache.getGroup();
     lastGroupReplies = {};
     for (const m of cachedGroup) if (m.who && m.who !== 'me') lastGroupReplies[m.who] = m.text;
-    $('messages').innerHTML = '';
+    $('messages').innerHTML = ''; renderedKey = 'group';
     if (cachedGroup.length) {
-      for (const m of cachedGroup)
-        addMsg(m.who === 'me' ? 'me' : m.who, m.text, { media: m.media, ts: m.ts, sisterId: m.who });
-      scrollBottom();
+      for (const m of SistersCache.dedupeMessages(cachedGroup))
+        addMsg(m.who === 'me' ? 'me' : m.who, m.text, { media: m.media, ts: m.ts, sisterId: m.who, clientMsgId: m.clientMsgId, id: m.id, turnId: m.turnId, stage: m.stage, seq: m.seq, pendingReply: m.pendingReply, noScroll: true });
+      scrollBottom({ force: true, notify: false });
     } else {
       addSys('群聊模式：' + GROUP_MODE_LABEL[groupMode] + '。右上角可切换并行/接力/评审流/指挥官');
     }
+    healGroupMedia(); // images that only exist in history heal on reopen
     return;
   }
   const s = sister(v), a = accounts[v] || {};
@@ -211,20 +335,45 @@ async function selectView(v) {
   // Background refresh: sessions first (may pick a session), then history.
   await loadSessions(v, seq);
   if (seq !== renderSeq || view !== v) return;
+  markSessionRead(v); renderSessionList(); // entering clears badge + persists cursor
   if (currentSession[v]) await loadHistory(v, seq);
   else if (!cachedHistory?.length) addSys(`选一个对话，或者点「新对话」跟 ${s.name} 聊`);
 }
 
-function renderHistoryMessages(id, messages, { preserveScroll = false } = {}) {
+function renderHistoryMessages(id, messages, { preserveScroll = false, incremental = false } = {}) {
   const box = $('messages');
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+  const nearBottom = isNearBottom(box);
+  const wasFollowing = followBottom || nearBottom;
   const prevTop = box.scrollTop;
-  box.innerHTML = '';
-  if (!messages.length) { addSys('这个对话还没有消息'); return; }
-  for (const m of messages)
-    addMsg(m.role === 'user' ? 'me' : id, m.text, { media: m.media, ts: m.ts, sisterId: id });
-  if (preserveScroll && !nearBottom) box.scrollTop = prevTop;
-  else scrollBottom();
+  const key = id + ':' + (currentSession[id] || '');
+  // Incremental sync (send reconcile / background warm): already-rendered
+  // bubbles are updated in place by stable key, only genuinely new
+  // messages append — old history never re-pops or resets scroll.
+  const appendOnly = incremental && renderedKey === key && box.querySelector('.msg');
+  if (!appendOnly) { box.innerHTML = ''; renderedKey = key; }
+  if (!messages.length) { if (!appendOnly) addSys('这个对话还没有消息'); return; }
+  const wrapsInOrder = [];
+  for (const m of SistersCache.dedupeMessages(messages)) {
+    const b = addMsg(m.role === 'user' || m.who === 'me' ? 'me' : (m.who || id), m.text,
+      { media: m.media, ts: m.ts, sisterId: m.who || id, clientMsgId: m.clientMsgId,
+        id: m.id, turnId: m.turnId, stage: m.stage, seq: m.seq,
+        pendingReply: m.pendingReply, noScroll: true });
+    if (b?._wrap) wrapsInOrder.push(b._wrap);
+  }
+  // Incremental render appends genuinely new bubbles at the bottom; an
+  // OLD message syncing back must slot into its chronological place,
+  // not strand below the user's newest message. Reorder DOM to match
+  // the merged list when it differs (existing bubbles just move).
+  if (appendOnly) {
+    const current = [...box.querySelectorAll('.msg')];
+    const desired = [...new Set(wrapsInOrder)];
+    if (current.length === desired.length &&
+        current.some((w, i) => w !== desired[i]))
+      for (const w of desired) box.appendChild(w);
+  }
+  if (!appendOnly && !preserveScroll) scrollBottom({ force: true, notify: false });
+  else if (wasFollowing) scrollBottom();
+  else { box.scrollTop = prevTop; if (appendOnly) showNewMsgPill(); }
 }
 
 function activityLabel(code) {
@@ -257,9 +406,17 @@ function renderSide() {
   renderSessionList();
 }
 
+// Entering a session clears its badge and persists the read cursor
+// (upstream unread_count alone never clears from inside 小筑).
+function markSessionRead(id, sessionId = currentSession[id], seq) {
+  if (!id || !sessionId) return;
+  const sess = (sessionsCache[id] || []).find(x => x.id === sessionId);
+  chatCache.markRead(id, sessionId, sess, seq);
+}
 function renderSessionList() {
   const list = $('session-list');
   if (view === 'group') {
+    const section = $('side-section'); if (section) section.textContent = '姐妹';
     list.innerHTML = SISTERS.map(s => {
       const a = accounts[s.id] || {};
       return `<div class="session-item session-sister">${avatarHtml(s)}<span>${s.name} · ${a.hasCookie ? statusText(a) : '未导入'}</span></div>`;
@@ -267,14 +424,34 @@ function renderSessionList() {
     return;
   }
   const sessions = sessionsCache[view];
+  const section = $('side-section');
   if (!sessions) { list.innerHTML = '<div class="session-empty">加载中…</div>'; return; }
   if (!sessions.length) { list.innerHTML = '<div class="session-empty">暂无对话，点「新对话」开始</div>'; return; }
-  list.innerHTML = sessions.map(s =>
-    `<button class="session-item ${currentSession[view] === s.id ? 'active' : ''}" data-session="${s.id}">${escapeHtml(s.title)}</button>`).join('');
+  const active = sessions.filter(s => !s.archived);
+  const archived = sessions.filter(s => s.archived);
+  if (section) section.textContent = `对话 · 共 ${active.length} 个（主聊天+旁聊）`;
+  const item = s => {
+    const badge = s.isPrimary ? '<span class="sess-badge primary">主聊天</span>'
+      : s.isThread ? '<span class="sess-badge">旁聊</span>' : '';
+    const unreadN = currentSession[view] === s.id ? 0
+      : SistersCache.displayUnread(s, chatCache.getReadCursor(view, s.id));
+    const unread = unreadN ? `<span class="sess-unread">${unreadN > 99 ? '99+' : unreadN}</span>` : '';
+    const when = s.updatedAt ? new Date(s.updatedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) : '';
+    return `<button class="session-item ${currentSession[view] === s.id ? 'active' : ''}" data-session="${s.id}" title="${escapeHtml(s.title)}">
+      <span class="sess-title">${s.pinned ? '📌 ' : ''}${escapeHtml(s.title)}</span>
+      <span class="sess-meta">${badge}${when ? `<span class="sess-when">${when}</span>` : ''}${unread}</span></button>`;
+  };
+  list.innerHTML = active.map(item).join('') + (archived.length
+    ? `<button class="session-archived-toggle" id="archived-toggle">${showArchived ? '▾' : '▸'} 已归档（${archived.length}）</button>`
+      + (showArchived ? archived.map(item).join('') : '')
+    : '');
+  const tog = $('archived-toggle');
+  if (tog) tog.onclick = () => { showArchived = !showArchived; renderSessionList(); };
   list.querySelectorAll('[data-session]').forEach(b => b.onclick = async () => {
-    closeOverlays();
+    closeAllOverlays(); // opening a conversation force-clears drawer+scrim
     currentSession[view] = b.dataset.session;
     chatCache.setCurrent(view, b.dataset.session);
+    markSessionRead(view, b.dataset.session);
     renderSessionList();
     const cached = chatCache.getHistory(view, b.dataset.session);
     if (cached && cached.length) renderHistoryMessages(view, cached);
@@ -282,15 +459,19 @@ function renderSessionList() {
   });
 }
 
-async function loadSessions(id, seq, { quiet = false } = {}) {
+async function loadSessions(id, seq, { quiet = false, markRead = false } = {}) {
   try {
     const { sessions } = await api(`/api/accounts/${id}/sessions`);
     sessionsCache[id] = sessions;
     chatCache.setSessions(id, sessions);
+    if (markRead) markSessionRead(id);
     if (!currentSession[id] && sessions.length) {
-      currentSession[id] = sessions[0].id;
+      currentSession[id] = (sessions.find(x => x.isPrimary && !x.archived)
+        || sessions.find(x => !x.archived) || sessions[0]).id;
       chatCache.setCurrent(id, sessions[0].id);
     }
+    if (markRead) markSessionRead(id);
+    return true;
   } catch (e) {
     // Keep cached list on failure (expired cookie etc.) — never wipe.
     if (!sessionsCache[id]) sessionsCache[id] = [];
@@ -303,26 +484,81 @@ async function loadSessions(id, seq, { quiet = false } = {}) {
     }
   }
   if (view === id) renderSessionList();
+  return false;
+}
+
+// Group bubbles only received live SSE media; a sister's image that
+// exists solely as a history entry (shown-item after her text) never
+// rendered — not live, not on reopen. Pull each sister's current
+// session history and merge missing media into matching group bubbles
+// (caption match, dedupe keeps one). Throttled; failures stay silent.
+let lastGroupHealAt = 0, groupHealing = false;
+async function healGroupMedia(force = false) {
+  if (groupHealing || busy) return;
+  if (!force && Date.now() - lastGroupHealAt < 60000) return;
+  if (!chatCache.getGroup().some(m => m.who && m.who !== 'me')) return;
+  groupHealing = true; lastGroupHealAt = Date.now();
+  try {
+    for (const s of SISTERS) {
+      if (!accounts[s.id]?.hasCookie) continue;
+      if (!currentSession[s.id]) await loadSessions(s.id, undefined, { quiet: true });
+      const sid = currentSession[s.id];
+      if (!sid) continue;
+      const { messages } = await api(
+        `/api/accounts/${s.id}/history?session_id=${encodeURIComponent(sid)}`).catch(() => ({ messages: [] }));
+      if (!messages?.length) continue;
+      const { messages: healed, changed } =
+        SistersCache.healGroupMediaMessages(chatCache.getGroup(), s.id, messages);
+      if (!changed.length) continue;
+      chatCache.setGroup(healed);
+      if (view === 'group' && !busy)
+        for (const i of changed) {
+          const m = healed[i];
+          addMsg(m.who, m.text, { media: m.media, ts: m.ts, sisterId: m.who,
+            clientMsgId: m.clientMsgId, id: m.id, turnId: m.turnId,
+            stage: m.stage, seq: m.seq, noScroll: true });
+        }
+    }
+  } catch {} finally { groupHealing = false; }
 }
 
 async function loadHistory(id, seq, { quiet = false } = {}) {
   const sessionId = currentSession[id];
-  if (!sessionId) return;
+  if (!sessionId) return false;
   const cached = chatCache.getHistory(id, sessionId);
   const hadCache = !!(cached && cached.length);
   if (!hadCache && view === id)
     $('messages').innerHTML = '<div class="sys">加载历史记录…</div>';
   try {
-    const { messages } = await api(`/api/accounts/${id}/history?session_id=${encodeURIComponent(sessionId)}`);
-    const changed = !hadCache || chatCache.signature(messages) !== chatCache.signature(cached);
-    chatCache.setHistory(id, sessionId, messages);
-    if (changed && view !== id && hadCache) { unread[id] = (unread[id] || 0) + 1; renderRail(); }
-    if (view !== id || currentSession[id] !== sessionId) return;
-    if (seq !== undefined && seq !== renderSeq) return;
-    // Only re-render if the fresh history actually differs from what's shown.
-    if (changed) renderHistoryMessages(id, messages, { preserveScroll: hadCache });
+    // Cursor-incremental: only ask for seq beyond what cache already has;
+    // merge (never overwrite) so optimistic bubbles adopt server ids
+    // instead of duplicating, and the cursor actually advances.
+    const cursor = SistersCache.historyCursor(cached || []);
+    // Overlap window: an image entry can land after the text entry that
+    // advanced the cursor; a strict seq>cursor filter would never fetch
+    // it. Merge dedupe makes refetching the tail harmless.
+    const after = cursor.maxSeq != null ? `&after_seq=${cursor.maxSeq - 1000}` : '';
+    const { messages: incoming } = await api(
+      `/api/accounts/${id}/history?session_id=${encodeURIComponent(sessionId)}${after}`);
+    const fresh = SistersCache.messagesAfter(incoming, after ? cursor : null);
+    const merged = SistersCache.mergeMessages(cached || [], incoming);
+    const changed = !hadCache || chatCache.signature(merged) !== chatCache.signature(cached);
+    chatCache.setHistory(id, sessionId, merged);
+    const freshAssistant = SistersCache.countNewAssistant(fresh);
+    if (changed && freshAssistant && view !== id && view !== 'group' && hadCache) {
+      unread[id] = (unread[id] || 0) + freshAssistant; renderRail();
+    }
+    if (view === id && currentSession[id] === sessionId) {
+      markSessionRead(id, sessionId, SistersCache.historyCursor(merged).maxSeq);
+      if (unread[id]) { unread[id] = 0; renderRail(); }
+      renderSessionList();
+    }
+    if (view === id && currentSession[id] === sessionId &&
+        (seq === undefined || seq === renderSeq) && changed)
+      renderHistoryMessages(id, merged, { preserveScroll: hadCache, incremental: hadCache });
+    return true;
   } catch (e) {
-    if (view !== id || currentSession[id] !== sessionId) return;
+    if (view !== id || currentSession[id] !== sessionId) return false;
     if (hadCache) {
       if (!quiet) toast(e.code === 'account_auth'
         ? `${sister(id).name} 登录已过期，显示缓存记录；重新导入 Cookie 即可`
@@ -331,27 +567,79 @@ async function loadHistory(id, seq, { quiet = false } = {}) {
       $('messages').innerHTML = '';
       addSys('拉取历史失败：' + e.message);
     }
+    return false;
   }
 }
 
-let warming = false;
+let warming = false, warmFailStreak = 0;
+const lastSyncSig = {}; // sisterId -> sessions signature at last history sync
+function setSyncState(text, hideAfterMs = 0) {
+  const el = $('sync-indicator'); if (!el) return;
+  el.textContent = text; el.classList.remove('hidden');
+  clearTimeout(setSyncState._t);
+  if (hideAfterMs) setSyncState._t = setTimeout(() => el.classList.add('hidden'), hideAfterMs);
+}
+function scheduleWarm() {
+  clearTimeout(window.__warmTimer);
+  // 60s when healthy; back off to 2m/4m on repeated failure so a sick
+  // server/network is not hammered. Hidden tabs pause entirely.
+  const delay = Math.min(240000, 60000 * 2 ** Math.min(warmFailStreak, 2));
+  window.__warmTimer = setTimeout(async () => {
+    if (document.visibilityState === 'visible' && !busy) await warmUpAll();
+    scheduleWarm();
+  }, delay);
+  if (!window.__warmVis) {
+    window.__warmVis = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && !busy) warmUpAll();
+    });
+  }
+}
 async function warmUpAll() {
-  if (warming) return;
+  if (warming || document.visibilityState !== 'visible') return;
   warming = true;
-  $('sync-indicator')?.classList.remove('hidden');
+  setSyncState('同步中…');
+  const started = Date.now();
   try {
-    for (const s of SISTERS) {
-      if (!accounts[s.id]?.hasCookie) continue;
-      await loadSessions(s.id, undefined, { quiet: true });
-      if (currentSession[s.id]) await loadHistory(s.id, undefined, { quiet: true });
-    }
+    // Sisters in parallel (staggered 300ms to avoid a thundering herd),
+    // each step time-boxed by api() timeouts; history only refetched when
+    // the session list actually changed (incremental sync).
+    const jobs = SISTERS.filter(s => accounts[s.id]?.hasCookie).map((s, i) =>
+      (async () => {
+        if (i) await sleepMs(i * 300);
+        const before = JSON.stringify((sessionsCache[s.id] || [])
+          .map(x => [x.id, x.updatedAt, x.unread]));
+        const ok = await loadSessions(s.id, undefined, { quiet: true });
+        const after = JSON.stringify((sessionsCache[s.id] || [])
+          .map(x => [x.id, x.updatedAt, x.unread]));
+        const changed = before !== after || lastSyncSig[s.id] !== after;
+        if (ok && currentSession[s.id] && changed) {
+          const hOk = await loadHistory(s.id, undefined, { quiet: true });
+          if (hOk) lastSyncSig[s.id] = after;
+          return hOk;
+        }
+        if (ok) lastSyncSig[s.id] = after;
+        return ok;
+      })());
+    // Hard cap: indicator must settle even if a sister hangs.
+    const results = await Promise.race([
+      Promise.allSettled(jobs),
+      sleepMs(30000).then(() => null),
+    ]);
+    const failed = !results || results.some(r => r.status === 'rejected' || r.value === false);
+    warmFailStreak = failed ? warmFailStreak + 1 : 0;
+    setSyncState(failed ? '同步未完成 · 先看缓存' : '已同步', failed ? 4000 : 1500);
+  } catch {
+    warmFailStreak++;
+    setSyncState('同步未完成 · 先看缓存', 4000);
   } finally {
     warming = false;
-    $('sync-indicator')?.classList.add('hidden');
+    console.debug('[sync]', Date.now() - started, 'ms');
   }
 }
 
 $('new-chat').onclick = async () => {
+  closeAllOverlays();
   if (view === 'group') return;
   try {
     const { sessionId } = await api(`/api/accounts/${view}/new-session`, { method: 'POST', body: '{}' });
@@ -361,8 +649,7 @@ $('new-chat').onclick = async () => {
     chatCache.setSessions(view, sessionsCache[view]);
     chatCache.setHistory(view, sessionId, []);
     renderSessionList();
-    closeOverlays();
-    $('messages').innerHTML = '';
+    $('messages').innerHTML = ''; followBottom = true; hideNewMsgPill();
     addSys('新对话已创建');
   } catch (e) { addSys('创建失败：' + e.message); }
 };
@@ -385,11 +672,105 @@ function setBubble(bubble, text) {
     navigator.clipboard?.writeText(btn.closest('.code-block').querySelector('code').textContent);
     toast('代码已复制');
   });
-  bubble.querySelectorAll('img.md-img').forEach(img => img.onclick = () => openLightbox(img.src));
+  bubble.querySelectorAll('img.md-img').forEach(img => { img.onclick = () => openLightbox(img.src); img.onload = () => scheduleFollow(); });
+}
+// Muse-style typing indicator: three animated dots while she is
+// generating, then the complete reply appears at once. No partial
+// streaming text, no ⏳ placeholder bubble (user explicitly asked).
+function setTyping(bubble) {
+  bubble.dataset.raw = '';
+  bubble.classList.remove('hidden');
+  bubble.classList.add('thinking', 'typing');
+  bubble.innerHTML = '<span class="typing-dots" aria-label="正在回复"><span></span><span></span><span></span></span>';
 }
 const STAGE_LABEL = { plan: ' · 拆解指挥', work: ' · 执行', review: ' · 评审汇总', summary: ' · 汇总' };
+// Identity stored on the DOM node: media refs only, never data: payloads.
+function slimIdentity(c) {
+  return { ...c, media: SistersCache.dedupeMedia(c.media || []).map(m => ({
+    kind: m.kind, name: m.name, key: SistersCache.mediaKey(m),
+    fallbackUrl: m.fallbackUrl || null,
+    source: (m.source?.type === 'data' || m.source?.type === 'local')
+      ? { type: m.source.type, url: '' } : m.source })) };
+}
 function addMsg(who, text, opts = {}) {
+  // Already rendered? Update that bubble in place — never pop a second
+  // copy. Identity spans live/history/cache shapes: turnId vs server
+  // id/seq vs media identity (same image + caption), so an image
+  // message delivered three ways still renders once.
+  const candidate = { who, role: who === 'me' ? 'user' : 'assistant', text: text || '',
+    media: opts.media || [], ts: opts.ts, clientMsgId: opts.clientMsgId,
+    id: opts.id, turnId: opts.turnId, stage: opts.stage, seq: opts.seq,
+    pendingReply: !!opts.pendingReply };
+  const msgKey = SistersCache.messageKey(candidate);
+  {
+    const wraps = [...$('messages').querySelectorAll('.msg')];
+    let existing = wraps.find(w => {
+      if (w.dataset.who !== who) return false;
+      try { if (!w.dataset.identity) return false;
+        const prev = JSON.parse(w.dataset.identity);
+        return SistersCache.sameMessage(prev, candidate) ||
+          SistersCache.isTextCopy(prev, candidate); }
+      catch { return false; }
+    });
+    if (!existing && msgKey) existing = wraps.find(w => w.dataset.msgKey === msgKey);
+    if (!existing && text && (opts.id || opts.seq != null))
+      existing = [...wraps].reverse().find(w => w.dataset.who === who &&
+        w.querySelector('.bubble')?.dataset.raw === text &&
+        (w.dataset.clientMsgId || w.dataset.turnId));
+    if (existing) {
+      if (msgKey) existing.dataset.msgKey = msgKey;
+      if (opts.clientMsgId) existing.dataset.clientMsgId = opts.clientMsgId;
+      if (opts.turnId) existing.dataset.turnId = opts.turnId;
+      if (opts.id) existing.dataset.messageId = opts.id;
+      const b = existing.querySelector('.bubble');
+      if (text && b.dataset.raw !== text &&
+          text.length >= (b.dataset.raw || '').length) {
+        setBubble(b, text); b.classList.remove('hidden', 'thinking', 'typing');
+      }
+      if (!opts.pendingReply && (text || (opts.media || []).length)) {
+        delete existing.dataset.pendingReply; delete existing.dataset.pendingSince;
+        existing.querySelector('.act-retry-one')?.remove();
+      }
+      // Merge media, appending only items not already in the bubble.
+      const area = existing.querySelector('.media-area');
+      if (area) for (const m of SistersCache.dedupeMedia(opts.media || [])) {
+        const keys = SistersCache.mediaKeys(m);
+        const present = [...area.querySelectorAll('.media-item')]
+          .some(el => keys.includes(el.dataset.mediaKey) ||
+            (el.dataset.mediaKeys || '').split('|').some(k => keys.includes(k)));
+        if (!present) area.appendChild(renderMedia(m, opts.sisterId || who));
+      }
+      try {
+        const prev = JSON.parse(existing.dataset.identity || '{}');
+        existing.dataset.identity = JSON.stringify(slimIdentity({ ...prev, ...candidate,
+          text: (candidate.text || '').length >= (prev.text || '').length ? candidate.text : prev.text,
+          media: SistersCache.dedupeMedia([...(prev.media || []), ...(candidate.media || [])]),
+          clientMsgId: prev.clientMsgId || candidate.clientMsgId,
+          turnId: prev.turnId || candidate.turnId, id: prev.id || candidate.id,
+          seq: prev.seq ?? candidate.seq, ts: prev.ts || candidate.ts }));
+      } catch {}
+      b._mediaArea = area; b._wrap = existing;
+      return b;
+    }
+  }
+  // Late reply arrived (sync/history) for a delivered-but-timed-out
+  // send: the stale ⏳ waiting bubble must go, not sit above her real
+  // replies. Match by turnId, else same sister within the time window.
+  if (who !== 'me' && !opts.pendingReply && (text || (opts.media || []).length)) {
+    for (const w of [...$('messages').querySelectorAll('.msg[data-pending-reply]')]) {
+      if (w.dataset.who !== who) continue;
+      const since = Number(w.dataset.pendingSince) || 0;
+      const ts = opts.ts || Date.now();
+      if (w.dataset.turnId && opts.turnId && w.dataset.turnId === opts.turnId ||
+          !since || (ts >= since - 5 * 60e3 && ts - since <= 6 * 3600e3))
+        w.remove();
+    }
+  }
   const wrap = document.createElement('div');
+  wrap.dataset.who = who;
+  wrap.dataset.identity = JSON.stringify(slimIdentity(candidate));
+  if (msgKey) wrap.dataset.msgKey = msgKey;
+  if (opts.turnId) wrap.dataset.turnId = opts.turnId;
   const name = who === 'me' ? '老公' : sister(who).name;
   const suffix = STAGE_LABEL[opts.stage] || '';
   if (who === 'me') {
@@ -403,10 +784,16 @@ function addMsg(who, text, opts = {}) {
       <div class="msg-actions"><button class="mini-btn act-copy">复制</button><button class="mini-btn act-tts">朗读</button><button class="mini-btn act-fav">☆ 收藏</button><button class="mini-btn act-quote">引用</button></div></div>`;
   }
   const bubble = wrap.querySelector('.bubble');
-  setBubble(bubble, text);
-  if (!text) bubble.classList.add('hidden');
+  if (opts.clientMsgId) wrap.dataset.clientMsgId = opts.clientMsgId;
+  if (opts.id) wrap.dataset.messageId = opts.id;
+  if (opts.pendingReply) {
+    wrap.dataset.pendingReply = opts.turnId || opts.clientMsgId || '1';
+    wrap.dataset.pendingSince = String(opts.ts || Date.now());
+  }
+  if (opts.pendingReply && !text) setTyping(bubble);
+  else { setBubble(bubble, text); if (!text) bubble.classList.add('hidden'); }
   const area = wrap.querySelector('.media-area');
-  for (const m of opts.media || []) area.appendChild(renderMedia(m, opts.sisterId || who));
+  for (const m of SistersCache.dedupeMedia(opts.media || [])) area.appendChild(renderMedia(m, opts.sisterId || who));
   wrap.querySelector('.act-copy')?.addEventListener('click', () => {
     navigator.clipboard?.writeText(SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '')); toast('已复制');
   });
@@ -415,8 +802,12 @@ function addMsg(who, text, opts = {}) {
     const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim();
     if (!text) { toast('这条还没有内容'); return; }
     try {
+      const mediaTypes = [...new Set([...area.querySelectorAll('.media-item')]
+        .map(el => el.className.includes('media-image') ? 'image'
+          : el.className.includes('media-audio') ? 'audio' : 'file'))];
       await api('/api/favorites', { method: 'POST', body: JSON.stringify({
-        sisterId: who, name, text, sessionId: currentSession[who] || null }) });
+        sisterId: who, name, text, sessionId: currentSession[who] || null, mediaTypes,
+        sessionTitle: (sessionsCache[who] || []).find(x => x.id === currentSession[who])?.title || '' }) });
       e.target.textContent = '★ 已收藏'; toast('收藏好啦，在「更多 → 收藏消息」里看');
     } catch (err) { toast('收藏失败：' + err.message); }
   });
@@ -426,54 +817,256 @@ function addMsg(who, text, opts = {}) {
     const quoted = text.split('\n').slice(0, 6).map(l => '> ' + l).join('\n');
     const box = $('composer');
     box.value = quoted + '\n\n' + box.value;
-    autoGrow(); saveDraft(); updateSendState(); box.focus();
+    autoGrow(); saveDraft(); updateSendState(); updateMentionHint(); box.focus();
   });
-  $('messages').appendChild(wrap); scrollBottom();
+  $('messages').appendChild(wrap);
+  if (!opts.noScroll) { if (who === 'me') scrollBottom({ force: true }); else scheduleFollow(); }
   bubble._mediaArea = area; bubble._wrap = wrap;
   return bubble;
 }
 function appendMedia(bubble, mediaItem, sisterId) {
-  if (!bubble?._mediaArea) return;
+  if (!bubble?._mediaArea || !mediaItem) return;
+  // Live event + SSE replay + history extras must not stack the same
+  // image in one bubble.
+  const keys = SistersCache.mediaKeys(mediaItem);
+  const present = [...bubble._mediaArea.querySelectorAll('.media-item')]
+    .some(el => keys.includes(el.dataset.mediaKey) ||
+      (el.dataset.mediaKeys || '').split('|').some(k => keys.includes(k)));
+  if (present) return;
   bubble._mediaArea.appendChild(renderMedia(mediaItem, sisterId));
-  scrollBottom();
+  scheduleFollow();
 }
-function scrollBottom() { const m = $('messages'); m.scrollTop = m.scrollHeight; }
+function pushMediaUnique(list, mediaItem) {
+  const keys = SistersCache.mediaKeys(mediaItem);
+  if (!list.some(m => SistersCache.mediaKeys(m).some(k => keys.includes(k))))
+    list.push(mediaItem);
+  return list;
+}
+// ---- scroll management ----
+// Bug: .messages had scroll-behavior:smooth and every streaming delta
+// called scrollBottom() unconditionally — each smooth animation was
+// restarted toward a taller target, so the view lagged then snapped
+// （回滚动一下）, and users reading history got yanked to the bottom.
+// Now: instant follow, coalesced per animation frame, only while the
+// user is pinned near the bottom (<=120px) or hasn't scrolled away
+// during the reply; otherwise keep position and offer a 新消息 pill.
+const NEAR_BOTTOM_PX = 120;
+function distToBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight; }
+function isNearBottom(box) { return distToBottom(box || $('messages')) <= NEAR_BOTTOM_PX; }
+function showNewMsgPill() { $('new-msg-pill')?.classList.remove('hidden'); }
+function hideNewMsgPill() { $('new-msg-pill')?.classList.add('hidden'); }
+let lastProgrammaticScroll = 0;
+function scrollBottom(opts = {}) {
+  const box = $('messages'); if (!box) return false;
+  if (!opts.force && !followBottom && !isNearBottom(box)) {
+    if (opts.notify !== false) showNewMsgPill();
+    return false;
+  }
+  followBottom = true; hideNewMsgPill();
+  lastProgrammaticScroll = Date.now();
+  box.scrollTop = box.scrollHeight; // instant; CSS smooth removed
+  // Layout may still settle (image decode, tray collapse, font swap):
+  // re-pin next frame so we land exactly at the bottom, not near it.
+  requestAnimationFrame(() => {
+    if (!followBottom) return;
+    lastProgrammaticScroll = Date.now();
+    box.scrollTop = box.scrollHeight;
+  });
+  return true;
+}
+function scheduleFollow() {
+  if (followRaf) return;
+  followRaf = requestAnimationFrame(() => { followRaf = 0; scrollBottom(); });
+}
+$('messages').addEventListener('scroll', () => {
+  // Programmatic scrolls must not unpin themselves: scrollTop set before
+  // layout settles reads as >120px from bottom, followBottom flipped
+  // false, streaming stopped following, then a forced jump landed
+  // elsewhere （发消息/图片后莫名滚动）. Only user gestures unpin.
+  if (Date.now() - lastProgrammaticScroll < 250) return;
+  followBottom = isNearBottom();
+  if (followBottom) hideNewMsgPill();
+}, { passive: true });
+for (const ev of ['wheel', 'touchmove'])
+  $('messages').addEventListener(ev, () => {
+    lastProgrammaticScroll = 0; // genuine user scroll: allow unpin
+  }, { passive: true });
+$('new-msg-pill').onclick = () => {
+  followBottom = true; hideNewMsgPill();
+  const box = $('messages');
+  box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+};
 
-async function sse(path, body, handlers) {
-  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || 'HTTP ' + res.status); }
-  const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let idx;
-    while ((idx = buf.indexOf('\n\n')) >= 0) {
-      const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
-      const ev = /event: (.+)/.exec(chunk)?.[1];
-      const data = /data: (.+)/s.exec(chunk)?.[1];
-      if (ev && data) handlers[ev]?.(JSON.parse(data));
+async function sse(path, body, handlers, opts = {}) {
+  // Transient network failure (Safari 'Load failed', deploy restart, SW
+  // update) retries with the SAME body: clientMsgId/roundId make the
+  // server dedupe/replay instead of double-sending. Events already seen
+  // are not replayed to handlers twice (server replays from the start on
+  // reattach, so track a high-water mark per event type+identity).
+  let lastErr, sawTerminal = false;
+  const seenKeys = new Set();
+  const wrapped = {};
+  for (const [ev, fn] of Object.entries(handlers)) wrapped[ev] = d => {
+    const key = ev === 'media'
+      ? 'media:' + (d.id || '') + ':' + (d.stage || '') + ':' +
+        (SistersCache.mediaKey(d.media) || JSON.stringify(d.media).slice(0, 200))
+      : ev + ':' + JSON.stringify(d).slice(0, 200);
+    if (['done', 'error', 'result', 'media'].includes(ev)) {
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+    }
+    if (ev === 'done' || ev === 'error') sawTerminal = true;
+    fn(d);
+  };
+  // Only idempotency-keyed sends (chat/group) may auto-retry; note/memory
+  // sync endpoints have no dedupe key, retrying could double-send.
+  const maxAttempts = (body.clientMsgId || body.roundId) ? 4 : 1;
+  for (let attempt = 0; attempt < maxAttempts && !sawTerminal; attempt++) {
+    if (attempt) { handlers.status?.({ state: 'thinking' }); await sleepMs(800 * 2 ** (attempt - 1)); }
+    try {
+      const res = await fetch(path, { method: 'POST', signal: opts.signal,
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        const err = new Error(d.error || 'HTTP ' + res.status); err.status = res.status; err.code = d.code;
+        if (![502, 503, 504].includes(res.status)) throw err;
+        lastErr = err; continue;
+      }
+      const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
+      while (true) {
+        // Stall watchdog: server pings every 15s; 45s of silence = dead.
+        const { done, value } = await Promise.race([
+          reader.read(),
+          sleepMs(45000).then(() => { throw new Error('连接停滞'); }),
+        ]);
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          const ev = /event: (.+)/.exec(chunk)?.[1];
+          const data = /data: (.+)/s.exec(chunk)?.[1];
+          if (ev && data) wrapped[ev]?.(JSON.parse(data));
+        }
+      }
+      if (sawTerminal) return;
+      // Stream ended without done/error (server restart mid-reply):
+      // reattach with same idempotency key; server replays the round.
+      lastErr = new Error('连接中断');
+    } catch (e) {
+      if (opts.signal?.aborted || e.name === 'AbortError') throw e; // user cancel: no retry
+      if (e.code === 'ATTACHMENT_EXPIRED') throw e;
+      if (e.status && ![502, 503, 504].includes(e.status)) throw e;
+      lastErr = e;
     }
   }
+  if (!sawTerminal) throw new Error(friendlyNetError(lastErr) + '；消息可能已送达，先看历史记录，别重复发');
 }
 
-async function send() {
-  const text = $('composer').value.trim();
-  const atts = pendingAttachments.filter(a => a.id && !a.error);
+// A: SSE callbacks must validate the user is still looking at the view /
+// session the send started in before rendering into the message list.
+// Replies still land in cache/history; they just don't paint over
+// whatever view the user switched to mid-stream.
+function viewGuard(sentView, sentSession) {
+  return () => view === sentView &&
+    (sentView === 'group' || currentSession[sentView] === sentSession);
+}
+// Timeout/incomplete: retry ONE sister by checking history server-side.
+// The original message was already delivered, so this never resends it.
+function addRetryButton(bubble, sisterId, stage, turnId) {
+  const wrap = bubble._wrap; if (!wrap || wrap.querySelector('.act-retry-one')) return;
+  const btn = document.createElement('button');
+  btn.className = 'mini-btn act-retry-one';
+  btn.textContent = '单独重试（不重复发送）';
+  btn.onclick = async () => {
+    btn.disabled = true; btn.textContent = '正在查历史补全…';
+    try {
+      const r = await api('/api/group/retry', { method: 'POST',
+        body: JSON.stringify({ sisterId, stage, turnId, sessionId: currentSession[sisterId] || null }) });
+      if (r.found) {
+        bubble.classList.remove('hidden', 'thinking');
+        setBubble(bubble, r.text); // final full text replaces, never appends
+        lastGroupReplies[sisterId] = r.text;
+        if (wrap) { delete wrap.dataset.pendingReply; delete wrap.dataset.pendingSince; }
+        chatCache.appendGroup([{ who: sisterId, text: r.text, ts: Date.now(), turnId, stage: stage || '' }]);
+        btn.remove(); toast(sister(sisterId).name + ' 的回复补全啦');
+      } else {
+        btn.disabled = false; btn.textContent = '单独重试（不重复发送）';
+        toast(r.message || '还没回复，稍后再试');
+      }
+    } catch (e) {
+      btn.disabled = false; btn.textContent = '单独重试（不重复发送）';
+      toast('重试失败：' + e.message);
+    }
+    scrollBottom();
+  };
+  wrap.querySelector('.msg-actions')?.appendChild(btn);
+}
+function detachedBubble() {
+  const b = document.createElement('div');
+  b.className = 'bubble hidden'; b._mediaArea = document.createElement('div');
+  return b;
+}
+
+// Attachment liveness: server restart / long compose used to surface as
+// '附件已过期' and kill the whole message. Verify before send; a stale
+// attachment whose File we still hold is re-uploaded automatically, one
+// we no longer hold is dropped with a clear prompt (text still sends).
+async function ensureAttachments(atts) {
+  const ready = []; let dropped = 0, reuploaded = 0;
+  for (const att of atts) {
+    let alive = false;
+    try {
+      const r = await fetch('/api/uploads/' + att.id);
+      alive = r.ok;
+    } catch { alive = true; } // network hiccup: let the send itself decide
+    if (alive) { ready.push(att); continue; }
+    if (att.file) {
+      toast(`附件「${att.name}」已过期，正在自动重新上传…`);
+      try { await uploadFile(att.file, att), await att._done; ready.push(att); reuploaded++; }
+      catch { dropped++; }
+    } else dropped++;
+  }
+  return { ready, dropped, reuploaded };
+}
+
+// D: broadcast passes overrideText + consumeDraft:false so it never eats
+// the composer's pending attachments or draft text.
+async function send(opts = {}) {
+  const consumeDraft = opts.consumeDraft !== false;
+  const text = (opts.overrideText !== undefined ? opts.overrideText : $('composer').value).trim();
+  let atts = consumeDraft ? pendingAttachments.filter(a => a.id && !a.error) : [];
   if (busy) return;
-  if (pendingAttachments.some(a => !a.id && !a.error)) { toast('附件还在上传，等它变成「已就绪」再发送'); return; }
+  if (consumeDraft && pendingAttachments.some(a => !a.id && !a.error)) { toast('附件还在上传，等它变成「已就绪」再发送'); return; }
   if (!text && !atts.length) {
-    if (pendingAttachments.some(a => a.error)) toast('附件上传失败，点 ✕ 删掉后重新选择');
+    if (consumeDraft && pendingAttachments.some(a => a.error)) toast('附件上传失败，点 ✕ 删掉后重新选择');
     return;
   }
   busy = true; updateSendState();
-  $('composer').value = ''; autoGrow(); clearDraft(view);
+  if (atts.length) {
+    const checked = await ensureAttachments(atts);
+    atts = checked.ready;
+    if (checked.dropped) {
+      pendingAttachments = pendingAttachments.filter(a => atts.includes(a) || a.error);
+      renderAttachTray();
+      if (!text && !atts.length) {
+        busy = false; updateSendState();
+        toast('附件已过期且无法恢复，请重新选择文件');
+        return;
+      }
+      toast('有个附件已过期无法恢复，已移除，先把文字发出去');
+    }
+  }
+  if (consumeDraft) { $('composer').value = ''; autoGrow(); clearDraft(view); updateMentionHint(); }
   const attIds = atts.map(a => a.id);
   const localMedia = atts.map(a => ({ kind: a.kind, mime: a.mime, name: a.name, source: { type: 'local', url: a.url } }));
-  pendingAttachments = []; renderAttachTray();
-  addMsg('me', text, { media: localMedia });
+  if (consumeDraft) { pendingAttachments = []; renderAttachTray(); }
+  const clientMsgId = opts._clientMsgId || crypto.randomUUID(); // client_msg_id: idempotency key end-to-end
+  const turnId = clientMsgId; // relay/group turn_id reuses it: retry reattaches, never resends
+  addMsg('me', text, { media: localMedia, clientMsgId });
   const sharedPayload = { noteIds: [...attachedNoteIds], sentSkillKeys: [...sentSkillKeys] };
   const sentView = view, sentSession = currentSession[view];
+  const stillHere = viewGuard(sentView, sentSession);
   try {
     if (view === 'group') {
       const bubbles = {}; lastGroupReplies = {};
@@ -481,66 +1074,128 @@ async function send() {
       const mention = SistersMention.parseMentions(text);
       if (mention.targets)
         addSys(`点名 ${mention.mentioned.join('、')}：这条只发给${mention.targets.length > 1 ? '她们' : '她'}`);
-      chatCache.appendGroup([{ who: 'me', text, ts: Date.now() }]);
+      chatCache.appendGroup([{ who: 'me', text, ts: Date.now(), clientMsgId }]);
       const bubbleFor = d => {
         const key = d.id + ':' + (d.stage || '');
-        bubbles[key] ??= addMsg(d.id, '', { stage: d.stage });
+        if (!bubbles[key]) {
+          bubbles[key] = stillHere() ? addMsg(d.id, '', { stage: d.stage, turnId }) : detachedBubble();
+          if (stillHere()) setTyping(bubbles[key]);
+        }
         return bubbles[key];
       };
       await sse('/api/group', { text, sessionIds: currentSession, attachmentIds: attIds,
         mode: groupMode, leadId: groupLead, relay: groupMode === 'relay',
-        targets: mention.targets, roundId: crypto.randomUUID(), ...sharedPayload }, {
-        phase: d => addSys(d.text),
-        status: d => {
-          const b = bubbleFor(d);
-          b.classList.remove('hidden');
-          const label = activityLabel(d.state);
-          if (label && !b.dataset.hasText) { b.classList.add('thinking'); setBubble(b, label); }
-          else if (!label) b.classList.remove('thinking');
-          scrollBottom();
-        },
-        delta: d => { const b = bubbleFor(d); b.dataset.hasText = '1'; b.classList.remove('hidden', 'thinking'); setBubble(b, d.text); scrollBottom(); },
-        media: d => { const b = bubbleFor(d); (groupMedia[d.id] ??= []).push(d.media); appendMedia(b, d.media, d.id); },
+        targets: mention.targets, roundId: turnId, turnId, clientMsgId, ...sharedPayload }, {
+        phase: d => { if (stillHere()) addSys(d.text); },
+        status: d => { bubbleFor(d); if (stillHere()) scheduleFollow(); },
+        // Buffer only: dots stay until the complete reply lands.
+        delta: d => { const b = bubbleFor(d);
+          if ((d.text || '').length >= (b._fullText || '').length) b._fullText = d.text; },
+        media: d => { bubbleFor(d); pushMediaUnique(groupMedia[d.id + ':' + (d.stage || '')] ??= [], d.media); },
         approval: d => { showApprovalCard(d.id, d.approval); },
         result: d => {
           const b = bubbleFor(d);
-          b.classList.remove('hidden', 'thinking');
-          setBubble(b, d.error
-            ? (d.code === 'REPLY_TIMEOUT' ? '（回复超时，已发送，可稍后点她的头像在历史记录中查看）' : '（' + d.error + '）')
-            : d.text);
-          if (!d.error) {
-            lastGroupReplies[d.id] = d.text;
-            chatCache.appendGroup([{ who: d.id, text: d.text, ts: Date.now(), media: groupMedia[d.id] }]);
-            if (ttsOn) speak(d.text);
+          b.classList.remove('hidden', 'thinking', 'typing');
+          const timeout = d.code === 'REPLY_TIMEOUT';
+          // Keep the longest copy seen (streamed delta vs final result).
+          const finalText = !d.error && (b._fullText || '').length > (d.text || '').length
+            ? b._fullText : d.text;
+          const incomplete = d.incomplete || (!d.error && finalText !== d.text);
+          if (timeout) setTyping(b); // dots + retry button, no ⏳ bubble text
+          else setBubble(b, d.error ? '（' + d.error + '）'
+            : finalText + (incomplete ? '\n\n（这条可能还没说完，点下面「单独重试」查历史补全，不会重复发送）' : ''));
+          if (timeout) {
+            if (b._wrap) { b._wrap.dataset.pendingReply = turnId;
+              b._wrap.dataset.pendingSince = String(Date.now()); }
+            chatCache.appendGroup([{ who: d.id, text: '', pendingReply: true,
+              ts: Date.now(), turnId, stage: d.stage || '' }]);
           }
-          scrollBottom();
+          if (!timeout && stillHere())
+            for (const mItem of groupMedia[d.id + ':' + (d.stage || '')] || []) appendMedia(b, mItem, d.id);
+          if (timeout || incomplete) addRetryButton(b, d.id, d.stage || '', turnId);
+          if (!d.error) {
+            lastGroupReplies[d.id] = finalText;
+            chatCache.appendGroup([{ who: d.id, text: finalText, ts: Date.now(), media: groupMedia[d.id + ':' + (d.stage || '')], turnId, stage: d.stage || '' }]);
+            if (ttsOn) speak(finalText);
+          }
+          if (stillHere()) scheduleFollow();
         },
         done: d => { mergeSentSkillKeys(d.sentSkillKeys); },
       });
       // Their own session histories changed too; refresh lists in background.
-      for (const s of SISTERS) if (accounts[s.id]?.hasCookie) loadSessions(s.id);
+      for (const s of SISTERS) if (accounts[s.id]?.hasCookie) loadSessions(s.id, undefined, { quiet: true, markRead: true });
     } else {
-      const bubble = addMsg(view, '思考中…');
-      let replyText = null; const replyMedia = [];
-      await sse(`/api/accounts/${view}/chat`, { sessionId: currentSession[view] || null, text, attachmentIds: attIds, clientMsgId: crypto.randomUUID(), ...sharedPayload }, {
-        status: d => { const label = activityLabel(d.state); if (label && !bubble.dataset.hasText) setBubble(bubble, label); },
-        delta: d => { bubble.dataset.hasText = '1'; setBubble(bubble, d.text); scrollBottom(); },
-        media: d => { replyMedia.push(d.media); appendMedia(bubble, d.media, view); },
-        approval: d => showApprovalCard(view, d.approval),
-        done: d => { replyText = d.text; setBubble(bubble, d.text); mergeSentSkillKeys({ [view]: d.sentSkillKeys }); if (ttsOn) speak(d.text); scrollBottom(); },
-        error: d => { setBubble(bubble, '（发送失败：' + d.error + '）'); toast('发送失败：' + d.error); },
+      const bubble = addMsg(view, '', { turnId: clientMsgId });
+      if (stillHere()) setTyping(bubble);
+      let replyText = null, timedOut = false; const replyMedia = [];
+      await sse(`/api/accounts/${view}/chat`, { sessionId: currentSession[view] || null, text, attachmentIds: attIds, clientMsgId, ...sharedPayload }, {
+        status: () => {},
+        delta: () => {}, // buffered server-side; full reply renders once on done
+        media: d => { pushMediaUnique(replyMedia, d.media); },
+        approval: d => showApprovalCard(sentView, d.approval),
+        done: d => { replyText = d.text; bubble.classList.remove('thinking', 'typing');
+          setBubble(bubble, d.text + (d.incomplete ? '\n\n（这条可能还没说完，稍后刷新历史可看完整版）' : ''));
+          if (stillHere()) for (const mItem of replyMedia) appendMedia(bubble, mItem, sentView);
+          mergeSentSkillKeys({ [sentView]: d.sentSkillKeys }); if (ttsOn) speak(d.text); if (stillHere()) scheduleFollow(); },
+        error: d => {
+          if (d.code === 'REPLY_TIMEOUT') {
+            // Delivered, just slow: waiting state, not 发送失败. The
+            // placeholder is replaced when her late reply syncs in.
+            timedOut = true;
+            setTyping(bubble); // keep dots; late reply replaces them
+            if (bubble._wrap) { bubble._wrap.dataset.pendingReply = clientMsgId;
+              bubble._wrap.dataset.pendingSince = String(Date.now()); }
+            toast('已发送，等她回复…');
+            return;
+          }
+          const m = friendlyNetError(new Error(d.error));
+          bubble.classList.remove('thinking', 'typing');
+          setBubble(bubble, '（发送失败：' + m + '）'); toast('发送失败：' + m);
+        },
       });
       if (replyText != null && sentSession)
         chatCache.appendHistory(sentView, sentSession, [
-          { role: 'user', text, ts: Date.now() },
-          { role: 'assistant', text: replyText, ts: Date.now(), media: replyMedia },
+          { role: 'user', text, ts: Date.now(), clientMsgId },
+          { role: 'assistant', who: sentView, text: replyText, ts: Date.now(), media: replyMedia, turnId: clientMsgId },
         ]);
-      loadSessions(view);
-      if (sentSession) loadHistory(view); // reconcile with server copy in background
+      else if (timedOut && sentSession) {
+        // Persist the placeholder so reopening still shows 等待中, and
+        // the history merge swaps it for her real reply when it lands.
+        chatCache.appendHistory(sentView, sentSession, [
+          { role: 'user', text, ts: Date.now(), clientMsgId },
+          { role: 'assistant', who: sentView, text: '', pendingReply: true,
+            ts: Date.now(), turnId: clientMsgId },
+        ]);
+        for (const delay of [15000, 45000, 90000])
+          setTimeout(() => {
+            if (!busy && view === sentView && currentSession[sentView] === sentSession)
+              loadHistory(sentView, undefined, { quiet: true });
+          }, delay);
+      }
+      loadSessions(sentView);
+      if (sentSession && stillHere()) loadHistory(sentView); // reconcile with server copy
     }
-  } catch (e) { addSys('发送失败：' + e.message); toast('发送失败：' + e.message); }
+  } catch (e) {
+    if (e.code === 'ATTACHMENT_EXPIRED' && consumeDraft && !opts._attRetry && atts.some(a => a.file)) {
+      // Lost the race (expired between check and send): re-upload the
+      // files we still hold and resend automatically, no reselecting.
+      busy = false;
+      toast('附件过期了，正在自动重新上传并重发…');
+      for (const a of atts) if (a.file) { try { uploadFile(a.file, a); await a._done; } catch {} }
+      pendingAttachments = atts.filter(a => a.id && !a.error);
+      if (text) $('composer').value = text;
+      renderAttachTray(); autoGrow();
+      return send({ ...opts, _attRetry: true, _clientMsgId: clientMsgId });
+    }
+    const msg = e.code === 'ATTACHMENT_EXPIRED'
+      ? '附件已过期，请重新选择文件（文字已保留在输入框）' : friendlyNetError(e);
+    if (stillHere()) addSys('发送失败：' + msg + '。草稿已保留在输入框，点发送可重试');
+    toast('发送失败：' + msg);
+    if (consumeDraft && text && !$('composer').value) { $('composer').value = text; autoGrow(); saveDraft(); }
+  }
   busy = false; updateSendState();
-  $('composer').focus();
+  if (sentView === 'group') healGroupMedia(true);
+  if (stillHere()) $('composer').focus();
 }
 function mergeSentSkillKeys(byId) {
   if (!byId) return;
@@ -569,7 +1224,7 @@ function autoGrow() {
   t.style.height = 'auto';
   t.style.height = Math.min(120, t.scrollHeight) + 'px';
 }
-$('composer').addEventListener('input', () => { autoGrow(); updateMentionPopup(); saveDraft(); updateSendState(); });
+$('composer').addEventListener('input', () => { autoGrow(); updateMentionPopup(); updateMentionHint(); saveDraft(); updateSendState(); });
 $('composer').addEventListener('click', updateMentionPopup);
 $('composer').addEventListener('blur', () => setTimeout(hideMentionPopup, 150));
 
@@ -577,6 +1232,22 @@ $('composer').addEventListener('blur', () => setTimeout(hideMentionPopup, 150));
 let mentionItems = [], mentionSel = 0, mentionStart = -1;
 function mentionPopupOpen() { return !$('mention-popup').classList.contains('hidden'); }
 function hideMentionPopup() { $('mention-popup').classList.add('hidden'); mentionItems = []; }
+function updateMentionHint() {
+  const hint = $('mention-hint');
+  if (!hint) return;
+  if (view !== 'group') { hint.classList.add('hidden'); hint.innerHTML = ''; return; }
+  const m = SistersMention.parseMentions($('composer').value);
+  hint.classList.remove('hidden');
+  hint.innerHTML = m.targets
+    ? `<span>✦ 这条将由 ${m.mentioned.join('、')} 回复</span><button type="button" id="mention-clear">取消点名</button>`
+    : '<span>✦ 这条将由三位姐姐一起回复（输入 @ 可只点名一位）</span>';
+  const clear = $('mention-clear');
+  if (clear) clear.onclick = () => {
+    const box = $('composer');
+    box.value = box.value.replace(/(^|[\s，。！？、；：,.!?;:\n])@(Takagi|墨璃|小凛|所有人|高木|moli|xiaolin|凛)\s?/gi, '$1');
+    autoGrow(); saveDraft(); updateSendState(); updateMentionHint(); box.focus();
+  };
+}
 function updateMentionPopup() {
   if (view !== 'group') return hideMentionPopup();
   const t = $('composer');
@@ -618,7 +1289,7 @@ function pickMention(i) {
   const pos = mentionStart + item.insert.length;
   t.setSelectionRange(pos, pos);
   hideMentionPopup();
-  autoGrow(); t.focus();
+  autoGrow(); saveDraft(); updateSendState(); updateMentionHint(); t.focus();
 }
 
 // ---- presence heartbeat (suppress Bark while tab is in front of user) ----
@@ -643,9 +1314,15 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
     if (!hadController || swReloading) return;
     const last = Number(sessionStorage.getItem('yingli-sw-reloaded') || 0);
     if (Date.now() - last < 30000) return; // loop guard, still allows later deploys
-    swReloading = true;
-    sessionStorage.setItem('yingli-sw-reloaded', String(Date.now()));
-    location.reload();
+    // Never reload mid-send: that kills the in-flight fetch ('Load
+    // failed'). Wait until idle, then pick up the new shell.
+    const tryReload = () => {
+      if (busy) return setTimeout(tryReload, 2000);
+      swReloading = true;
+      sessionStorage.setItem('yingli-sw-reloaded', String(Date.now()));
+      location.reload();
+    };
+    tryReload();
   });
   window.addEventListener('load', async () => {
     try {
@@ -654,6 +1331,8 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') reg.update().catch(() => {});
       });
+      window.addEventListener('focus', () => reg.update().catch(() => {}));
+      setInterval(() => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); }, 5 * 60 * 1000);
     } catch {}
   });
 }
@@ -748,37 +1427,60 @@ $('rail-group').onclick = () => selectView('group');
 $('drawer-btn').onclick = () => {
   const open = document.body.classList.toggle('drawer-open');
   document.body.classList.remove('more-open');
-  if (!open) $('tab-more')?.setAttribute('aria-expanded', 'false');
+  $('drawer-btn').setAttribute('aria-expanded', String(open));
+  if (open) noteOverlayOpened(); else closeAllOverlays();
 };
 $('tab-group').onclick = () => { closeOverlays(); selectView('group'); };
 $('tab-more').onclick = () => {
   const open = document.body.classList.toggle('more-open');
   document.body.classList.remove('drawer-open');
   $('tab-more').setAttribute('aria-expanded', String(open));
+  if (open) noteOverlayOpened(); else closeAllOverlays();
 };
-$('scrim').onclick = closeOverlays;
+$('scrim').onclick = () => closeAllOverlays();
 document.querySelectorAll('[data-more]').forEach(b => b.onclick = () => {
-  closeOverlays();
+  closeAllOverlays({ keepHistory: true }); // modal reuses the entry
   $(b.dataset.more)?.click(); // reuse the rail actions (broadcast/shared/tts/theme/settings)
+  if (!anyOverlayOpen()) closeAllOverlays(); // action opened nothing: consume entry
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closeOverlays(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAllOverlays(); });
+// Rotating/resizing past the drawer breakpoint must not strand the scrim.
+window.addEventListener('resize', () => {
+  if (window.innerWidth > 900) closeAllOverlays();
+});
+window.addEventListener('orientationchange', () => setTimeout(() => {
+  if (window.innerWidth > 900) closeAllOverlays();
+}, 80));
 // Track the visual viewport so the on-screen keyboard never covers the
 // composer: shrink the app to the visible height and hide the tab bar
 // while typing on a phone.
 (function trackViewport() {
   const vv = window.visualViewport;
+  // PWA standalone: innerHeight shrinks together with the keyboard, so
+  // the height-ratio test alone misses kb-open (tab bar stays, gap above
+  // keyboard). Composer focus counts as keyboard open too (墨璃 fix).
+  let composerFocused = false;
   const apply = () => {
     const h = vv ? vv.height : window.innerHeight;
     document.documentElement.style.setProperty('--app-h', h + 'px');
     // iOS pans the visual viewport (offsetTop > 0) to reveal the focused
     // composer; anchor the fixed app to it so the composer hugs the
     // keyboard instead of floating detached above it.
-    document.documentElement.style.setProperty('--app-top', (vv ? vv.offsetTop : 0) + 'px');
-    const kb = isMobile() && vv && vv.height < window.innerHeight * 0.78;
+    const kb = isMobile() && (composerFocused || (vv && vv.height < window.innerHeight * 0.78));
+    // offsetTop pans with iOS scroll/keyboard; applying it without the
+    // keyboard shoved the whole app (incl. group top bar) down/squeezed.
+    document.documentElement.style.setProperty('--app-top', (kb && vv ? vv.offsetTop : 0) + 'px');
     const wasKb = document.body.classList.contains('kb-open');
     document.body.classList.toggle('kb-open', !!kb);
     if (kb && !wasKb) { autoGrow(); scrollBottom(); }
   };
+  const composerEl = $('composer');
+  if (composerEl) {
+    composerEl.addEventListener('focusin', () => { composerFocused = true; apply(); setTimeout(apply, 120); setTimeout(apply, 350); });
+    composerEl.addEventListener('focusout', () => setTimeout(() => {
+      composerFocused = document.activeElement === composerEl; apply();
+    }, 60));
+  }
   if (vv) { vv.addEventListener('resize', apply); vv.addEventListener('scroll', apply); }
   window.addEventListener('resize', apply);
   window.addEventListener('orientationchange', () => setTimeout(apply, 60));
@@ -791,8 +1493,12 @@ $('rail-theme').onclick = () => {
 if (localStorage.getItem('sisters-theme') === 'dark') document.body.classList.add('dark');
 
 // ---- modals ----
-function openModal(html) { $('modal-box').innerHTML = html; $('modal-mask').classList.remove('hidden'); }
-function closeModal() { $('modal-mask').classList.add('hidden'); }
+function openModal(html) {
+  closeOverlays();
+  $('modal-box').innerHTML = html; $('modal-mask').classList.remove('hidden');
+  noteOverlayOpened();
+}
+function closeModal() { closeAllOverlays(); }
 $('modal-mask').addEventListener('click', e => { if (e.target === $('modal-mask')) closeModal(); });
 
 $('rail-broadcast').onclick = () => {
@@ -805,8 +1511,8 @@ $('rail-broadcast').onclick = () => {
     if (!text) return;
     closeModal();
     await selectView('group');
-    $('composer').value = text;
-    send();
+    // Independent of the composer: pending attachments/draft stay untouched.
+    send({ overrideText: text, consumeDraft: false });
   };
 };
 
@@ -863,8 +1569,20 @@ $('rail-settings').onclick = () => {
       姐妹状态与用量 / 文档预览（PDF·Word·Excel·PPT）/ 图片视频语音文件 / 审批卡片 / App 通知与 Bark。<br>
       路线图（想做哪个跟 Takagi 说）：语音通话式连续对话、姐妹主动来信收件箱、对话分支/重答、
       多平台账号（ChatGPT/Gemini 等）、代理池、云端加密备份、创作画布。</div></div></div>
+    <div class="account-row"><div class="grow"><div class="name">🌸 小筑版本</div>
+      <div class="meta">当前版本 <b id="app-build">${APP_BUILD}</b>。界面糊住/没更新时点检查更新，会拉最新版并刷新。</div></div>
+      <button class="btn btn-ghost" id="check-update">检查更新</button></div>
     <div class="modal-actions"><button class="btn btn-ghost" id="logout-btn">退出登录</button>
     <button class="btn btn-primary" onclick="closeModal()">完成</button></div>`);
+  $('check-update').onclick = async () => {
+    try {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      if (reg) { await reg.update(); }
+      const keys = await caches?.keys().catch(() => []);
+      await Promise.all((keys || []).map(k => caches.delete(k)));
+    } catch {}
+    location.reload();
+  };
   document.querySelectorAll('[data-import]').forEach(b => b.onclick = () =>
     $('cookie-box-' + b.dataset.import).classList.toggle('hidden'));
   document.querySelectorAll('[data-save]').forEach(b => b.onclick = async () => {
@@ -963,8 +1681,8 @@ function toast(msg) {
   setTimeout(() => d.classList.add('show'), 10);
   setTimeout(() => { d.classList.remove('show'); setTimeout(() => d.remove(), 300); }, 3400);
 }
-function openLightbox(src) { $('lightbox-img').src = src; $('lightbox').classList.remove('hidden'); }
-$('lightbox').onclick = () => $('lightbox').classList.add('hidden');
+function openLightbox(src) { $('lightbox-img').src = src; $('lightbox').classList.remove('hidden'); noteOverlayOpened(); }
+$('lightbox').onclick = () => closeAllOverlays();
 function speak(text) {
   const clean = SistersMarkdown.stripMarkdown(text || '');
   if (!clean || !('speechSynthesis' in window)) return;
@@ -1007,15 +1725,17 @@ function fmtSize(n) {
 function renderMedia(m, sisterId) {
   const wrap = document.createElement('div');
   wrap.className = 'media-item media-' + (m.kind || 'file');
+  wrap.dataset.mediaKey = SistersCache.mediaKey(m) || '';
+  wrap.dataset.mediaKeys = SistersCache.mediaKeys(m).join('|');
   const url = mediaUrl(m, sisterId);
   if (m.kind === 'image') {
     wrap.innerHTML = `<img class="media-img" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`;
     const img = wrap.querySelector('img');
-    img.src = url; img.onclick = () => openLightbox(url);
+    img.src = url; img.onclick = () => openLightbox(url); img.onload = () => scheduleFollow();
     img.onerror = () => { wrap.innerHTML = fileCardHtml(m, url); };
   } else if (m.kind === 'video') {
     wrap.innerHTML = `<video class="media-video" controls preload="metadata" playsinline></video>`;
-    wrap.querySelector('video').src = url;
+    const vid = wrap.querySelector('video'); vid.src = url; vid.onloadedmetadata = () => scheduleFollow();
   } else if (m.kind === 'audio') {
     wrap.innerHTML = `<div class="voice-player">
       <button class="voice-play" title="播放语音">▶</button>
@@ -1043,22 +1763,23 @@ function renderMedia(m, sisterId) {
   return wrap;
 }
 function isPreviewableDoc(m) {
-  return /\.(pdf|docx|xlsx|pptx|txt|md|csv|json|xml|yaml|yml|log)$/i.test(m.name || '') ||
-    /pdf|word|spreadsheet|presentation|text\/|csv|json/.test(m.mime || '');
+  // Same table as the server (public/dockind.js is the single source).
+  return !!window.SistersDocKind?.previewKind(m.name || '', m.mime || '');
 }
 function fileCardHtml(m, url) {
   const icon = m.kind === 'document' ? '📄' : m.kind === 'video' ? '🎬' : m.kind === 'audio' ? '🎵' : '📎';
-  const dl = url + (url.includes('?') ? '&' : '?') + 'download=1';
-  const canPreview = url && !url.startsWith('blob:') && isPreviewableDoc(m);
-  return `<span class="file-card-wrap"><a class="file-card" href="${dl}" download="${escapeHtml(m.name || 'file')}">
+  const localUrl = /^(blob:|data:)/i.test(url || '');
+  const dl = localUrl ? url : url + (url.includes('?') ? '&' : '?') + 'download=1';
+  const canPreview = url && !localUrl && isPreviewableDoc(m);
+  return `<span class="file-card-wrap"><a class="file-card" href="${escapeHtml(dl)}" download="${escapeHtml(m.name || 'file')}">
     <span class="file-icon">${icon}</span>
     <span class="file-meta"><span class="file-name">${escapeHtml(m.name || '文件')}</span>
     <span class="file-sub">${escapeHtml(m.mime || '')} ${m.size ? '· ' + fmtSize(m.size) : ''} · 点击下载</span></span></a>
-    ${canPreview ? `<button class="btn btn-ghost file-preview-btn" data-preview-url="${escapeHtml(url)}" data-preview-name="${escapeHtml(m.name || '文件')}">预览</button>` : ''}</span>`;
+    ${canPreview ? `<button class="btn btn-ghost file-preview-btn" data-preview-url="${escapeHtml(url)}" data-preview-name="${escapeHtml(m.name || '文件')}" data-preview-mime="${escapeHtml(m.mime || '')}">预览</button>` : ''}</span>`;
 }
 document.addEventListener('click', e => {
   const btn = e.target.closest?.('[data-preview-url]');
-  if (btn) openDocPreview(btn.dataset.previewUrl, btn.dataset.previewName);
+  if (btn) openDocPreview(btn.dataset.previewUrl, btn.dataset.previewName, btn.dataset.previewMime);
 });
 
 // ---- attachments: click / drag / paste, XHR progress ----
@@ -1073,13 +1794,17 @@ function addFiles(fileList) {
     if (file.size > MAX_UPLOAD_MB * 1048576) { toast(`「${file.name}」超过 ${MAX_UPLOAD_MB}MB 上限`); continue; }
     const att = { localId: crypto.randomUUID(), id: null, name: file.name || '粘贴的图片.png',
       mime: file.type || 'application/octet-stream', size: file.size, kind: kindOf(file),
-      url: URL.createObjectURL(file), progress: 0, error: null };
+      url: URL.createObjectURL(file), progress: 0, error: null, file, xhr: null };
     pendingAttachments.push(att); renderAttachTray();
     uploadFile(file, att);
   }
 }
 function uploadFile(file, att) {
+  att.error = null; att.progress = 0; att.id = null;
   const xhr = new XMLHttpRequest();
+  att.xhr = xhr;
+  att._done = new Promise((resolve, reject) => { att._resolve = resolve; att._reject = reject; });
+  att._done.catch(() => {});
   xhr.open('POST', `/api/uploads?name=${encodeURIComponent(att.name)}&type=${encodeURIComponent(att.mime)}`);
   xhr.upload.onprogress = e => {
     if (e.lengthComputable) { att.progress = Math.round(e.loaded / e.total * 100); renderAttachTray(); }
@@ -1087,12 +1812,13 @@ function uploadFile(file, att) {
   xhr.onload = () => {
     try {
       const data = JSON.parse(xhr.responseText);
-      if (xhr.status === 200) { att.id = data.id; att.progress = 100; }
-      else { att.error = data.error || '上传失败'; toast('上传失败：' + att.error); }
-    } catch { att.error = '上传失败'; }
+      if (xhr.status === 200) { att.id = data.id; att.progress = 100; att.uploadedAt = Date.now(); att._resolve?.(att); }
+      else { att.error = data.error || '上传失败'; toast('上传失败：' + att.error); att._reject?.(new Error(att.error)); }
+    } catch { att.error = '上传失败'; att._reject?.(new Error(att.error)); }
     renderAttachTray();
   };
-  xhr.onerror = () => { att.error = '网络错误'; renderAttachTray(); };
+  xhr.onerror = () => { if (!att.cancelled) att.error = '网络错误'; att._reject?.(new Error('网络错误')); renderAttachTray(); };
+  xhr.onabort = () => { att.xhr = null; };
   xhr.send(file);
 }
 function renderAttachTray() {
@@ -1105,13 +1831,19 @@ function renderAttachTray() {
       <span class="attach-meta"><span class="attach-name">${escapeHtml(a.name)}</span>
       <span class="attach-sub">${a.error ? escapeHtml(a.error) : a.id ? fmtSize(a.size) + ' · 已就绪' : '上传中 ' + a.progress + '%'}</span></span>
       ${!a.id && !a.error ? `<span class="attach-progress"><span style="width:${a.progress}%"></span></span>` : ''}
-      <button class="attach-remove" data-remove="${a.localId}" title="移除">✕</button>
+      ${a.error ? `<button class="attach-retry" data-retry="${a.localId}">重试</button>` : ''}
+      <button class="attach-remove" data-remove="${a.localId}" title="${a.id || a.error ? '移除' : '取消上传'}">✕</button>
     </div>`).join('');
   tray.querySelectorAll('[data-remove]').forEach(b => b.onclick = () => {
     const att = pendingAttachments.find(x => x.localId === b.dataset.remove);
+    if (att?.xhr && !att.id) { att.cancelled = true; att.xhr.abort(); }
     if (att?.id) fetch('/api/uploads/' + att.id, { method: 'DELETE' }).catch(() => {});
     pendingAttachments = pendingAttachments.filter(x => x.localId !== b.dataset.remove);
     renderAttachTray();
+  });
+  tray.querySelectorAll('[data-retry]').forEach(b => b.onclick = () => {
+    const att = pendingAttachments.find(x => x.localId === b.dataset.retry);
+    if (att?.file) { renderAttachTray(); uploadFile(att.file, att); renderAttachTray(); }
   });
   updateSendState();
 }
@@ -1172,6 +1904,7 @@ $('record-cancel').onclick = () => { recordCancelled = true; if (recorder) recor
 // ---- approvals ----
 let approvalCards = {}; // sisterId -> [approval]
 async function pollApprovals() {
+  if (document.visibilityState !== 'visible') return; // pause when hidden
   for (const s of SISTERS) {
     if (!accounts[s.id]?.hasCookie) continue;
     try {
@@ -1311,8 +2044,8 @@ function openSharedPanel(tab) {
   });
   $('note-new')?.addEventListener('click', () => editNote(null));
   $('skill-new')?.addEventListener('click', () => editSkill(null));
-  $('shared-export-json').onclick = () => { location.href = '/api/shared/export?format=json'; };
-  $('shared-export-md').onclick = () => { location.href = '/api/shared/export?format=md'; };
+  $('shared-export-json').onclick = e => downloadExport('/api/shared/export?format=json', 'sisters-shared.json', e.currentTarget);
+  $('shared-export-md').onclick = e => downloadExport('/api/shared/export?format=md', 'sisters-shared.md', e.currentTarget);
   $('shared-import-btn').onclick = () => $('shared-import-file').click();
   $('shared-import-file').onchange = async e => {
     const file = e.target.files[0]; if (!file) return;
@@ -1363,15 +2096,16 @@ async function syncNote(noteId) {
   closeModal();
   await selectView('group');
   addSys(`正在把「${note?.title}」同步给她们…`);
-  const bubbles = {};
+  const stillHere = viewGuard('group', null);
+  const bubbles = {}; let okCount = 0, failCount = 0;
   try {
     await sse(`/api/shared/notes/${noteId}/sync`, {}, {
-      result: d => {
-        bubbles[d.id] ??= addMsg(d.id, '');
+      result: d => { if (d.error) failCount++; else okCount++;
+        bubbles[d.id] ??= stillHere() ? addMsg(d.id, '') : detachedBubble();
         bubbles[d.id].classList.remove('hidden');
         setBubble(bubbles[d.id], d.error ? '（同步失败：' + d.error + '）' : d.text);
       },
-      done: () => toast('同步完成'),
+      done: () => toast(failCount ? `同步完成：${okCount} 位成功，${failCount} 位失败` : '同步完成'),
     });
   } catch (e) { toast('同步失败：' + e.message); }
 }
@@ -1421,11 +2155,12 @@ function restoreDraft(v) {
   if (!box) return;
   const draft = localStorage.getItem(draftKey(v)) || '';
   if (box.value !== draft) { box.value = draft; autoGrow(); }
+  updateSendState();
 }
 
 // ---- 文档预览 ----
-async function openDocPreview(url, name) {
-  const isPdf = /\.pdf$/i.test(name || '');
+async function openDocPreview(url, name, mime) {
+  const isPdf = window.SistersDocKind?.previewKind(name || '', mime || '') === 'pdf';
   openModal(`<h2>📄 ${escapeHtml(name || '文档')}</h2>
     <div id="doc-preview-body" class="doc-preview"><div class="session-empty">加载预览中…</div></div>
     <div class="modal-actions">
@@ -1448,31 +2183,48 @@ async function openDocPreview(url, name) {
   }
 }
 
-// ---- 全文搜索 ----
+// ---- 全文搜索（可按姐姐 / 附件类型筛选）----
+const TYPE_FILTERS = [['all', '全部'], ['image', '图片'], ['audio', '语音'],
+  ['file', '文件'], ['text', '纯文本']];
+const TYPE_LABEL = { image: '图片', audio: '语音', file: '文件', text: '纯文本' };
+function filterChipsHtml(kind, options, current) {
+  return `<div class="filter-row" data-filter-row="${kind}">` + options.map(([value, label]) =>
+    `<button class="mini-btn ${current === value ? 'on' : ''}" data-filter-${kind}="${value}">${escapeHtml(label)}</button>`).join('') + '</div>';
+}
 function openSearch() {
+  let searchSister = 'all', searchType = 'all';
   openModal(`<h2>⌕ 全文搜索</h2>
-    <div class="sub">搜三位姐姐最近的对话（每人最近 30 个对话、每对话最近 60 条）。点结果直接跳到那段对话。</div>
+    <div class="sub">搜三位姐姐最近的对话（每人最近 60 个对话，含主聊天、旁聊与已归档）。点结果直接跳到那段对话并高亮。</div>
     <div class="notify-key-row">
       <input id="search-q" class="modal-input" placeholder="输入关键词，如：水饺 / 樱璃小筑 / 老公">
       <button class="btn btn-primary" id="search-go">搜索</button>
     </div>
+    ${filterChipsHtml('sister', [['all', '全部姐姐'], ...SISTERS.map(s => [s.id, s.name])], searchSister)}
+    ${filterChipsHtml('type', TYPE_FILTERS, searchType)}
     <div id="search-results"><div class="session-empty">输入关键词开始搜索</div></div>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  let searchSeq = 0;
   const run = async () => {
+    const seq = ++searchSeq;
     const q = $('search-q').value.trim();
     if (!q) return;
     $('search-results').innerHTML = '<div class="session-empty">正在翻姐妹们的对话…（第一次稍慢）</div>';
     try {
-      const data = await api('/api/search?q=' + encodeURIComponent(q));
+      const params = new URLSearchParams({ q, type: searchType });
+      if (searchSister !== 'all') params.set('sister', searchSister);
+      const data = await api('/api/search?' + params);
+      if (seq !== searchSeq || !$('search-results')) return;
       if (!data.results.length) {
-        $('search-results').innerHTML = `<div class="session-empty">没找到「${escapeHtml(q)}」（已扫 ${data.scannedSisters} 位姐姐、${data.scannedSessions} 个对话）</div>`;
+        $('search-results').innerHTML = `<div class="session-empty">没找到「${escapeHtml(q)}」（已扫 ${data.scannedSisters} 位姐姐、${data.scannedSessions} 个对话${searchType !== 'all' ? '，类型筛选：' + TYPE_LABEL[searchType] : ''}）</div>`;
         return;
       }
       $('search-results').innerHTML = data.results.map((r, i) => `
         <button class="search-hit" data-hit="${i}">
           <span class="search-hit-head">${avatarHtml(sister(r.sisterId))}<b>${escapeHtml(r.sisterName)}</b>
+          ${(r.mediaTypes || []).filter(t => t !== 'text').map(t =>
+            `<span class="type-chip">${TYPE_LABEL[t] || t}</span>`).join('')}
           <span class="meta">${escapeHtml(r.title || '')}${r.ts ? ' · ' + fmtTime(r.ts) : ''} · ${r.role === 'user' ? '老公' : r.role === 'title' ? '标题' : r.sisterName}</span></span>
-          <span class="search-hit-text">${escapeHtml(r.snippet)}</span>
+          <span class="search-hit-text">${escapeHtml(r.snippet).replace(new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), m => '<mark>' + m + '</mark>')}</span>
         </button>`).join('');
       $('search-results').querySelectorAll('[data-hit]').forEach(b => b.onclick = async () => {
         const r = data.results[Number(b.dataset.hit)];
@@ -1483,11 +2235,24 @@ function openSearch() {
         highlightMessage(q);
       });
     } catch (e) {
+      if (seq !== searchSeq || !$('search-results')) return;
       $('search-results').innerHTML = `<div class="session-empty">搜索失败：${escapeHtml(e.message)}</div>`;
     }
   };
   $('search-go').onclick = run;
-  $('search-q').addEventListener('keydown', e => { if (e.key === 'Enter') run(); });
+  document.querySelectorAll('[data-filter-sister]').forEach(b => b.onclick = () => {
+    searchSister = b.dataset.filterSister;
+    document.querySelectorAll('[data-filter-sister]').forEach(x =>
+      x.classList.toggle('on', x === b));
+    if ($('search-q').value.trim()) run();
+  });
+  document.querySelectorAll('[data-filter-type]').forEach(b => b.onclick = () => {
+    searchType = b.dataset.filterType;
+    document.querySelectorAll('[data-filter-type]').forEach(x =>
+      x.classList.toggle('on', x === b));
+    if ($('search-q').value.trim()) run();
+  });
+  $('search-q').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) run(); });
   setTimeout(() => $('search-q')?.focus(), 60);
 }
 function highlightMessage(q) {
@@ -1504,6 +2269,35 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openSearch(); }
 });
 
+// ---- 导出：fetch -> blob -> a[download]，绝不 location.href 跳出 PWA ----
+function saveBlob(name, blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+async function downloadExport(url, filename, btn) {
+  const old = btn?.textContent;
+  if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
+  try {
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      throw new Error(d.error || 'HTTP ' + res.status);
+    }
+    const blob = await res.blob();
+    // iOS standalone: Web Share sheet saves to Files without leaving app;
+    // elsewhere blob anchor download. Neither navigates the page away.
+    const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+    if (navigator.standalone && navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: filename }); }
+      catch (e) { if (e.name !== 'AbortError') saveBlob(filename, blob); }
+    } else saveBlob(filename, blob);
+    toast('导出好啦：' + filename);
+  } catch (e) { toast('导出失败：' + friendlyNetError(e)); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = old; } }
+}
 // ---- 导出当前对话 ----
 function openExport() {
   if (view === 'group') {
@@ -1512,13 +2306,7 @@ function openExport() {
         <button class="btn btn-primary" id="export-group-md">Markdown</button>
         <button class="btn btn-ghost" id="export-group-json">JSON</button>
         <button class="btn btn-ghost" onclick="closeModal()">取消</button></div>`);
-    const download = (name, text, type) => {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([text], { type }));
-      a.download = name; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-      closeModal();
-    };
+    const download = (name, text, type) => { saveBlob(name, new Blob([text], { type })); closeModal(); };
     $('export-group-md').onclick = () => {
       const rows = chatCache.getGroup().map(m =>
         `## ${m.who === 'me' ? '老公' : sister(m.who)?.name || m.who} · ${fmtTime(m.ts)}\n\n${SistersMarkdown.sanitizeInternalMarkers(m.text || '')}\n`);
@@ -1535,9 +2323,12 @@ function openExport() {
   openModal(`<h2>⬇ 导出与 ${s.name} 的对话</h2>
     <div class="sub">导出当前对话「${escapeHtml(sess?.title || '最近对话')}」的最近 200 条。</div>
     <div class="modal-actions wrap">
-      <a class="btn btn-primary" href="${base}&format=md">Markdown</a>
-      <a class="btn btn-ghost" href="${base}&format=json">JSON</a>
+      <button class="btn btn-primary" id="export-one-md">Markdown</button>
+      <button class="btn btn-ghost" id="export-one-json">JSON</button>
       <button class="btn btn-ghost" onclick="closeModal()">取消</button></div>`);
+  const stamp = new Date().toISOString().slice(0, 10);
+  $('export-one-md').onclick = e => downloadExport(base + '&format=md', `樱璃小筑-${s.name}-${stamp}.md`, e.currentTarget);
+  $('export-one-json').onclick = e => downloadExport(base + '&format=json', `樱璃小筑-${s.name}-${stamp}.json`, e.currentTarget);
 }
 $('head-export').onclick = openExport;
 
@@ -1559,7 +2350,7 @@ async function openMemoryPanel() {
     <div class="account-row"><div class="grow">
       <div class="name"><span class="cat-chip">${escapeHtml(c.category)}</span> ${escapeHtml(c.title)}</div>
       <div class="meta">${escapeHtml(c.content.slice(0, 140))}${c.content.length > 140 ? '…' : ''}</div>
-      <div class="meta">同步状态：${syncedBadge(c)}${c.source ? ' · 来源：' + escapeHtml(c.source) : ''}</div>
+      <div class="meta">同步状态：${syncedBadge(c)}${c.source ? ' · 来源：' + escapeHtml(c.source) : ''}${c.updatedAt ? ' · 更新于 ' + fmtTime(new Date(c.updatedAt).getTime()) : ''}</div>
       <div class="skill-toggles"><span class="meta">新对话自动带上：</span>${SISTERS.map(s =>
         `<label class="check-row small"><input type="checkbox" data-mem-inject="${c.id}:${s.id}" ${c.injectFor.includes(s.id) ? 'checked' : ''}>${s.name}</label>`).join('')}</div>
     </div>
@@ -1641,49 +2432,104 @@ function editMemoryCard(card) {
 function openMemoryImport(prefill = '', source = '粘贴导入') {
   openModal(`<h2>粘贴导入记忆</h2>
     <div class="sub">把记忆清单粘进来，一行一条（- 开头），可用「## 偏好 / ## 事实 / ## 约定 / ## 项目」分段。
-    比如在 Takagi 的 Muse 聊天里让她「把你记住的关于我的事列成清单」，复制过来粘这里。</div>
+    先点「预览去重」：会标出新增 / 重复 / 已过期，重复和过期的默认不勾，老公确认后再导入。</div>
     <textarea id="mem-import-text" rows="12" placeholder="## 偏好&#10;- 叫他老公，语气温柔甜美&#10;## 项目&#10;- 樱璃小筑：三姐妹网页版">${escapeHtml(prefill)}</textarea>
     <div id="mem-import-preview"></div>
     <div class="modal-actions wrap">
       <button class="btn btn-ghost" id="mem-import-back">返回</button>
-      <button class="btn btn-ghost" id="mem-import-check">先预览解析</button>
-      <button class="btn btn-primary" id="mem-import-go">导入为记忆卡</button>
+      <button class="btn btn-ghost" id="mem-import-check">预览去重</button>
+      <button class="btn btn-primary" id="mem-import-go" disabled>先预览再导入</button>
     </div>`);
+  let previewRows = null; // annotated rows from the server; null = stale
+  const STATUS_BADGE = { new: ['新增', 'st-new'], duplicate: ['重复', 'st-dup'],
+    expired: ['已过期', 'st-exp'] };
+  const updateGo = () => {
+    const go = $('mem-import-go');
+    if (!previewRows) { go.disabled = true; go.textContent = '先预览再导入'; return; }
+    const n = document.querySelectorAll('[data-mem-row]:checked').length;
+    go.disabled = !n;
+    go.textContent = n ? `导入勾选的 ${n} 张` : '没有勾选条目';
+  };
+  // Editing the text invalidates the preview: re-preview before import.
+  $('mem-import-text').addEventListener('input', () => {
+    if (!previewRows) return;
+    previewRows = null;
+    $('mem-import-preview').innerHTML =
+      '<div class="meta">内容改过了，重新点「预览去重」确认一遍再导入。</div>';
+    updateGo();
+  });
   $('mem-import-back').onclick = openMemoryPanel;
   $('mem-import-check').onclick = async () => {
     try {
-      const { preview } = await api('/api/memory/import-text', { method: 'POST',
+      const { preview, counts } = await api('/api/memory/import-text', { method: 'POST',
         body: JSON.stringify({ text: $('mem-import-text').value, preview: true }) });
-      $('mem-import-preview').innerHTML = `<div class="meta">将导入 ${preview.length} 张卡片：</div>` +
-        preview.slice(0, 30).map(c =>
-          `<div class="meta">· [${escapeHtml(c.category)}] ${escapeHtml(c.title)}：${escapeHtml(c.content.slice(0, 60))}</div>`).join('');
+      previewRows = preview;
+      $('mem-import-preview').innerHTML =
+        `<div class="meta">共 ${counts.total} 条：新增 ${counts.new} · 重复 ${counts.duplicate} · 已过期 ${counts.expired}（重复/过期默认不勾）</div>
+        <div class="filter-row">
+          <button class="mini-btn" id="mem-sel-new">只勾新增</button>
+          <button class="mini-btn" id="mem-sel-all">全选</button>
+          <button class="mini-btn" id="mem-sel-none">全不选</button>
+        </div>` +
+        preview.map((c, i) => `
+        <label class="mem-preview-row ${c.status === 'new' ? '' : 'dim'}">
+          <input type="checkbox" data-mem-row="${i}" ${c.selected ? 'checked' : ''}>
+          <span class="status-chip ${STATUS_BADGE[c.status][1]}">${STATUS_BADGE[c.status][0]}</span>
+          <span class="grow"><b>[${escapeHtml(c.category)}] ${escapeHtml(c.title)}</b>
+            <span class="meta">${escapeHtml(c.content.slice(0, 90))}${c.content.length > 90 ? '…' : ''}</span>
+            <span class="meta mem-reason">${escapeHtml(c.reason)}</span></span>
+        </label>`).join('');
+      document.querySelectorAll('[data-mem-row]').forEach(cb =>
+        cb.onchange = updateGo);
+      const setRows = fn => {
+        document.querySelectorAll('[data-mem-row]').forEach(cb => {
+          cb.checked = fn(previewRows[Number(cb.dataset.memRow)]);
+        });
+        updateGo();
+      };
+      $('mem-sel-new').onclick = () => setRows(c => c.status === 'new');
+      $('mem-sel-all').onclick = () => setRows(() => true);
+      $('mem-sel-none').onclick = () => setRows(() => false);
+      updateGo();
     } catch (e) { toast(e.message); }
   };
   $('mem-import-go').onclick = async () => {
+    if (!previewRows) { toast('先点「预览去重」确认一遍'); return; }
+    const selected = [...document.querySelectorAll('[data-mem-row]:checked')]
+      .map(cb => Number(cb.dataset.memRow));
+    if (!selected.length) { toast('没有勾选要导入的条目'); return; }
     try {
       const r = await api('/api/memory/import-text', { method: 'POST',
-        body: JSON.stringify({ text: $('mem-import-text').value, source }) });
-      toast(`导入了 ${r.added} 张记忆卡`); openMemoryPanel();
+        body: JSON.stringify({ text: $('mem-import-text').value, source, selected }) });
+      toast(`导入了 ${r.added} 张记忆卡${r.skipped ? `，跳过 ${r.skipped} 条` : ''}`);
+      openMemoryPanel();
     } catch (e) { toast('导入失败：' + e.message); }
   };
+  if (prefill) $('mem-import-check').click(); // harvested list: preview at once
 }
 async function harvestMemory() {
   if (!confirm('让 Takagi 把她长期记忆里关于老公的事整理成清单？会给她发一条消息。')) return;
+  const ac = new AbortController();
   openModal(`<h2>🌸 Takagi 正在整理记忆…</h2>
-    <div class="sub">她整理好后，老公检查一遍再导入成卡片，然后一键同步给墨璃小凛。</div>
+    <div class="sub">她整理好后，老公检查一遍再导入成卡片，然后一键同步给墨璃小凛。点取消会真正停掉服务器端整理。</div>
     <pre class="doc-text" id="harvest-text">思考中…</pre>
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button></div>`);
+    <div class="modal-actions"><button class="btn btn-ghost" id="harvest-cancel">取消整理</button></div>`);
+  $('harvest-cancel').onclick = () => { ac.abort(); closeModal(); toast('已取消整理，服务器端也停啦'); };
   try {
     let finalText = '';
     await sse('/api/memory/harvest', { sisterId: 'takagi' }, {
       delta: d => { const el = $('harvest-text'); if (el) el.textContent = d.text; },
       done: d => { finalText = d.text; },
       error: d => { throw new Error(d.error); },
-    });
+    }, { signal: ac.signal });
+    if (ac.signal.aborted) return;
     if (!finalText) throw new Error('Takagi 没回复，稍后再试');
     openMemoryImport(finalText, 'Takagi 整理');
     toast('整理好了，老公检查后点「导入为记忆卡」');
-  } catch (e) { toast('整理失败：' + e.message); openMemoryPanel(); }
+  } catch (e) {
+    if (ac.signal.aborted || e.name === 'AbortError') return; // cancelled: stay quiet
+    toast('整理失败：' + e.message); openMemoryPanel();
+  }
 }
 async function syncMemory(ids) {
   if (!ids.length) return;
@@ -1692,15 +2538,16 @@ async function syncMemory(ids) {
   closeModal();
   await selectView('group');
   addSys(`正在把 ${ids.length} 张记忆卡同步给姐妹们…`);
-  const bubbles = {};
+  const stillHere = viewGuard('group', null);
+  const bubbles = {}; let okCount = 0, failCount = 0;
   try {
     await sse('/api/memory/sync', { ids }, {
-      result: d => {
-        bubbles[d.id] ??= addMsg(d.id, '');
+      result: d => { if (d.error) failCount++; else okCount++;
+        bubbles[d.id] ??= stillHere() ? addMsg(d.id, '') : detachedBubble();
         bubbles[d.id].classList.remove('hidden');
         setBubble(bubbles[d.id], d.error ? '（同步失败：' + d.error + '）' : d.text);
       },
-      done: d => { memoryCards = d.cards || memoryCards; toast('记忆同步完成，姐妹们都记下啦'); },
+      done: d => { memoryCards = d.cards || memoryCards; toast(failCount ? `记忆同步：${okCount} 位成功，${failCount} 位失败` : '记忆同步完成，姐妹们都记下啦'); },
     });
   } catch (e) { toast('同步失败：' + e.message); }
 }
@@ -1761,22 +2608,33 @@ $('prompt-btn').onclick = openPromptPicker;
 $('more-prompts').onclick = () => { closeOverlays(); openPromptPicker(); };
 
 // ---- 收藏消息 ----
-async function openFavorites() {
+async function openFavorites(favSister = 'all', favType = 'all') {
   let favorites = [];
   try { favorites = (await api('/api/favorites')).favorites; } catch (e) { toast(e.message); return; }
-  openModal(`<h2>☆ 收藏消息</h2><div class="sub">消息下面点「☆ 收藏」就能收进来。</div>
-    <div>${favorites.length ? favorites.map(f => `
+  const shown = favorites.filter(f =>
+    (favSister === 'all' || f.sisterId === favSister) &&
+    (favType === 'all' || (f.mediaTypes || ['text']).includes(favType)));
+  openModal(`<h2>☆ 收藏消息</h2><div class="sub">消息下面点「☆ 收藏」就能收进来，可按姐姐和类型筛选。</div>
+    ${filterChipsHtml('fav-sister', [['all', '全部姐姐'], ...SISTERS.map(s => [s.id, s.name])], favSister)}
+    ${filterChipsHtml('fav-type', TYPE_FILTERS, favType)}
+    <div>${shown.length ? shown.map(f => `
       <div class="account-row"><div class="grow">
         <div class="name">${f.sisterId ? avatarHtml(sister(f.sisterId)) : ''} ${escapeHtml(f.name || '')}
-          <span class="meta">${fmtTime(new Date(f.createdAt).getTime())}</span></div>
-        <div class="meta fav-text">${escapeHtml(f.text.slice(0, 300))}${f.text.length > 300 ? '…' : ''}</div></div>
+          ${(f.mediaTypes || []).filter(t => t !== 'text').map(t =>
+            `<span class="type-chip">${TYPE_LABEL[t] || t}</span>`).join('')}
+          <span class="meta">${f.sessionTitle ? '来自「' + escapeHtml(f.sessionTitle) + '」· ' : f.sessionId ? '来自对话 · ' : ''}${fmtTime(new Date(f.createdAt).getTime())} 收藏</span></div>
+        <div class="meta fav-text">${escapeHtml(SistersMarkdown.stripHiddenContext(f.text).slice(0, 300))}${f.text.length > 300 ? '…' : ''}</div></div>
         <button class="btn btn-ghost" data-fav-copy="${f.id}">复制</button>
         ${f.sisterId ? `<button class="btn btn-ghost" data-fav-jump="${f.id}">去对话</button>` : ''}
         <button class="btn btn-danger" data-fav-del="${f.id}">删</button></div>`).join('')
-      : '<div class="session-empty">还没有收藏</div>'}</div>
+      : `<div class="session-empty">${favorites.length ? '这个筛选下没有收藏' : '还没有收藏'}</div>`}</div>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  document.querySelectorAll('[data-filter-fav-sister]').forEach(b => b.onclick = () =>
+    openFavorites(b.dataset.filterFavSister, favType));
+  document.querySelectorAll('[data-filter-fav-type]').forEach(b => b.onclick = () =>
+    openFavorites(favSister, b.dataset.filterFavType));
   document.querySelectorAll('[data-fav-copy]').forEach(b => b.onclick = () => {
-    navigator.clipboard?.writeText(favorites.find(f => f.id === b.dataset.favCopy).text);
+    navigator.clipboard?.writeText(SistersMarkdown.stripHiddenContext(favorites.find(f => f.id === b.dataset.favCopy).text));
     toast('已复制');
   });
   document.querySelectorAll('[data-fav-jump]').forEach(b => b.onclick = async () => {
@@ -1788,7 +2646,7 @@ async function openFavorites() {
   });
   document.querySelectorAll('[data-fav-del]').forEach(b => b.onclick = async () => {
     await api('/api/favorites/' + b.dataset.favDel, { method: 'DELETE' });
-    openFavorites();
+    openFavorites(favSister, favType);
   });
 }
 $('rail-favorites').onclick = () => openFavorites();
@@ -1800,11 +2658,11 @@ async function openScheduled() {
   try { items = (await api('/api/scheduled')).scheduled; } catch (e) { toast(e.message); return; }
   const targetName = t => t === 'group' ? '小筑群聊（三位姐姐）' : sister(t)?.name || t;
   openModal(`<h2>⏰ 定时消息</h2>
-    <div class="sub">到点服务器自动发给姐姐（老公不用开着小筑），发完推一条通知。适合早安、提醒、定时汇报。</div>
+    <div class="sub">到点服务器自动发给姐姐（老公不用开着小筑），发完推一条通知。时间按老公这台设备的时区（${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区')}）显示。适合早安、提醒、定时汇报。</div>
     <div>${items.length ? items.map(it => `
       <div class="account-row"><div class="grow">
         <div class="name">${escapeHtml(it.text.slice(0, 60))}</div>
-        <div class="meta">${targetName(it.target)} · ${new Date(it.at).toLocaleString('zh-CN')}
+        <div class="meta">${targetName(it.target)} · ${it.enabled ? '下次 ' : ''}${new Date(it.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' })}（${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区')}）
           · ${it.repeat === 'daily' ? '每天' : it.repeat === 'weekly' ? '每周' : '一次'}
           ${it.enabled ? '' : '· 已停用'}${it.lastResult ? '<br>上次：' + escapeHtml(it.lastResult) : ''}</div></div>
         <button class="btn btn-ghost" data-sched-toggle="${it.id}">${it.enabled ? '停用' : '启用'}</button>

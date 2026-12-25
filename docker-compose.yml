@@ -1,0 +1,14 @@
+services:
+  sisters:
+    build: .
+    container_name: sisters-web
+    restart: unless-stopped
+    environment:
+      SISTERS_PASSWORD: ${SISTERS_PASSWORD:?set in .env}
+      SISTERS_SECRET: ${SISTERS_SECRET:?set in .env}
+      COOKIE_SECURE: "1"
+      BARK_KEY: ${BARK_KEY:-}
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8787:8787"

@@ -3,51 +3,412 @@
 // One versioned blob; caps entries/size and prunes oldest histories first.
 // Never stores cookies/secrets — only session titles and message text/media refs.
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.SistersCache = factory();
-})(typeof self !== 'undefined' ? self : this, function () {
+  if (typeof module === 'object' && module.exports)
+    module.exports = factory(require('./markdown'));
+  else root.SistersCache = factory(root.SistersMarkdown);
+})(typeof self !== 'undefined' ? self : this, function (Markdown) {
   const KEY = 'sisters-cache-v1';
   const VERSION = 1;
   const MAX_BYTES = 3_500_000;      // stay well under the ~5MB localStorage quota
   const MAX_SESSIONS_PER_SISTER = 60;
   const MAX_HISTORIES = 15;         // session histories kept across all sisters
   const MAX_MESSAGES = 200;         // per history / group
-  const MAX_TEXT = 30_000;          // chars per message
+  const MAX_TEXT = 500_000;         // chars per message (long replies must not silently truncate; total-size prune still applies)
 
   function empty() {
-    return { v: VERSION, sessions: {}, histories: {}, group: [], current: {}, view: null };
+    return { v: VERSION, sessions: {}, histories: {}, group: [], current: {}, view: null, read: {} };
+  }
+
+  // ---- stable media/message identity ----
+  // The same image message arrives via live SSE (turnId, daemon path),
+  // history sync (server id/seq, maybe http/data source + stripped
+  // caption) and cache (turnId, possibly duplicated media array).
+  // Identity must survive those shape changes or it renders 2-3 times.
+  function hashStr(str) {
+    let h = 5381; const s = String(str || '');
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+  }
+  function canonDaemonPath(raw) {
+    let p = String(raw || '').split(/[?#]/)[0];
+    try { p = decodeURIComponent(p); } catch {}
+    if (p.startsWith('sandbox://')) p = p.slice(10);
+    for (const marker of ['/fs/raw/', 'fs/raw/', '/media/raw/', 'media/raw/']) {
+      const pos = p.indexOf(marker);
+      if (pos >= 0) { p = p.slice(pos + marker.length); break; }
+    }
+    if (p.startsWith('/home/hatch/workspace/')) p = p.slice(22);
+    else if (p.startsWith('/home/hatch/')) p = p.slice(12);
+    p = p.replace(/^\/+/, '');
+    if (p.startsWith('workspace/')) p = p.slice(10);
+    return p;
+  }
+  function canonHttpUrl(raw) {
+    const u = String(raw || '').trim();
+    try { const x = new URL(u); return x.origin + x.pathname; } // signed query rotates
+    catch { return u.split(/[?#]/)[0]; }
+  }
+  function canonRefKey(ref) {
+    const r = String(ref || '');
+    if (r.startsWith('daemon:')) return 'daemon:' + canonDaemonPath(r.slice(7));
+    if (r.startsWith('url:') || r.startsWith('http:')) return 'url:' + canonHttpUrl(r.slice(r.indexOf(':') + 1));
+    if (r.startsWith('data:') || r.startsWith('b64:')) return r; // already len+head form
+    return r;
+  }
+  // All identity aliases for one media item (primary source + fallback).
+  function mediaKeys(m) {
+    if (!m || typeof m !== 'object') return [];
+    const keys = [];
+    const src = m.source || {};
+    if (m.key) keys.push(canonRefKey(m.key));
+    if (src.type === 'daemon' && src.path) keys.push('daemon:' + canonDaemonPath(src.path));
+    else if ((src.type === 'http' || src.type === 'url') && src.url) keys.push('url:' + canonHttpUrl(src.url));
+    else if ((src.type === 'data' || src.type === 'local') && src.url)
+      keys.push('data:' + src.url.length + ':' + hashStr(src.url.slice(0, 256) + src.url.slice(-256)));
+    if (m.fallbackUrl) keys.push('url:' + canonHttpUrl(m.fallbackUrl));
+    // A daemon file and its signed-CDN fallback are the same image; the
+    // basename bridges copies where only one side kept the fallback.
+    const base = (src.path || src.url || m.name || '').split(/[?#]/)[0].split('/').pop();
+    if (base && /\.[a-z0-9]{2,5}$/i.test(base) && base.length >= 12) keys.push('file:' + base.toLowerCase());
+    return [...new Set(keys)];
+  }
+  const mediaKey = m => mediaKeys(m)[0] || null;
+  const SOURCE_RANK = { daemon: 0, http: 1, url: 1, data: 2, local: 3 };
+  // Collapse duplicate copies of the same media within one message
+  // (live append + SSE replay + history extras used to stack 3 images).
+  function dedupeMedia(list) {
+    const out = [];
+    for (const m of list || []) {
+      if (!m || typeof m !== 'object') continue;
+      const keys = mediaKeys(m);
+      const idx = keys.length ? out.findIndex(x => mediaKeys(x).some(k => keys.includes(k))) : -1;
+      if (idx < 0) { out.push({ ...m }); continue; }
+      const prev = out[idx];
+      const better = (SOURCE_RANK[m.source?.type] ?? 9) < (SOURCE_RANK[prev.source?.type] ?? 9) ? m : prev;
+      const other = better === m ? prev : m;
+      out[idx] = { ...other, ...better,
+        fallbackUrl: better.fallbackUrl || other.fallbackUrl ||
+          (other.source?.type === 'http' ? other.source.url : null),
+        name: better.name || other.name, mime: better.mime || other.mime,
+        kind: better.kind && better.kind !== 'file' ? better.kind : (other.kind || better.kind) };
+    }
+    return out;
   }
   // Drop media that can't survive a reload (blob:/data: URLs) or is huge.
   function cleanMedia(media) {
     if (!Array.isArray(media)) return undefined;
     const kept = media.filter(m => m && m.source &&
-      (m.source.type === 'daemon' || m.source.type === 'url'))
+      (m.source.type === 'daemon' || m.source.type === 'url' || m.source.type === 'http'))
       .map(m => ({ kind: m.kind, mime: m.mime, name: m.name, size: m.size,
-        source: m.source, fallbackUrl: m.fallbackUrl }));
-    return kept.length ? kept : undefined;
+        source: m.source, fallbackUrl: m.fallbackUrl, key: m.key || mediaKey(m) }));
+    const deduped = dedupeMedia(kept);
+    return deduped.length ? deduped : undefined;
   }
   function cleanMessage(m) {
     if (!m || typeof m !== 'object') return null;
-    const text = typeof m.text === 'string' ? m.text.slice(0, MAX_TEXT) : '';
+    const text = typeof m.text === 'string'
+      ? (Markdown?.stripHiddenContext(m.text) ?? m.text).slice(0, MAX_TEXT) : '';
     const media = cleanMedia(m.media);
-    if (!text && !media) return null;
+    // Delivered-but-timed-out send: a pending-reply placeholder keeps the
+    // user's place until the late reply syncs in and replaces it. It is
+    // not a failure and must never render as 发送失败.
+    const pending = !!m.pendingReply && m.role !== 'user' && m.who !== 'me';
+    if (!text && !media && !pending) return null;
     const out = { role: m.role === 'user' || m.who === 'me' ? 'user' : 'assistant', text };
+    if (pending) out.pendingReply = true;
+    if (m.id) out.id = String(m.id);
+    if (m.clientMsgId) out.clientMsgId = String(m.clientMsgId);
+    if (m.turnId) out.turnId = String(m.turnId);
+    if (m.stage) out.stage = String(m.stage);
+    if (Number.isFinite(m.seq)) out.seq = m.seq;
     if (m.who) out.who = m.who;
     if (m.ts) out.ts = m.ts;
     if (media) out.media = media;
     return out;
   }
+  // Stable identity across live render / cache / server history merge.
+  // Group bubbles have no server id: turnId+who+stage is their identity,
+  // so a sync/replay of the same round updates in place instead of
+  // popping a second copy of an old bubble.
+  function messageKey(m) {
+    if (!m) return null;
+    if (m.clientMsgId) return 'c:' + m.clientMsgId;
+    if (m.turnId && (m.who || m.role)) return 't:' + m.turnId + ':' + (m.who || m.role) + ':' + (m.stage || '');
+    if (m.id) return 'i:' + m.id;
+    if (Number.isFinite(m.seq)) return 's:' + m.seq;
+    return null;
+  }
+  const speakerOf = m => (m.who === 'me' || m.role === 'user') ? 'user'
+    : (m.who || m.role || '');
+  const isAssistant = m => m.role === 'assistant' || (m.who && m.who !== 'me');
+  const sameSpeaker = (a, b) => speakerOf(a) === speakerOf(b) ||
+    (isAssistant(a) && isAssistant(b) && (!a.who || !b.who || a.who === b.who));
+
+  function identityText(text) {
+    return String(text || '')
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+      .replace(/\[((?:image|video|audio|file):[^\]\n]+)\](?!\()/gi, ' ')
+      .replace(/(sandbox:\/\/|\/fs\/raw\/|\/media\/raw\/|workspace\/)[^\s)]+/g, ' ')
+      .replace(/\s+/g, ' ').trim();
+  }
+  // Same-namespace strong ids that differ prove two distinct messages
+  // (a sister may legitimately send the same image twice).
+  function strongContradiction(a, b) {
+    if (a.clientMsgId && b.clientMsgId && a.clientMsgId !== b.clientMsgId) return true;
+    if (a.turnId && b.turnId && a.turnId !== b.turnId) return true;
+    if (a.id && b.id && String(a.id) !== String(b.id)) return true;
+    if (Number.isFinite(a.seq) && Number.isFinite(b.seq) && a.seq !== b.seq) return true;
+    if (a.stage && b.stage && a.stage !== b.stage) return true;
+    return false;
+  }
+  function identityKeys(m) {
+    if (!m) return [];
+    const keys = [];
+    const k = messageKey(m); if (k) keys.push(k);
+    if (m.id) keys.push('i:' + m.id);
+    if (Number.isFinite(m.seq)) keys.push('s:' + m.seq); // cursor is per-session
+    for (const mk of (m.media || []).flatMap(mediaKeys))
+      keys.push('m:' + mk); // history copies may lack `who`
+    return [...new Set(keys)];
+  }
+  // Is b another copy (live/history/cache/replay) of a?
+  function sameMessage(a, b) {
+    if (!a || !b || !sameSpeaker(a, b) || strongContradiction(a, b)) return false;
+    if (a.clientMsgId && a.clientMsgId === b.clientMsgId) return true;
+    if (a.turnId && a.turnId === b.turnId &&
+        (a.stage || '') === (b.stage || '')) return true;
+    if (a.id && b.id && String(a.id) === String(b.id)) return true;
+    if (Number.isFinite(a.seq) && a.seq === b.seq) return true;
+    const aMedia = (a.media || []).flatMap(mediaKeys);
+    const bMedia = (b.media || []).flatMap(mediaKeys);
+    if (aMedia.length && bMedia.length && aMedia.some(k => bMedia.includes(k))) {
+      const ta = identityText(a.text), tb = identityText(b.text);
+      if (ta && tb && ta === tb) return true;               // caption + same image
+      if (!ta || !tb || ta.includes(tb) || tb.includes(ta)) {
+        // media-only copy: require time proximity when both known
+        if (!a.ts || !b.ts || Math.abs(a.ts - b.ts) <= 30 * 60e3) return true;
+      }
+    }
+    return false;
+  }
+  // Sync copy of an already-known message: same speaker, same normalized
+  // text, close in time, and no conflicting strong id. Covers the
+  // alternating A B A B re-pop where one copy carries only turnId and the
+  // other only server id/seq (no shared key to match on). Legit repeats
+  // are protected: distinct ids/seqs/turnIds never fold, short texts
+  // never fold non-consecutively, far-apart timestamps never fold.
+  function isTextCopy(a, b) {
+    if (!a || !b || !sameSpeaker(a, b) || strongContradiction(a, b)) return false;
+    const ta = identityText(a.text), tb = identityText(b.text);
+    if (!ta || ta !== tb || ta.length < 20) return false;
+    if (a.ts && b.ts) return Math.abs(a.ts - b.ts) <= 2 * 3600e3;
+    return ta.length >= 40; // no timestamps: only long exact copies fold
+  }
+  // A real assistant reply supersedes a pending-reply placeholder from
+  // a delivered-but-timed-out send: same sister, reply not older than
+  // the placeholder (ts/seq guards keep refetched old history from
+  // eating it), within a generous late-reply window.
+  function pendingSupersededBy(prev, m, seqBefore) {
+    if (!prev?.pendingReply || !m || m.pendingReply || !isAssistant(m)) return false;
+    if (!sameSpeaker(prev, m) || strongContradiction(prev, m)) return false;
+    if (!(m.text || (m.media || []).length)) return false;
+    if (prev.ts && m.ts && (m.ts < prev.ts - 5 * 60e3 || m.ts - prev.ts > 6 * 3600e3)) return false;
+    if (Number.isFinite(m.seq) && Number.isFinite(seqBefore) && m.seq <= seqBefore) return false;
+    return true;
+  }
+  const maxSeqOf = list => list.reduce((a, x) =>
+    Number.isFinite(x.seq) ? Math.max(a ?? -Infinity, x.seq) : a, null);
+  function mergeTwo(prev, m) {
+    const userWrapper = prev.clientMsgId && m.role === 'user' &&
+      m.text.length > prev.text.length && m.text.includes(prev.text);
+    const out = { ...prev, ...m,
+      text: userWrapper ? prev.text
+        : (identityText(m.text).length >= identityText(prev.text).length ? m.text : prev.text),
+      clientMsgId: prev.clientMsgId || m.clientMsgId,
+      turnId: prev.turnId || m.turnId, who: prev.who || m.who,
+      stage: prev.stage || m.stage,
+      id: prev.id || m.id,
+      seq: Number.isFinite(prev.seq) ? prev.seq : m.seq,
+      media: dedupeMedia([...(prev.media || []), ...(m.media || [])]),
+      ts: prev.ts && m.ts ? Math.min(prev.ts, m.ts) : (prev.ts || m.ts) };
+    if (prev.pendingReply && m.pendingReply) out.pendingReply = true;
+    else delete out.pendingReply; // real copy arrived: placeholder resolved
+    return out;
+  }
+  // Chronological order: ts is primary when both sides have it and it
+  // clearly differs (old history refetched in the overlap window must
+  // slot back into its original place, not append below the newest
+  // message); seq breaks near-ties (server order within a session);
+  // otherwise stable — existing rendered order never churns.
+  function compareOrder(a, b) {
+    if (a.ts && b.ts && Math.abs(a.ts - b.ts) > 2000) return a.ts - b.ts;
+    if (Number.isFinite(a.seq) && Number.isFinite(b.seq) && a.seq !== b.seq)
+      return a.seq - b.seq;
+    if (a.ts && b.ts && a.ts !== b.ts) return a.ts - b.ts;
+    return 0;
+  }
+  function sortMessages(list) {
+    return (list || []).map((m, i) => [m, i])
+      .sort((x, y) => compareOrder(x[0], y[0]) || x[1] - y[1])
+      .map(x => x[0]);
+  }
+  // Incremental merge: keyed messages replace in place (adopting the
+  // server id/seq onto the optimistic bubble), exact-text server copies
+  // of an optimistic bubble merge instead of appending, and a server
+  // user entry that wraps the optimistic text (relay/context prefix)
+  // adopts it keeping the short text the user actually typed.
+  function mergeMessages(existing, incoming) {
+    const out = (existing || []).map(m => ({ ...m, media: dedupeMedia(m.media || []) }));
+    for (const raw of incoming || []) {
+      const m = cleanMessage(raw); if (!m) continue;
+      let idx = out.findIndex(x => sameMessage(x, m));
+      if (idx < 0) // late reply replaces the timeout placeholder in place
+        idx = out.findIndex((x, i) => pendingSupersededBy(x, m, maxSeqOf(out.slice(0, i))));
+      if (idx < 0 && m.text) {
+        for (let i = out.length - 1; i >= 0; i--) {
+          const x = out[i];
+          if (!sameSpeaker(x, m) || !x.text || strongContradiction(x, m)) continue;
+          if (isTextCopy(x, m)) { idx = i; break; }
+          if (x.text === m.text && (x.clientMsgId || x.turnId || !messageKey(x)) &&
+              !(x.ts && m.ts && Math.abs(x.ts - m.ts) > 2 * 3600e3)) { idx = i; break; }
+          if (m.role === 'user' && x.clientMsgId && m.text.length > x.text.length &&
+              m.text.includes(x.text)) { idx = i; break; }
+        }
+      }
+      if (idx >= 0) out[idx] = mergeTwo(out[idx], m);
+      else {
+        const prev = out[out.length - 1];
+        if (prev && sameSpeaker(prev, m) && prev.text && prev.text === m.text &&
+            !messageKey(m) && !(m.media || []).length) continue;
+        // Insert at chronological position: an old message syncing back
+        // (overlap window / cache gap) belongs in its original slot,
+        // not appended below the user's newest message.
+        let pos = out.length;
+        if (m.ts || Number.isFinite(m.seq))
+          while (pos > 0 && compareOrder(out[pos - 1], m) > 0) pos--;
+        out.splice(pos, 0, m);
+      }
+    }
+    return dedupeMessages(out).slice(-MAX_MESSAGES);
+  }
+  // Sync cursor: highest seq seen + rendered keys. History sync asks the
+  // server only for seq > cursor and skips anything already rendered,
+  // so send-triggered sync never replays old history as new bubbles.
+  function historyCursor(messages) {
+    let maxSeq = null; const keys = [];
+    for (const m of messages || []) {
+      if (Number.isFinite(m.seq)) maxSeq = maxSeq == null ? m.seq : Math.max(maxSeq, m.seq);
+      keys.push(...identityKeys(m));
+    }
+    return { maxSeq, keys };
+  }
+  function messagesAfter(messages, cursor) {
+    if (!cursor) return [...(messages || [])];
+    const seen = new Set(cursor.keys || []);
+    return (messages || []).filter(m => {
+      // A history copy of a live/cache bubble (same media/id) is not new,
+      // even though its seq is past the cursor.
+      if (identityKeys(m).some(k => seen.has(k))) return false;
+      if (Number.isFinite(m.seq) && cursor.maxSeq != null) return m.seq > cursor.maxSeq;
+      return true;
+    });
+  }
+  // Dedupe by client_msg_id/message id anywhere, and collapse an exact
+  // consecutive repeat (optimistic bubble + synced copy of the same send).
+  // Non-consecutive identical texts are kept (user may legitimately repeat).
+  function dedupeMessages(list) {
+    const out = [];
+    for (const raw of list || []) {
+      if (!raw) continue;
+      const m = { ...raw, media: dedupeMedia(raw.media || []) };
+      if (!m.media.length) delete m.media;
+      let idx = out.findIndex(x => sameMessage(x, m));
+      if (idx < 0) idx = out.findIndex(x => isTextCopy(x, m));
+      if (idx >= 0) { out[idx] = mergeTwo(out[idx], m); continue; }
+      const prev = out[out.length - 1];
+      if (prev && prev.role === m.role && (prev.who || '') === (m.who || '') &&
+          prev.text && prev.text === m.text && !messageKey(m) && !(m.media || []).length) continue;
+      out.push(m);
+    }
+    // Safety net for persisted lists: a placeholder with a real reply
+    // after it (same sister) is stale — drop it, keep the replies.
+    const kept = out.filter((m, i) => !m.pendingReply ||
+      !out.slice(i + 1).some(x => pendingSupersededBy(m, x, maxSeqOf(out.slice(0, i)))));
+    return sortMessages(kept); // heal lists persisted in wrong order
+  }
+  // Group bubbles only ever got live SSE media; an image that exists
+  // solely as a history entry (shown-item after the text bubble) never
+  // rendered and never healed on reopen. Merge history media back into
+  // the matching group bubble: same sister, caption text equal/contained
+  // (or sameMessage), latest match that lacks the image wins, dedupe
+  // keeps exactly one copy. Returns {messages, changed:[indices]}.
+  function healGroupMediaMessages(group, who, history) {
+    const out = (group || []).map(m => ({ ...m, media: dedupeMedia(m.media || []) }));
+    const changed = [];
+    for (const raw of history || []) {
+      const h = cleanMessage(raw);
+      if (!h || h.role === 'user' || !(h.media || []).length) continue;
+      const ht = identityText(h.text);
+      let idx = -1;
+      for (let i = out.length - 1; i >= 0; i--) {
+        const g = out[i];
+        if (g.who !== who) continue;
+        const gt = identityText(g.text);
+        const textMatch = ht.length >= 8 && gt &&
+          (gt === ht || gt.includes(ht) || ht.includes(gt));
+        if (textMatch || sameMessage(g, { ...h, who })) { idx = i; break; }
+      }
+      if (idx < 0) continue;
+      const before = out[idx].media.length;
+      out[idx] = { ...out[idx],
+        media: dedupeMedia([...out[idx].media, ...h.media]),
+        id: out[idx].id || h.id,
+        seq: Number.isFinite(out[idx].seq) ? out[idx].seq : h.seq };
+      if (out[idx].media.length > before && !changed.includes(idx)) changed.push(idx);
+    }
+    for (const m of out) if (!m.media.length) delete m.media;
+    return { messages: out, changed };
+  }
   function cleanMessages(list) {
     if (!Array.isArray(list)) return [];
-    return list.map(cleanMessage).filter(Boolean).slice(-MAX_MESSAGES);
+    return dedupeMessages(list.map(cleanMessage).filter(Boolean)).slice(-MAX_MESSAGES);
   }
   function signature(messages) {
     // Cheap change detection: length + last messages' text lengths/tails.
     const list = messages || [];
-    const tail = list.slice(-3).map(m => (m.text || '').length + ':' + (m.text || '').slice(-40)).join('|');
+    const tail = list.slice(-3).map(m => (m.id || m.clientMsgId || m.turnId || m.seq || '') + ':' + (m.pendingReply ? 'P' : '') + (m.text || '').length + ':' + (m.text || '').slice(-40) + ':' + ((m.media || []).map(x => mediaKey(x) || x.kind).join(','))).join('|');
     return list.length + '#' + tail;
   }
 
+  // Read cursor: upstream unread_count never clears when a session is
+  // read inside 小筑 (no mark-read API), so badges stuck forever. We
+  // persist a local baseline (server unread + updatedAt at open time)
+  // and only surface growth beyond it. Server count dropping below the
+  // baseline means it was read/reset elsewhere, so the current count
+  // is genuinely new; equal means nothing new (e.g. own send bumped
+  // updatedAt).
+  function displayUnread(session, cursor) {
+    const n = Number(session?.unread) || 0;
+    if (!n) return 0;
+    if (!cursor) return n;
+    const upd = Number(session.updatedAt) || 0;
+    const curUpd = Number(cursor.updatedAt) || 0;
+    if (upd && curUpd && upd <= curUpd) return 0;
+    const base = Number(cursor.unread) || 0;
+    if (n > base) return n - base;
+    if (n < base) return upd && curUpd && upd > curUpd ? n : 0;
+    return 0;
+  }
+  // Only genuinely new assistant messages count as unread: own sends
+  // and hidden shared-memory/skill injections never do.
+  function countNewAssistant(messages) {
+    let n = 0;
+    for (const raw of messages || []) {
+      const m = cleanMessage(raw);
+      if (m && m.role === 'assistant' && !m.pendingReply && (m.text || m.media)) n++;
+    }
+    return n;
+  }
   function createCache(storage) {
     let data = empty();
     try {
@@ -98,12 +459,15 @@
         if (!Array.isArray(list)) return;
         data.sessions[id] = { t: Date.now(),
           list: list.slice(0, MAX_SESSIONS_PER_SISTER)
-            .map(s => ({ id: s.id, title: String(s.title || '对话').slice(0, 200) })) };
+            .map(s => ({ id: s.id, title: String(s.title || '对话').slice(0, 200),
+              updatedAt: s.updatedAt || null, isPrimary: !!s.isPrimary,
+              isThread: !!s.isThread, pinned: !!s.pinned, archived: !!s.archived,
+              unread: Number(s.unread) || 0 })) };
         save();
       },
       getHistory(id, sessionId) {
         const h = data.histories[id + ':' + sessionId];
-        return h && Array.isArray(h.messages) ? h.messages : null;
+        return h && Array.isArray(h.messages) ? cleanMessages(h.messages) : null; // strips old hidden-context blocks
       },
       setHistory(id, sessionId, messages) {
         if (!sessionId) return;
@@ -114,14 +478,28 @@
       appendHistory(id, sessionId, messages) {
         if (!sessionId) return;
         const prev = this.getHistory(id, sessionId) || [];
-        this.setHistory(id, sessionId, [...prev, ...cleanMessages(messages)]);
+        this.setHistory(id, sessionId, mergeMessages(prev, messages));
       },
-      getGroup() { return Array.isArray(data.group) ? data.group : []; },
+      getGroup() { return Array.isArray(data.group) ? cleanMessages(data.group) : []; },
       setGroup(messages) { data.group = cleanMessages(messages); save(); },
-      appendGroup(messages) { this.setGroup([...this.getGroup(), ...cleanMessages(messages)]); },
+      appendGroup(messages) { this.setGroup(mergeMessages(this.getGroup(), messages)); },
       getCurrent() { return data.current || {}; },
       setCurrent(id, sessionId) {
         if (sessionId) data.current[id] = sessionId; else delete data.current[id];
+        save();
+      },
+      getReadCursor(id, sessionId) {
+        return (data.read && data.read[id + ':' + sessionId]) || null;
+      },
+      markRead(id, sessionId, session, seq) {
+        if (!id || !sessionId) return;
+        data.read = data.read || {};
+        data.read[id + ':' + sessionId] = {
+          unread: Number(session?.unread) || 0,
+          updatedAt: session?.updatedAt || null,
+          seq: Number.isFinite(seq) ? seq : null,
+          at: Date.now(),
+        };
         save();
       },
       getView() { return data.view; },
@@ -137,6 +515,6 @@
     };
   }
 
-  return { createCache, cleanMessages, signature, KEY, VERSION,
+  return { createCache, cleanMessages, dedupeMessages, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
     MAX_BYTES, MAX_HISTORIES, MAX_MESSAGES };
 });

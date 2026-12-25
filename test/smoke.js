@@ -271,7 +271,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert((swRes.headers.get('cache-control') || '').includes('no-cache'),
       'sw.js must be no-cache');
     const swBody = await swRes.text();
-    assert(swBody.includes(`yingli-shell-v4-`) && swBody.includes(vMatch[1]),
+    assert(swBody.includes(`yingli-shell-v5-`) && swBody.includes(vMatch[1]),
       'sw cache name must carry the build id');
     assert(swBody.includes('skipWaiting') && swBody.includes('clients.claim'),
       'sw must take over immediately');

@@ -13,7 +13,7 @@ const sessionLib = require('./lib/session');
 const mentionLib = require('./public/mention');
 const notifyLib = require('./lib/notify');
 const webpushLib = require('./lib/webpush');
-const { MemoryStore, buildMemoryPrefix, memorySyncText, harvestPrompt, parseMemoryText } = require('./lib/memory');
+const { MemoryStore, buildMemoryPrefix, memorySyncText, harvestPrompt, parseMemoryText, classifyImport } = require('./lib/memory');
 const groupModes = require('./lib/groupmodes');
 const { ExtrasStore } = require('./lib/extras');
 const searchLib = require('./lib/search');
@@ -89,6 +89,18 @@ function authed(req) {
   return !(revoked[sessionLib.tokenHash(token)] > Date.now());
 }
 
+// Short-TTL session-list cache: background sync, notify poller, search
+// and view switches all ask for the same list; collapse to one Noise
+// unary per sister per 10s (concurrent callers share the promise).
+const sessionsCacheSrv = new Map(); // id -> {at, promise}
+function listSessionsCached(id, ttlMs = 10000) {
+  const hit = sessionsCacheSrv.get(id);
+  if (hit && Date.now() - hit.at < ttlMs) return hit.promise;
+  const promise = withConn(id, c => muse.listSessions(c))
+    .catch(e => { sessionsCacheSrv.delete(id); throw e; });
+  sessionsCacheSrv.set(id, { at: Date.now(), promise });
+  return promise;
+}
 // ---- muse conn cache ----
 const conns = new Map(); const connPending = new Map();
 async function getConn(id) {
@@ -105,34 +117,138 @@ async function getConn(id) {
 // Warm all imported sisters' Noise conns in background so first send does
 // not pay wake+lease+token+handshake (several seconds) inline.
 function warmConns() { for (const s of SISTERS) if (getCookie(s.id)) getConn(s.id).catch(() => {}); }
+// Keep Noise conns warm/reused: re-warm every 4 min so sync/send rarely
+// pay wake+lease+token+handshake; dead conns are dropped by withConn.
+setInterval(warmConns, 4 * 60e3).unref?.();
+setTimeout(warmConns, 2000).unref?.(); // warm right after deploy restart
+function isTransportError(conn, e) {
+  return !!(conn?.closed || /Noise (连接|解密)|WebSocket|ECONNRESET|ECONNREFUSED|EPIPE|socket/i
+    .test(String(e?.message || e || '')));
+}
 async function withConn(id, fn, { retry = true } = {}) {
-  try { return await fn(await getConn(id)); }
+  const conn = await getConn(id);
+  try { return await fn(conn); }
   catch (e) {
-    conns.get(id)?.close(); conns.delete(id);
+    // A unary/chat timeout abandons one stream only — never close the
+    // shared conn out from under concurrent operations (B). Only genuine
+    // transport failures drop the cached conn, and only if it is still
+    // the cached one (a newer conn may already have replaced it).
+    if (isTransportError(conn, e) && conns.get(id) === conn) {
+      conn.close(); conns.delete(id);
+    }
     // NEVER retry a chat send: the message may already be delivered, and
     // re-running fn would send it twice (observed duplicate relay prompts).
     if (e instanceof muse.NeedsAuth || !retry || e.sent) throw e;
-    return fn(await getConn(id)); // one reconnect retry (idempotent reads)
+    return fn(await getConn(id)); // one retry (idempotent reads); same conn on timeout
   }
 }
+// C: per-sister serial send queue. Two concurrent sends to the same sister
+// (chat + group + sync + scheduled…) share one Noise conn and one
+// /chat/subscribe stream (id 1), so their deltas would cross. Serialize
+// sends per sister; different sisters still run in parallel.
+const sendQueues = new Map(); // sisterId -> tail promise
+function enqueueSend(id, fn, signal) {
+  const tail = sendQueues.get(id) || Promise.resolve();
+  const guarded = () => {
+    if (signal?.aborted) { // cancelled while queued: never deliver
+      const e = new Error('已取消'); e.name = 'AbortError'; e.code = 'ABORTED'; e.sent = false;
+      throw e;
+    }
+    return fn();
+  };
+  const run = tail.then(guarded, guarded);
+  const stored = run.catch(() => {});
+  sendQueues.set(id, stored);
+  stored.finally(() => { if (sendQueues.get(id) === stored) sendQueues.delete(id); });
+  return run;
+}
+function sendChatQueued(id, sessionId, text, opts) {
+  return enqueueSend(id, () =>
+    withConn(id, c => muse.sendChat(c, sessionId, text, opts), { retry: false }),
+    opts?.signal);
+}
 // SSE with heartbeat so nginx/proxies don't cut long relay rounds at 60s.
+const liveSse = new Set();
 function startSse(res) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store',
     connection: 'keep-alive', 'x-accel-buffering': 'no' });
   const send = (event, data) => { try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch {} };
   const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
   ping.unref?.();
-  return { send, stop: () => clearInterval(ping) };
+  liveSse.add(res);
+  res.on('close', () => liveSse.delete(res));
+  return { send, stop: () => { clearInterval(ping); liveSse.delete(res); } };
 }
-// Idempotency: one group round / chat message id is processed at most once.
-const seenRounds = new Map(); // key -> ts
+// Idempotency + reattach: one group round / chat message id is processed
+// at most once. A client whose SSE dropped mid-reply (deploy restart,
+// Safari 'Load failed') retries with the same id and gets the round's
+// events replayed (live if still running) instead of a duplicate send
+// or a bare 'duplicate' error.
+const rounds = new Map(); // key -> {at, events:[], done, listeners:Set, meta}
+const ROUND_TTL = 24 * 3600e3;
+const ROUNDS_FILE = path.join(DATA_DIR, 'round-claims.json');
+function saveRounds() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const obj = {};
+    for (const [k, r] of rounds) obj[k] = { at: r.at, done: r.done, events: r.events, meta: r.meta || null };
+    fs.writeFileSync(ROUNDS_FILE, JSON.stringify(obj), { mode: 0o600 });
+  } catch {}
+}
+try {
+  const saved = JSON.parse(fs.readFileSync(ROUNDS_FILE, 'utf8'));
+  for (const [k, r] of Object.entries(saved || {}))
+    if (r && Date.now() - r.at < ROUND_TTL)
+      rounds.set(k, { at: r.at, events: Array.isArray(r.events) ? r.events : [],
+        done: !!r.done, listeners: new Set(), meta: r.meta || null, restored: true });
+} catch {}
 function claimRound(key) {
-  if (!key) return true;
+  if (!key) return { fresh: true, record: null };
   const now = Date.now();
-  for (const [k, ts] of seenRounds) if (now - ts > 15 * 60e3) seenRounds.delete(k);
-  if (seenRounds.has(key)) return false;
-  seenRounds.set(key, now);
-  return true;
+  for (const [k, r] of rounds) if (now - r.at > ROUND_TTL) rounds.delete(k);
+  const existing = rounds.get(key);
+  if (existing) return { fresh: false, record: existing };
+  const record = { at: now, events: [], done: false, listeners: new Set(), meta: null };
+  rounds.set(key, record);
+  saveRounds(); // claim persisted BEFORE delivery: restart cannot resend
+  return { fresh: true, record };
+}
+// Wrap an SSE send fn so every event is recorded for replay; returns
+// {send, finish}. Delta events are cumulative text, so only the latest
+// delta per sister/stage needs keeping.
+function recordingSend(record, send) {
+  if (!record) return { send, finish: () => {} };
+  const wrapped = (event, data) => {
+    if (event === 'delta') {
+      const i = record.events.findIndex(e => e.event === 'delta' &&
+        e.data.id === data.id && e.data.stage === data.stage);
+      if (i >= 0) record.events.splice(i, 1);
+    }
+    if (record.events.length < 500) record.events.push({ event, data });
+    for (const fn of record.listeners) { try { fn(event, data); } catch {} }
+    send(event, data);
+  };
+  const finish = () => { record.done = true; record.listeners.clear(); saveRounds(); };
+  return { send: wrapped, finish };
+}
+// Replay a previous round to a reattaching client; if still running,
+// stream live events until it finishes (heartbeat keeps proxies open).
+async function replayRound(record, send) {
+  for (const e of record.events) send(e.event, e.data);
+  if (record.done) return;
+  if (record.restored) { // was in-flight when server restarted
+    send('error', { error: '服务器重启时这条可能已送达，为避免重复发送不再重发，请看历史记录',
+      code: 'REPLY_TIMEOUT' });
+    record.done = true; saveRounds(); return;
+  }
+  await new Promise(resolve => {
+    const fn = (event, data) => {
+      send(event, data);
+      if (event === 'done' || event === 'error') { record.listeners.delete(fn); resolve(); }
+    };
+    record.listeners.add(fn);
+    setTimeout(() => { record.listeners.delete(fn); resolve(); }, 240000).unref?.();
+  });
 }
 
 const shared = new SharedStore(DATA_DIR);
@@ -152,10 +268,16 @@ function barkKey() {
 }
 function notifySettings() {
   const { key, source } = barkKey();
-  const explicit = store.notify?.enabled;
-  // Default off until a key exists; once wired, on unless user turned it off.
-  return { enabled: explicit != null ? !!explicit : !!key, hasKey: !!key, keySource: source,
+  // Bark is OFF by default (Web Push is primary); only an explicit user
+  // opt-in in settings turns it on.
+  return { enabled: store.notify?.enabled === true, hasKey: !!key, keySource: source,
     webPush: webPushSettings() };
+}
+// One-time migration: record Bark off explicitly so a wired env key can
+// never silently re-enable it; user can still opt back in via settings.
+if (store.notify?.enabled == null) {
+  store.notify = { ...(store.notify || {}), enabled: false };
+  try { saveStore(); } catch {}
 }
 
 // ---- Web Push （小筑自己的 App 通知） ----
@@ -242,10 +364,10 @@ async function pollProactiveMessages() {
     for (const sis of SISTERS) {
       if (!getCookie(sis.id)) continue;
       let sessions;
-      try { sessions = await withConn(sis.id, c => muse.listSessions(c)); }
+      try { sessions = await listSessionsCached(sis.id); }
       catch { continue; }
       const baseline = !notifyState.initialized[sis.id];
-      for (const sess of sessions.slice(0, 5)) {
+      for (const sess of sessions.filter(x => !x.archived).slice(0, 5)) {
         const updKey = sis.id + ':' + sess.id;
         const upd = JSON.stringify(sess.updatedAt ?? null);
         if (!baseline && sess.updatedAt != null && notifyState.sessionUpdated[updKey] === upd) continue;
@@ -287,42 +409,90 @@ if (NOTIFY_POLL_MS > 0) {
 }
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_MB || 100) * 1024 * 1024;
+const UPLOAD_TTL_MS = 24 * 3600e3; // long compose / overnight draft still sends
+const UPLOADS_FILE = path.join(DATA_DIR, 'uploads.json');
 const uploads = new Map(); // id -> {name,mime,size,file,createdAt}
+// Metadata persisted (0600) so a deploy restart no longer orphans a
+// pending attachment the user already uploaded ('附件已过期' on send).
+function saveUploads() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const obj = {};
+    for (const [id, u] of uploads) obj[id] = { name: u.name, mime: u.mime, size: u.size, createdAt: u.createdAt };
+    fs.writeFileSync(UPLOADS_FILE, JSON.stringify(obj), { mode: 0o600 });
+  } catch {}
+}
+try {
+  const saved = JSON.parse(fs.readFileSync(UPLOADS_FILE, 'utf8'));
+  for (const [id, u] of Object.entries(saved || {})) {
+    const file = path.join(UPLOAD_DIR, id);
+    if (/^[0-9a-f-]{36}$/.test(id) && u && Date.now() - u.createdAt < UPLOAD_TTL_MS &&
+        fs.existsSync(file))
+      uploads.set(id, { name: u.name, mime: u.mime, size: u.size, file, createdAt: u.createdAt });
+  }
+} catch {}
 function cleanupUploads() {
-  const cutoff = Date.now() - 2 * 3600e3;
-  for (const [id, u] of uploads) if (u.createdAt < cutoff) { fs.rmSync(u.file, { force: true }); uploads.delete(id); }
+  const cutoff = Date.now() - UPLOAD_TTL_MS;
+  let changed = false;
+  for (const [id, u] of uploads) if (u.createdAt < cutoff) { fs.rmSync(u.file, { force: true }); uploads.delete(id); changed = true; }
   try {
     for (const f of fs.readdirSync(UPLOAD_DIR)) {
+      if (uploads.has(f)) continue;
       const fp = path.join(UPLOAD_DIR, f);
       if (fs.statSync(fp).mtimeMs < cutoff) fs.rmSync(fp, { force: true });
     }
   } catch {}
+  if (changed) saveUploads();
 }
 setInterval(cleanupUploads, 30 * 60e3).unref?.();
 function takeUploads(ids) {
   const out = [];
   for (const id of Array.isArray(ids) ? ids.slice(0, 10) : []) {
     const u = uploads.get(id);
-    if (!u) throw new Error('附件已过期，请重新选择文件');
+    if (!u || !fs.existsSync(u.file))
+      throw Object.assign(new Error('附件已过期'), { code: 'ATTACHMENT_EXPIRED', status: 409 });
     out.push({ ...u, id, data: fs.readFileSync(u.file) });
   }
   return out;
 }
 function dropUploads(list) {
   for (const u of list) { fs.rmSync(u.file, { force: true }); uploads.delete(u.id); }
+  if (list.length) saveUploads();
+}
+// Hidden-context injection ledger, persisted server-side: shared memory /
+// skills / attached notes go in ONCE per sister+session (first message),
+// never full-volume on every send, and never rely on the client
+// remembering sentSkillKeys (reload/new device used to re-inject all).
+const INJECTED_FILE = path.join(DATA_DIR, 'injected-context.json');
+let injectedKeys = {};
+try { injectedKeys = JSON.parse(fs.readFileSync(INJECTED_FILE, 'utf8')) || {}; } catch {}
+function saveInjected() {
+  try {
+    const cutoff = Date.now() - 90 * 86400e3;
+    for (const [k, at] of Object.entries(injectedKeys)) if (at < cutoff) delete injectedKeys[k];
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(INJECTED_FILE, JSON.stringify(injectedKeys), { mode: 0o600 });
+  } catch {}
 }
 function contextFor(sisterId, body) {
   const noteIds = Array.isArray(body?.noteIds) ? body.noteIds : [];
   const notes = noteIds.map(id => shared.getNote(id)).filter(Boolean);
   const sent = new Set(Array.isArray(body?.sentSkillKeys) ? body.sentSkillKeys : []);
-  const sessionKey = body?.sessionKey || body?.sessionId || 'default';
+  const sessionKey = body?.sessionKey || body?.sessionId ||
+    body?.sessionIds?.[sisterId] || 'default';
+  for (const k of Object.keys(injectedKeys))
+    if (k.startsWith(sisterId + '|')) sent.add(k.slice(sisterId.length + 1));
   const base = buildContextPrefix({ sisterId, skills: shared.listSkills(), notes,
     sentSkillKeys: sent, sessionKey });
   // 记忆同步中心: auto-inject enabled memory cards once per session.
   const mem = buildMemoryPrefix({ sisterId, cards: memoryStore.list(),
     sentKeys: sent, sessionKey });
-  return { prefix: mem.prefix + base.prefix,
-    newlySent: [...mem.newlySent, ...base.newlySent] };
+  const newlySent = [...mem.newlySent, ...base.newlySent];
+  if (newlySent.length) {
+    for (const k of newlySent) injectedKeys[sisterId + '|' + k] = Date.now();
+    saveInjected(); // recorded before delivery: retry/restart cannot re-inject
+  }
+  return { prefix: mem.prefix + base.prefix, newlySent };
 }
 const quotaCache = new Map();
 async function accountState(id) {
@@ -424,7 +594,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 // that changes JS/CSS automatically gets fresh ?v= URLs — an old service
 // worker has never cached those URLs and must fetch them from network.
 const BUILD_ASSETS = ['index.html', 'style.css', 'app.js', 'markdown.js',
-  'cache.js', 'mention.js', 'sw.js'];
+  'cache.js', 'mention.js', 'dockind.js', 'sw.js'];
 const BUILD = (() => {
   const h = crypto.createHash('sha256');
   for (const f of BUILD_ASSETS) {
@@ -460,10 +630,23 @@ function serveStatic(req, res, urlPath, version) {
   fs.createReadStream(file).pipe(res);
 }
 
+const bootAt = Date.now();
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
+  const reqStart = Date.now();
+  res.on('finish', () => {
+    const ms = Date.now() - reqStart;
+    // Slow/error request log (path only, never query/cookies/secrets) so
+    // '同步好久/发送失败' can be diagnosed from docker logs next time.
+    if (ms > 3000 || res.statusCode >= 500)
+      console.log(`[req] ${req.method} ${p} ${res.statusCode} ${ms}ms`);
+  });
   try {
+    if (p === '/healthz') return json(res, 200, { ok: true,
+      uptimeSec: Math.round((Date.now() - bootAt) / 1000),
+      conns: [...conns.entries()].filter(([, c]) => !c.closed).map(([id]) => id),
+      liveSse: liveSse.size });
     if (p === '/api/login' && req.method === 'POST') {
       const ip = req.socket.remoteAddress || '?';
       const now = Date.now();
@@ -593,13 +776,19 @@ const server = http.createServer(async (req, res) => {
           req.on('end', () => ws.end(() => resolve(n)));
           req.on('error', reject); ws.on('error', reject);
         });
-        uploads.set(id, { name, mime, size, file, createdAt: Date.now() });
+        uploads.set(id, { name, mime, size, file, createdAt: Date.now() }); saveUploads();
         return json(res, 200, { id, name, mime, size, kind: mediaLib.classifyMediaKind(name, mime, name) });
       }
       const upDel = /^\/api\/uploads\/([0-9a-f-]{36})$/.exec(p);
+      if (upDel && req.method === 'GET') { // pre-send liveness check
+        const u = uploads.get(upDel[1]);
+        if (!u || !fs.existsSync(u.file))
+          return json(res, 404, { error: '附件已过期', code: 'ATTACHMENT_EXPIRED' });
+        return json(res, 200, { ok: true, id: upDel[1], size: u.size });
+      }
       if (upDel && req.method === 'DELETE') {
         const u = uploads.get(upDel[1]);
-        if (u) { fs.rmSync(u.file, { force: true }); uploads.delete(upDel[1]); }
+        if (u) { fs.rmSync(u.file, { force: true }); uploads.delete(upDel[1]); saveUploads(); }
         return json(res, 200, { ok: true });
       }
       // ---- shared notebook / skills ----
@@ -651,7 +840,7 @@ const server = http.createServer(async (req, res) => {
         await Promise.all(SISTERS.map(async sis => {
           if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
           try {
-            const reply = await withConn(sis.id, c => muse.sendChat(c, null, text, {}), { retry: false });
+            const reply = await sendChatQueued(sis.id, null, text, {});
             recordOwnReply(reply);
             send('result', { id: sis.id, text: reply });
           } catch (e) { send('result', { id: sis.id, error: e.message }); }
@@ -695,8 +884,7 @@ const server = http.createServer(async (req, res) => {
         }
         if (action === 'validate' && req.method === 'POST') return json(res, 200, await validateAccount(id));
         if (action === 'sessions' && req.method === 'GET') {
-          const sessionsList = await withConn(id, c => muse.listSessions(c));
-          return json(res, 200, { sessions: sessionsList });
+          return json(res, 200, { sessions: await listSessionsCached(id) });
         }
         if (action === 'new-session' && req.method === 'POST') {
           const { title } = await readJson(req).catch(() => ({}));
@@ -705,8 +893,14 @@ const server = http.createServer(async (req, res) => {
         }
         if (action === 'history' && req.method === 'GET') {
           const sid = url.searchParams.get('session_id') || null;
-          const messages = await withConn(id, c => muse.fetchHistory(c, sid, 40));
-          return json(res, 200, { messages });
+          const afterSeq = Number(url.searchParams.get('after_seq'));
+          let messages = await withConn(id, c => muse.fetchHistory(c, sid, 40));
+          const seqs = messages.map(m => m.seq).filter(Number.isFinite);
+          const cursor = seqs.length ? Math.max(...seqs) : null;
+          // Incremental sync: only messages past the client's cursor.
+          if (Number.isFinite(afterSeq) && seqs.length)
+            messages = messages.filter(m => !Number.isFinite(m.seq) || m.seq > afterSeq);
+          return json(res, 200, { messages, cursor });
         }
         if (action === 'media' && req.method === 'GET') {
           const daemonPath = url.searchParams.get('path');
@@ -733,9 +927,15 @@ const server = http.createServer(async (req, res) => {
               return json(res, 200, { ok: true, ...out });
             } catch (e) { return json(res, 422, { error: e.message || '这个文件预览不了，下载查看吧' }); }
           }
-          const inline = /^(image|video|audio)\//.test(mime) || mime === 'application/pdf';
-          res.writeHead(200, { 'content-type': mime, 'content-length': got.bytes.length,
+          const isSvg = mime === 'image/svg+xml' || /\.svg$/i.test(wantName);
+          const inline = (/^(image|video|audio)\//.test(mime) || mime === 'application/pdf') && !isSvg;
+          res.writeHead(200, { 'content-type': isSvg ? 'image/svg+xml' : mime,
+            'content-length': got.bytes.length,
             'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff',
+            // F: SVG can carry script; served same-origin it must never run
+            // in the site origin. Force download disposition AND sandbox CSP
+            // (defense in depth if a client ignores disposition).
+            ...(isSvg ? { 'content-security-policy': "sandbox; default-src 'none'" } : {}),
             'content-disposition': `${inline && !url.searchParams.get('download') ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(wantName)}` });
           return res.end(got.bytes);
         }
@@ -772,21 +972,29 @@ const server = http.createServer(async (req, res) => {
           const atts = takeUploads(body.attachmentIds);
           if (!text.trim() && !atts.length) return json(res, 400, { error: '消息为空' });
           const ctx = contextFor(id, { ...body, sessionId: body.sessionId });
-          const { send, stop } = startSse(res);
-          if (!claimRound(body.clientMsgId && `chat:${id}:${body.clientMsgId}`)) {
-            send('error', { error: '重复发送已忽略' }); stop(); dropUploads(atts); return res.end();
+          const sse0 = startSse(res);
+          const claim = claimRound(body.clientMsgId && `chat:${id}:${body.clientMsgId}`);
+          if (!claim.fresh) { // reattach: replay, never double-send
+            dropUploads(atts);
+            await replayRound(claim.record, sse0.send);
+            sse0.stop(); return res.end();
           }
+          const { send, finish } = recordingSend(claim.record, sse0.send);
+          const stop = () => { finish(); sse0.stop(); };
+          let incomplete = false;
           try {
-            const reply = await withConn(id, c => muse.sendChat(c, body.sessionId || null, ctx.prefix + text.trim(), {
+            const reply = await sendChatQueued(id, body.sessionId || null, ctx.prefix + text.trim(), {
               attachments: atts, timeoutMs: 240000,
               onStatus: st => send('status', { state: st }),
               onDelta: t => send('delta', { text: t }),
               onMedia: mItem => send('media', { media: mItem }),
               onApproval: a => send('approval', { approval: a }),
-            }), { retry: false });
+              onMeta: m => { incomplete = !!m.incomplete; },
+            });
             recordOwnReply(reply);
             extras.recordUsage(id, reply.length);
-            send('done', { text: reply, sentSkillKeys: ctx.newlySent });
+            send('done', { text: reply, incomplete, clientMsgId: body.clientMsgId || null,
+              sentSkillKeys: ctx.newlySent });
           } catch (e) { send('error', { error: e.message, code: e.code }); }
           finally { dropUploads(atts); stop(); }
           return res.end();
@@ -797,11 +1005,19 @@ const server = http.createServer(async (req, res) => {
         const text = String(body.text || '');
         const atts = takeUploads(body.attachmentIds);
         if (!text.trim() && !atts.length) { dropUploads(atts); return json(res, 400, { error: '消息为空' }); }
-        const { send, stop } = startSse(res);
-        if (!claimRound(body.roundId && `group:${body.roundId}`)) {
-          send('done', { duplicate: true }); stop(); dropUploads(atts); return res.end();
+        const sse0 = startSse(res);
+        const claim = claimRound(body.roundId && `group:${body.roundId}`);
+        if (!claim.fresh) {
+          dropUploads(atts);
+          await replayRound(claim.record, sse0.send);
+          sse0.stop(); return res.end();
         }
+        const { send, finish } = recordingSend(claim.record, sse0.send);
+        const stop = () => { finish(); sse0.stop(); };
         const sentSkillKeys = {};
+        const turnId = body.turnId || body.roundId || null;
+        if (claim.record) claim.record.meta = { turnId, createdAt: Date.now(), text: text.trim(),
+          sessionIds: body.sessionIds || {}, perSister: {} };
         // Modes: parallel （同时回） / relay （接力） / review （评审流） /
         // commander （指挥官）. @mention targets still apply; review and
         // commander need all three, otherwise degrade to relay among targets.
@@ -833,25 +1049,35 @@ const server = http.createServer(async (req, res) => {
             send('result', { id: sis.id, stage, error: '尚未导入 Cookie' });
             return null;
           }
-          const ctx = contextFor(sis.id, { ...body, sessionKey: 'group-' + sis.id });
+          const ctx = contextFor(sis.id, body); // sessionKey = her actual session id
           sentSkillKeys[sis.id] = [...(sentSkillKeys[sis.id] || []), ...ctx.newlySent];
-          send('status', { id: sis.id, stage, state: 'thinking' });
+          send('status', { id: sis.id, stage, state: 'thinking', turnId });
+          if (claim.record?.meta) {
+            claim.record.meta.perSister[sis.id + ':' + stage] =
+              { sessionId: body.sessionIds?.[sis.id] || null, prompt: ctx.prefix + promptText, stage };
+            saveRounds();
+          }
+          let incomplete = false;
           try {
-            const reply = await withConn(sis.id, c => muse.sendChat(c, body.sessionIds?.[sis.id] || null, ctx.prefix + promptText, {
+            const reply = await sendChatQueued(sis.id, body.sessionIds?.[sis.id] || null, ctx.prefix + promptText, {
               attachments: atts, timeoutMs: 240000,
-              onStatus: st => send('status', { id: sis.id, stage, state: st }),
-              onDelta: t => send('delta', { id: sis.id, stage, text: t }),
-              onMedia: mItem => send('media', { id: sis.id, stage, media: mItem }),
+              onStatus: st => send('status', { id: sis.id, stage, state: st, turnId }),
+              onDelta: t => send('delta', { id: sis.id, stage, text: t, turnId }),
+              onMedia: mItem => send('media', { id: sis.id, stage, media: mItem, turnId }),
               onApproval: a => send('approval', { id: sis.id, approval: a }),
-            }), { retry: false });
-            send('status', { id: sis.id, stage, state: 'replied' });
+              onMeta: m => { incomplete = !!m.incomplete; },
+            });
+            send('status', { id: sis.id, stage, state: incomplete ? 'incomplete' : 'replied', turnId });
             recordOwnReply(reply);
             extras.recordUsage(sis.id, reply.length);
-            send('result', { id: sis.id, stage, text: reply });
+            send('result', { id: sis.id, stage, text: reply, incomplete, turnId });
             return sanitizeInternalMarkers(reply);
           } catch (e) {
-            send('status', { id: sis.id, stage, state: e.code === 'REPLY_TIMEOUT' ? 'timeout' : 'error' });
-            send('result', { id: sis.id, stage, error: e.message, code: e.code });
+            const timeout = e.code === 'REPLY_TIMEOUT';
+            send('status', { id: sis.id, stage, state: timeout ? 'timeout' : 'error', turnId });
+            send('result', { id: sis.id, stage, turnId,
+              error: timeout ? `${sis.name} 回复超时（消息已发送，不会重复发送；可单独重试查历史补全）` : e.message,
+              code: e.code, sent: !!e.sent, retryable: timeout });
             return null;
           }
         };
@@ -886,45 +1112,72 @@ const server = http.createServer(async (req, res) => {
               groupModes.commanderSummaryPrompt(text, lead, plan, results), 'summary');
           }
         } finally { dropUploads(atts); }
-        send('done', { sentSkillKeys, mode, targets: targetSisters.map(s => s.id) }); stop();
+        send('done', { sentSkillKeys, mode, turnId, targets: targetSisters.map(s => s.id) }); stop();
         return res.end();
       }
 
+      // ---- 单独重试（超时补全）：只查历史，绝不重复发送 ----
+      if (p === '/api/group/retry' && req.method === 'POST') {
+        const body = await readJson(req);
+        const sis = SISTERS.find(x => x.id === body.sisterId);
+        if (!sis) return json(res, 400, { error: '请选择姐姐' });
+        if (!getCookie(sis.id)) return json(res, 409, { error: sis.name + ' 尚未导入 Cookie', code: 'account_auth' });
+        const record = body.turnId ? rounds.get('group:' + body.turnId) : null;
+        const meta = record?.meta?.perSister?.[sis.id + ':' + (body.stage || '')]
+          || record?.meta?.perSister?.[sis.id + ':'];
+        const sessionId = meta?.sessionId || body.sessionId || null;
+        const prompt = meta?.prompt || body.prompt || '';
+        const reply = await withConn(sis.id, c =>
+          muse.tryHistoryReply(c, sessionId, prompt, { afterTs: record?.meta?.createdAt || 0 })).catch(() => null);
+        if (reply) {
+          recordOwnReply(reply);
+          return json(res, 200, { ok: true, found: true, id: sis.id, stage: body.stage || '',
+            text: reply, turnId: body.turnId || null });
+        }
+        return json(res, 200, { ok: true, found: false, id: sis.id, stage: body.stage || '',
+          turnId: body.turnId || null,
+          message: sis.name + ' 还没回复（原消息已发送，没有重复发送），稍后再点重试查一次' });
+      }
       // ---- 全文搜索 (across sisters' recent sessions, cached histories) ----
       if (p === '/api/search' && req.method === 'GET') {
         const q = (url.searchParams.get('q') || '').trim();
         if (!q) return json(res, 400, { error: '输入要搜的词' });
         const only = url.searchParams.get('sister');
-        const results = [];
-        let scannedSessions = 0, scannedSisters = 0;
-        for (const sis of SISTERS) {
-          if (only && only !== sis.id) continue;
-          if (!getCookie(sis.id)) continue;
-          scannedSisters++;
-          let sessions = [];
-          try { sessions = await withConn(sis.id, c => muse.listSessions(c)); } catch { continue; }
-          for (const sess of sessions.slice(0, 30)) {
-            scannedSessions++;
-            if (searchLib.titleMatches(sess.title, q))
-              results.push({ sisterId: sis.id, sisterName: sis.name, sessionId: sess.id,
-                title: sess.title, role: 'title', snippet: '对话标题：' + sess.title, ts: sess.updatedAt || null });
-            let messages = historyCacheGet(sis.id, sess);
-            if (!messages) {
-              try { messages = await withConn(sis.id, c => muse.fetchHistory(c, sess.id, 60)); }
-              catch { continue; }
-              historyCacheSet(sis.id, sess, messages);
-            }
-            for (const hit of searchLib.searchMessages(
-              messages.map(mm => ({ ...mm, text: sanitizeInternalMarkers(mm.text) })), q))
-              results.push({ sisterId: sis.id, sisterName: sis.name, sessionId: sess.id,
-                title: sess.title, ...hit });
-            if (results.length >= 80) break;
+        const typeParam = url.searchParams.get('type') || 'all';
+        const type = searchLib.SEARCH_TYPES.includes(typeParam) ? typeParam : 'all';
+        const active = SISTERS.filter(sis => (!only || only === sis.id) && getCookie(sis.id));
+        // Session lists in parallel; scan round-robin across sisters and
+        // merge with per-sister quota so one sister cannot crowd out others.
+        const lists = await Promise.all(active.map(async sis => {
+          try { return (await listSessionsCached(sis.id)).slice(0, 60); }
+          catch { return []; }
+        }));
+        const perSister = active.map(() => []);
+        let scannedSessions = 0;
+        for (const { sisterIndex, item: sess } of searchLib.roundRobin(lists)) {
+          const sis = active[sisterIndex];
+          scannedSessions++;
+          if ((type === 'all' || type === 'text') && searchLib.titleMatches(sess.title, q))
+            perSister[sisterIndex].push({ sisterId: sis.id, sisterName: sis.name, sessionId: sess.id,
+              title: sess.title, role: 'title', mediaTypes: ['text'],
+              snippet: '对话标题：' + sess.title, ts: sess.updatedAt || null });
+          let messages = historyCacheGet(sis.id, sess);
+          if (!messages) {
+            try { messages = await withConn(sis.id, c => muse.fetchHistory(c, sess.id, 60)); }
+            catch { continue; }
+            historyCacheSet(sis.id, sess, messages);
           }
-          if (results.length >= 80) break;
+          for (const hit of searchLib.searchMessages(
+            messages.map(mm => ({ ...mm, text: sanitizeInternalMarkers(mm.text) })), q, { type }))
+            perSister[sisterIndex].push({ sisterId: sis.id, sisterName: sis.name, sessionId: sess.id,
+              title: sess.title, ...hit });
         }
-        results.sort((a, b) => (b.ts || 0) - (a.ts || 0));
-        return json(res, 200, { q, results: results.slice(0, 80),
-          scannedSessions, scannedSisters, scope: '每位姐姐最近 30 个对话、每对话最近 60 条' });
+        const results = searchLib.fairMerge(perSister, 80);
+        return json(res, 200, { q, type, sister: only || 'all', results, scannedSessions,
+          scannedSisters: active.length,
+          perSisterCounts: Object.fromEntries(active.map((sis, i) =>
+            [sis.id, results.filter(r => r.sisterId === sis.id).length])),
+          scope: '每位姐姐最近 60 个对话、每对话最近 60 条，结果按姐姐公平配额' });
       }
       // ---- 记忆同步中心 ----
       if (p === '/api/memory' && req.method === 'GET')
@@ -942,9 +1195,24 @@ const server = http.createServer(async (req, res) => {
         const body = await readJson(req, 4 << 20);
         const parsed = parseMemoryText(body.text || '');
         if (!parsed.length) return json(res, 400, { error: '没解析出记忆条目，检查一下格式' });
-        if (body.preview) return json(res, 200, { preview: parsed });
-        const added = memoryStore.importCards(parsed, body.source || '粘贴导入');
-        return json(res, 200, { added, cards: memoryStore.list() });
+        // Dedup preview: mark 新增/重复/已过期 against existing cards so
+        // the user can uncheck duplicates before anything is imported.
+        const preview = classifyImport(parsed, memoryStore.list());
+        if (body.preview) return json(res, 200, { preview,
+          counts: { total: preview.length,
+            new: preview.filter(c => c.status === 'new').length,
+            duplicate: preview.filter(c => c.status === 'duplicate').length,
+            expired: preview.filter(c => c.status === 'expired').length } });
+        // Import only the rows the user kept checked in the preview.
+        let chosen = parsed;
+        if (Array.isArray(body.selected)) {
+          const keep = new Set(body.selected.filter(n => Number.isInteger(n)));
+          chosen = parsed.filter((_, i) => keep.has(i));
+          if (!chosen.length) return json(res, 400, { error: '没有勾选要导入的条目' });
+        }
+        const added = memoryStore.importCards(chosen, body.source || '粘贴导入');
+        return json(res, 200, { added, skipped: parsed.length - chosen.length,
+          cards: memoryStore.list() });
       }
       if (p === '/api/memory/sync' && req.method === 'POST') {
         const body = await readJson(req);
@@ -959,7 +1227,7 @@ const server = http.createServer(async (req, res) => {
         await Promise.all(targets.map(async sis => {
           if (!getCookie(sis.id)) { send('result', { id: sis.id, error: '尚未导入 Cookie' }); return; }
           try {
-            const reply = await withConn(sis.id, c => muse.sendChat(c, null, text, {}), { retry: false });
+            const reply = await sendChatQueued(sis.id, null, text, {});
             recordOwnReply(reply);
             memoryStore.markSynced(cards.map(c => c.id), sis.id);
             send('result', { id: sis.id, text: reply });
@@ -973,14 +1241,21 @@ const server = http.createServer(async (req, res) => {
         const sis = SISTERS.find(x => x.id === body.sisterId) || SISTERS[0];
         if (!getCookie(sis.id)) return json(res, 409, { error: sis.name + ' 尚未导入 Cookie', code: 'account_auth' });
         const { send, stop } = startSse(res);
+        const ac = new AbortController();
+        req.on('close', () => ac.abort()); // cancel truly stops server work
+        res.on('close', () => ac.abort());
         try {
-          const reply = await withConn(sis.id, c => muse.sendChat(c, null, harvestPrompt(), {
+          const reply = await sendChatQueued(sis.id, null, harvestPrompt(), {
+            signal: ac.signal,
             onDelta: t => send('delta', { text: t }),
-          }), { retry: false });
+          });
           recordOwnReply(reply);
           send('done', { sisterId: sis.id, text: sanitizeInternalMarkers(reply),
             preview: parseMemoryText(sanitizeInternalMarkers(reply)) });
-        } catch (e) { send('error', { error: e.message }); }
+        } catch (e) {
+          if (e.code !== 'ABORTED') send('error', { error: e.message });
+          else console.log('[harvest] cancelled by client, server work aborted');
+        }
         stop();
         return res.end();
       }
@@ -1021,7 +1296,7 @@ const server = http.createServer(async (req, res) => {
           let recent = null, sessionCount = null;
           if (getCookie(sis.id)) {
             try {
-              const sessions = await withConn(sis.id, c => muse.listSessions(c));
+              const sessions = await listSessionsCached(sis.id);
               sessionCount = sessions.length;
               recent = sessions[0] ? { title: sessions[0].title, updatedAt: sessions[0].updatedAt || null } : null;
             } catch {}
@@ -1040,8 +1315,9 @@ const server = http.createServer(async (req, res) => {
     // 401 is reserved for the site login session. A sister's Muse cookie
     // being missing/expired is a per-account state (409), never a logout.
     if (!res.headersSent) json(res,
-      e instanceof muse.NeedsAuth ? 409 : (Number.isInteger(e.code) ? e.code : 500),
-      { error: e.message, code: e instanceof muse.NeedsAuth ? 'account_auth' : undefined });
+      e instanceof muse.NeedsAuth ? 409 : (e.status || (Number.isInteger(e.code) ? e.code : 500)),
+      { error: e.message, code: e instanceof muse.NeedsAuth ? 'account_auth'
+        : (typeof e.code === 'string' ? e.code : undefined) });
     else res.end();
   }
 });
@@ -1069,24 +1345,47 @@ async function runScheduled() {
   if (!due.length) return;
   scheduledRunning = true;
   try {
-    for (const item of due) {
+    for (const dueItem of due) {
+      // Persist the claim BEFORE sending and recheck enabled/due inside;
+      // a concurrent runner or a user disable wins here, not mid-send.
+      const item = extras.claimScheduled(dueItem.id);
+      if (!item) continue;
       const targets = item.target === 'group' ? SISTERS
         : SISTERS.filter(sis => sis.id === item.target);
-      const outcomes = [];
+      const outcomes = []; let anyFailed = false;
       for (const sis of targets) {
-        if (!getCookie(sis.id)) { outcomes.push(sis.name + ' 未导入'); continue; }
+        const prior = item.progress?.[sis.id];
+        if (prior?.status === 'sent') { outcomes.push(sis.name + ' 已回复'); continue; }
+        if (prior?.status === 'unknown') {
+          outcomes.push(sis.name + ' 结果未知（不重发）'); continue;
+        }
+        if (!getCookie(sis.id)) {
+          extras.markScheduledTarget(item.id, sis.id, 'failed', '尚未导入 Cookie');
+          outcomes.push(sis.name + ' 未导入'); anyFailed = true; continue;
+        }
+        // Persist per-target claim before the send itself.
+        extras.markScheduledTarget(item.id, sis.id, 'claimed');
         try {
           const ctx = contextFor(sis.id, { sessionKey: 'scheduled-' + sis.id });
-          const reply = await withConn(sis.id,
-            c => muse.sendChat(c, null, ctx.prefix + item.text, {}), { retry: false });
+          const reply = await sendChatQueued(sis.id, null, ctx.prefix + item.text, {});
+          extras.markScheduledTarget(item.id, sis.id, 'sent');
           recordOwnReply(reply);
           extras.recordUsage(sis.id, reply.length);
           outcomes.push(sis.name + ' 已回复');
-        } catch (e) { outcomes.push(sis.name + ' 失败：' + e.message); }
+        } catch (e) {
+          // REPLY_TIMEOUT means delivered-but-unanswered: never resend.
+          const delivered = e.sent || e.code === 'REPLY_TIMEOUT';
+          extras.markScheduledTarget(item.id, sis.id,
+            delivered ? 'unknown' : 'failed', e.message);
+          outcomes.push(sis.name + (delivered ? ' 已发送（回复超时，不重发）' : ' 失败：' + e.message));
+          if (!delivered) anyFailed = true;
+        }
       }
-      extras.completeScheduled(item.id, outcomes.join('；'));
-      const title = '⏰ 定时消息已发送';
-      const bodyText = item.text.slice(0, 80) + '（' + outcomes.join('；') + '）';
+      const settled = extras.settleScheduled(item.id, outcomes.join('；'),
+        { success: !anyFailed });
+      const title = settled.done ? '⏰ 定时消息已发送' : '⏰ 定时消息发送失败，将重试';
+      const bodyText = item.text.slice(0, 80) + '（' + outcomes.join('；') +
+        (settled.done ? '' : `；第 ${settled.attempts} 次失败，稍后自动重试`) + '）';
       const settings = notifySettings();
       if (settings.enabled && settings.hasKey)
         await notifyLib.sendBark(barkKey().key, title, bodyText, SITE_URL).catch(() => {});
@@ -1101,3 +1400,21 @@ if (process.env.SCHEDULED_MS !== '0') {
 }
 
 server.listen(PORT, () => console.log(`sisters-web listening on :${PORT}`));
+// Graceful shutdown on deploy: stop accepting, let in-flight SSE finish
+// briefly (clients reattach via round replay after restart), close
+// Noise conns, then exit before Docker's SIGKILL grace expires.
+let shuttingDown = false;
+function gracefulShutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[shutdown] ${sig}: draining (${liveSse.size} SSE open)`);
+  server.close(() => process.exit(0));
+  setTimeout(() => {
+    for (const res of liveSse) { try { res.end(); } catch {} }
+    for (const conn of conns.values()) { try { conn.close(); } catch {} }
+    setTimeout(() => process.exit(0), 500).unref?.();
+  }, 6000).unref?.();
+  setTimeout(() => process.exit(0), 9000).unref?.();
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

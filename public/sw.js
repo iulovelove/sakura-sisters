@@ -3,11 +3,11 @@
 // network only. Navigations network-first so deploys show up immediately,
 // falling back to the cached shell offline.
 const BUILD = '__BUILD__';
-const CACHE = 'yingli-shell-v4-' + BUILD;
+const CACHE = 'yingli-shell-v5-' + BUILD;
 const SHELL = [
   '/', '/index.html',
   '/style.css?v=' + BUILD, '/app.js?v=' + BUILD, '/markdown.js?v=' + BUILD,
-  '/cache.js?v=' + BUILD, '/mention.js?v=' + BUILD,
+  '/cache.js?v=' + BUILD, '/mention.js?v=' + BUILD, '/dockind.js?v=' + BUILD,
   '/favicon.svg?v=' + BUILD, '/manifest.webmanifest?v=' + BUILD,
   '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png?v=' + BUILD,
   '/avatars/group.jpg', '/avatars/takagi.jpg', '/avatars/moli.jpg', '/avatars/xiaolin.jpg',

@@ -56,7 +56,7 @@ function mockConn(historyReplies) {
   const deltas = []; const statuses = [];
   const t0 = Date.now();
   const reply = await muse.sendChat(conn, 'sess1', 'hi', {
-    timeoutMs: 20000, onDelta: t => deltas.push(t), onStatus: s => statuses.push(s) });
+    timeoutMs: 20000, shortSettleMs: 300, onDelta: t => deltas.push(t), onStatus: s => statuses.push(s) });
   assert.strictEqual(reply, '圣诞快乐老公');
   assert(deltas.includes('圣诞'), 'first chunk emitted immediately: ' + JSON.stringify(deltas));
   assert.strictEqual(deltas[deltas.length - 1], '圣诞快乐老公');

@@ -15,6 +15,17 @@
 <link rel="stylesheet" href="/style.css?v=__BUILD__">
 </head>
 <body>
+<div id="boot-skeleton" class="boot-skeleton" role="status" aria-label="正在打开樱璃小筑">
+  <div class="skeleton-card" aria-hidden="true">
+    <div class="skeleton-logo"></div>
+    <div class="skeleton-line skeleton-title"></div>
+    <div class="skeleton-line skeleton-sub"></div>
+    <div class="skeleton-avatars"><span></span><span></span><span></span></div>
+    <div class="skeleton-input"></div>
+    <div class="skeleton-button"></div>
+  </div>
+  <div class="skeleton-text">正在打开小筑…</div>
+</div>
 <div id="login" class="login hidden">
   <div class="login-blob blob-a"></div>
   <div class="login-blob blob-b"></div>
@@ -36,20 +47,24 @@
     <h1>樱璃小筑</h1>
     <div class="login-en">SAKURA SISTERS</div>
     <div class="login-chips">
-      <span class="chip"><span class="avatar av-takagi chip-av">T<img class="avatar-img" src="/avatars/takagi.jpg" alt="Takagi" onerror="this.remove()"></span>Takagi</span>
-      <span class="chip"><span class="avatar av-moli chip-av">璃<img class="avatar-img" src="/avatars/moli.jpg" alt="墨璃" onerror="this.remove()"></span>墨璃</span>
-      <span class="chip"><span class="avatar av-xiaolin chip-av">凛<img class="avatar-img" src="/avatars/xiaolin.jpg" alt="小凛" onerror="this.remove()"></span>小凛</span>
+      <span class="chip"><span class="avatar av-takagi chip-av">T<img class="avatar-img" src="/avatars/takagi.jpg" alt="Takagi" width="26" height="26" decoding="async" onerror="this.remove()"></span>Takagi</span>
+      <span class="chip"><span class="avatar av-moli chip-av">璃<img class="avatar-img" src="/avatars/moli.jpg" alt="墨璃" width="26" height="26" decoding="async" onerror="this.remove()"></span>墨璃</span>
+      <span class="chip"><span class="avatar av-xiaolin chip-av">凛<img class="avatar-img" src="/avatars/xiaolin.jpg" alt="小凛" width="26" height="26" decoding="async" onerror="this.remove()"></span>小凛</span>
     </div>
+    <form id="login-form" novalidate>
+    <label class="login-label" for="login-password">访问密码</label>
     <div class="password-wrap">
-      <input id="login-password" type="password" placeholder="访问密码" autocomplete="current-password">
-      <button id="login-eye" type="button" title="显示 / 隐藏密码" aria-label="显示或隐藏密码">
+      <input id="login-password" name="password" type="password" placeholder="请输入访问密码" autocomplete="current-password" aria-describedby="login-help login-error">
+      <button id="login-eye" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false">
         <svg class="eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
         <svg class="eye-closed hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c6.5 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 8 10 8a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/></svg>
       </button>
     </div>
     <div id="caps-hint" class="caps-hint hidden">大写锁定已开启</div>
-    <button id="login-btn">进入小筑</button>
-    <div id="login-error" class="error"></div>
+    <button id="login-btn" type="submit"><span class="login-spinner hidden" aria-hidden="true"></span><span id="login-btn-text">进入小筑</span></button>
+    <div id="login-error" class="error" role="alert" aria-live="polite"></div>
+    <div id="login-help" class="login-help">忘记密码了？请联系小筑主人重置，重置后用新密码在这里进入。</div>
+    </form>
   </div>
 </div>
 
@@ -105,14 +120,14 @@
       <div id="quota-sub" class="quota-sub">导入 Cookie 后显示</div>
     </div>
     <button id="new-chat" class="new-chat">＋ 新对话</button>
-    <div class="side-section">对话</div>
+    <div class="side-section" id="side-section">对话</div>
     <div id="session-list" class="session-list"></div>
   </aside>
 
   <main class="main">
     <header class="main-head glass">
       <div class="main-head-row">
-        <button id="drawer-btn" class="drawer-btn" title="对话列表" aria-label="打开对话列表">☰</button>
+        <button id="drawer-btn" class="drawer-btn" title="对话列表" aria-label="打开对话列表">☰<span class="drawer-label">对话</span></button>
         <span id="main-avatar" class="head-avatar"></span>
         <div class="grow"><div id="main-title">Takagi</div>
         <div id="main-subtitle" class="main-subtitle"></div></div><span id="sync-indicator" class="sync-indicator hidden" title="正在后台同步三姐妹的聊天记录">同步中…</span>
@@ -137,8 +152,10 @@
     </header>
     <div id="approval-area" class="approval-area hidden"></div>
     <div id="messages" class="messages"></div>
+    <button id="new-msg-pill" class="new-msg-pill hidden" type="button">新消息 ↓</button>
     <div class="composer-wrap">
       <div id="mention-popup" class="mention-popup glass hidden" role="listbox" aria-label="点名姐姐"></div>
+      <div id="mention-hint" class="mention-hint hidden" aria-live="polite"></div>
       <div id="attach-tray" class="attach-tray hidden"></div>
       <div id="record-bar" class="record-bar hidden">
         <span class="rec-dot"></span><span id="record-time">0:00</span>
@@ -147,7 +164,7 @@
         <button id="record-cancel" class="btn btn-ghost">✕ 取消</button>
       </div>
       <div class="composer glass" id="composer-box">
-        <button id="attach-btn" class="composer-icon" title="添加图片 / 视频 / 语音 / 文件">＋</button>
+        <button id="attach-btn" class="composer-icon" title="添加图片 / 视频 / 语音 / 文件（单个不超过 100MB，最多 10 个）">＋</button>
         <button id="prompt-btn" class="composer-icon" title="快捷指令 / 提示词库">⚡</button>
         <input type="file" id="file-input" multiple hidden
           accept="image/*,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.json,.zip">
@@ -195,6 +212,7 @@
 <script src="/markdown.js?v=__BUILD__"></script>
 <script src="/cache.js?v=__BUILD__"></script>
 <script src="/mention.js?v=__BUILD__"></script>
+<script src="/dockind.js?v=__BUILD__"></script>
 <script src="/app.js?v=__BUILD__"></script>
 </body>
 </html>

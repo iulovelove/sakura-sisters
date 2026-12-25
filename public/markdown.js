@@ -12,8 +12,35 @@
   const WIDGET_CHIP = '<span class="widget-chip">✦ 选项卡片 · 在小筑里直接打字回复即可</span>';
   const MARKER_RE = /\[\[\s*(?:hatch_[a-z0-9_]+|widget)\s*:[^\]]*\]\]/gi;
   const CREDENTIAL_RE = /\[credential:[^\]]*\]/gi;
-  function sanitizeInternalMarkers(src, replacement) {
+  // Hidden shared context (memory cards / skills / attached notes) is
+  // injected server-side as a prefix of the user message, so it lands in
+  // Muse history verbatim. It must never surface: not in the user bubble,
+  // history, search or export — only the user's own words show. Already-
+  // sent blocks in old history are stripped here on every render/read.
+  function stripHiddenContext(src) {
     let s = String(src || '');
+    s = s.replace(/\[樱璃小筑共享记忆[^\]]*\][\s\S]*?\[\/共享记忆\]\s*/g, '');
+    s = s.replace(/\[共享技能：[^\]]*\][\s\S]*?\[\/共享技能\]\s*/g, '');
+    s = s.replace(/\[共享知识：[^\]]*\][\s\S]*?\[\/共享知识\]\s*/g, '');
+    s = s.replace(/\[共享记忆\][\s\S]*?\[\/共享记忆\]\s*/g, '');
+    // Truncated history (display_text preview cut mid-block) has no
+    // closing tag: drop from the opener to the end rather than leak
+    // the whole memory/skill/note payload into the bubble.
+    s = s.replace(/\[(?:樱璃小筑共享记忆|共享记忆|共享技能：|共享知识：)[\s\S]*$/, '');
+    // Orphan closers from a block whose opener was cut off.
+    s = s.replace(/\[\/(?:共享记忆|共享技能|共享知识)\]\s*/g, '');
+    // Memory/note sync requests: keep a short label, hide the payload.
+    if (/^老公让我把下面这些共享记忆同步给你/.test(s.trim()))
+      return '（共享记忆同步）';
+    if (/^请把下面这条共享知识记进你的长期记忆/.test(s.trim()))
+      return '（共享知识同步）';
+    // Group relay wrapper in a sister's own history: show only 老公原话.
+    const relay = /^【小筑群聊 · 接力聊天】老公在群聊里说：\n([\s\S]*?)(?:\n\n(?:你是 |【[^】]+ 刚刚回复】)|$)/.exec(s.trim());
+    if (relay) s = relay[1].trim();
+    return s.trim();
+  }
+  function sanitizeInternalMarkers(src, replacement) {
+    let s = stripHiddenContext(src);
     s = s.replace(MARKER_RE, replacement ?? WIDGET_PLACEHOLDER);
     s = s.replace(CREDENTIAL_RE, '「已隐藏的凭证」');
     // Streaming may deliver a marker before its closing brackets arrive;
@@ -111,5 +138,5 @@
       .replace(/[#>*`~_-]{1,3}/g, ' ')
       .replace(/\s+/g, ' ').trim();
   }
-  return { escapeHtml, renderMarkdown, stripMarkdown, safeUrl, sanitizeInternalMarkers, WIDGET_PLACEHOLDER };
+  return { escapeHtml, renderMarkdown, stripMarkdown, safeUrl, sanitizeInternalMarkers, stripHiddenContext, WIDGET_PLACEHOLDER };
 });
