@@ -1006,7 +1006,7 @@ const server = http.createServer(async (req, res) => {
           let incomplete = false, replyOptions = [];
           try {
             const reply = await sendChatQueued(id, body.sessionId || null, ctx.prefix + text.trim(), {
-              attachments: atts, timeoutMs: 240000,
+              attachments: atts, timeoutMs: 360000,
               onStatus: st => send('status', { state: st }),
               onDelta: t => send('delta', { text: t }),
               onMedia: mItem => send('media', { media: mItem }),
@@ -1053,6 +1053,7 @@ const server = http.createServer(async (req, res) => {
         const lead = groupModes.pickLead(targetSisters, body.leadId);
         const workers = targetSisters.filter(s => s.id !== lead?.id);
         const priorReplies = []; // {name, text} this round, relay only
+        const incompleteByKey = {};
         // stage: '' | 'plan' | 'work' | 'review' | 'summary' — frontend shows
         // each stage as its own bubble. Returns reply text or null.
         // guard: 路由防环参数。trigger 'human' = 老公直接触发，永不拦截；
@@ -1100,7 +1101,7 @@ const server = http.createServer(async (req, res) => {
           const unregister = ac ? routerGuard.registerPending(decision.key, ac) : null;
           try {
             const reply = await sendChatQueued(sis.id, body.sessionIds?.[sis.id] || null, ctx.prefix + promptText, {
-              attachments: atts, timeoutMs: 240000,
+              attachments: atts, timeoutMs: 360000,
               signal: ac?.signal,
               onDispatch: () => { unregister?.(); if (ac) routerGuard.noteAutoDispatch(sis.id); },
               onStatus: st => send('status', { id: sis.id, stage, state: st, turnId }),
@@ -1109,11 +1110,22 @@ const server = http.createServer(async (req, res) => {
               onApproval: a => send('approval', { id: sis.id, approval: a }),
               onMeta: m => { incomplete = !!m.incomplete; if (m.options?.length) replyOptions = m.options; },
             });
+            let finalReply = reply, replaced = false;
+            if (muse.isToolTitleText(finalReply)) { // tool chrome, not prose
+              finalReply = `（${sis.name} 还在处理中，成果还没完整返回）`;
+              incomplete = true; replaced = true;
+            }
+            if (stage === 'summary' && guard.planText) {
+              const guarded = groupModes.guardSummary(finalReply, guard.planText, guard.results || []);
+              if (guarded.replaced) { finalReply = guarded.text; replaced = true; }
+            }
+            incompleteByKey[sis.id + ':' + stage] = incomplete;
             send('status', { id: sis.id, stage, state: incomplete ? 'incomplete' : 'replied', turnId });
-            recordOwnReply(reply);
-            extras.recordUsage(sis.id, reply.length);
-            send('result', { id: sis.id, stage, text: reply, incomplete, options: replyOptions, turnId });
-            return sanitizeInternalMarkers(reply);
+            recordOwnReply(finalReply);
+            extras.recordUsage(sis.id, finalReply.length);
+            send('result', { id: sis.id, stage, text: finalReply, incomplete, replaced,
+              options: replyOptions, turnId });
+            return sanitizeInternalMarkers(finalReply);
           } catch (e) {
             if (e.code === 'ABORTED' && !e.sent) { // 排队中被老公新发言取消，未送达
               send('status', { id: sis.id, stage, state: 'error', turnId });
@@ -1160,18 +1172,20 @@ const server = http.createServer(async (req, res) => {
             send('phase', { mode, text: `指挥官模式：${lead.name} 拆解指挥，${workers.map(w => w.name).join('、')} 执行` });
             const plan = await sendToSister(lead,
               groupModes.commanderPlanPrompt(text, lead, workers), 'plan') ?? '（指挥官没能及时拆解，请按老公原话各自完成一部分）';
-            const results = await Promise.all(workers.map(async sis => ({
-              name: sis.name,
-              text: await sendToSister(sis,
+            const results = await Promise.all(workers.map(async sis => {
+              const t = await sendToSister(sis,
                 groupModes.commanderWorkerPrompt(text, sis, lead, plan), 'work',
                 // 执行阶段回应的是老公的任务，指挥官纯确认式拆解也不吞活。
                 { trigger: 'auto', hop: 1, ackSuppress: false, triggerText: plan,
-                  sourceSisterIds: [lead.id] })
-                ?? '（没能及时回复）' })));
+                  sourceSisterIds: [lead.id] });
+              return { name: sis.name, incomplete: t == null || !!incompleteByKey[sis.id + ':work'],
+                text: t ?? `（${sis.name} 还没完成，成果未完整返回）` };
+            }));
             await sendToSister(lead,
               groupModes.commanderSummaryPrompt(text, lead, plan, results), 'summary',
               { trigger: 'auto', hop: 2, phaseText: `${lead.name} 正在汇总成果…`,
                 triggerText: results.map(r => r.text).join('\n'),
+                planText: plan, results,
                 sourceSisterIds: workers.map(w => w.id) });
           }
         } finally { dropUploads(atts); }

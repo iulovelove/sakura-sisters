@@ -1162,8 +1162,8 @@ async function send(opts = {}) {
           b.classList.remove('hidden', 'thinking', 'typing');
           const timeout = d.code === 'REPLY_TIMEOUT';
           // Keep the longest copy seen (streamed delta vs final result).
-          const finalText = !d.error && (b._fullText || '').length > (d.text || '').length
-            ? b._fullText : d.text;
+          const finalText = !d.error && !d.replaced && (b._fullText || '').length > (d.text || '').length
+            ? b._fullText : d.text; // replaced: server intercepted tool-title/plan-repeat, trust it
           const incomplete = d.incomplete || (!d.error && finalText !== d.text);
           if (timeout) setTyping(b); // dots + retry button, no ⏳ bubble text
           else setBubble(b, d.error ? '（' + d.error + '）'
