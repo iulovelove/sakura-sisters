@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>樱璃小筑一键导入</title>
+<style>
+  body { width: 300px; margin: 0; padding: 18px; font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(150deg, #fdf7ff, #eef4ff); color: #2b2440; }
+  h1 { font-size: 17px; margin: 0 0 2px; }
+  .sub { font-size: 12px; color: #7a7396; margin-bottom: 14px; line-height: 1.5; }
+  label { font-size: 12px; color: #7a7396; display: block; margin: 10px 0 4px; }
+  select, input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid #ddd6f3;
+    border-radius: 12px; font-size: 14px; background: #fff; outline: none; }
+  select:focus, input:focus { border-color: #9b7ff0; }
+  button { width: 100%; margin-top: 16px; padding: 11px; border: 0; border-radius: 14px; cursor: pointer;
+    font-size: 15px; font-weight: 600; color: #fff;
+    background: linear-gradient(120deg, #8b6ff0, #e07bb0); box-shadow: 0 6px 18px rgba(150,100,220,.35); }
+  button:disabled { opacity: .6; cursor: wait; }
+  #msg { margin-top: 12px; font-size: 13px; line-height: 1.55; white-space: pre-wrap; }
+  .ok { color: #1c7c4d; } .err { color: #c0392b; }
+  .foot { margin-top: 12px; font-size: 11px; color: #9a94b5; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <h1>🌸 樱璃小筑一键导入</h1>
+  <div class="sub">先在当前浏览器/容器里登录 muse.ai，再选这是哪位姐姐，一键导入，不用手动复制 Cookie。</div>
+  <label for="sister">这是哪位姐姐的账号</label>
+  <select id="sister">
+    <option value="takagi">Takagi（银白发姐姐）</option>
+    <option value="moli">墨璃</option>
+    <option value="xiaolin">小凛</option>
+  </select>
+  <label for="password">樱璃小筑登录密码（只存在扩展里）</label>
+  <input id="password" type="password" placeholder="输入站点密码" autocomplete="off">
+  <button id="go">一键导入</button>
+  <div id="msg"></div>
+  <div class="foot">导入过的姐姐，扩展会在浏览器开着时每天自动刷新 Cookie；浏览器关着时不会运行。</div>
+  <script src="background.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

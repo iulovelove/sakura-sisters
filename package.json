@@ -1,0 +1,16 @@
+{
+  "name": "sisters-web",
+  "version": "0.3.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/noise.test.js && node test/media.test.js && node test/shared.test.js && node test/cookie.test.js && node test/avatar.test.js && node test/markdown.test.js && node test/cache.test.js && node test/session.test.js && node test/sendchat.test.js && node test/mention.test.js && node test/notify.test.js && node test/webpush.test.js && node test/features.test.js && node test/docpreview.test.js && node test/composer.test.js && node test/smoke.js",
+    "build:extension": "node scripts/build-extension.js",
+    "pretest": "node scripts/build-extension.js && node scripts/make-placeholders.js",
+    "placeholders": "node scripts/make-placeholders.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
