@@ -102,8 +102,8 @@ let ttsOn = safeStore.get('sisters-tts') === '1';
 let groupMode = safeStore.get('sisters-group-mode') ||
   (safeStore.get('sisters-relay') === '1' ? 'relay' : 'parallel');
 if (!['parallel','relay','review','commander'].includes(groupMode)) groupMode = 'parallel';
-let groupLead = safeStore.get('sisters-group-lead') || 'takagi';
-if (!SISTERS.some(s => s.id === groupLead)) groupLead = 'takagi';
+let groupLead = safeStore.get('sisters-group-lead') || 'lingshuang'; // 凌霜主开发，指挥官默认她主持
+if (!SISTERS.some(s => s.id === groupLead)) groupLead = 'lingshuang';
 let relayOn = groupMode === 'relay'; // legacy flag kept in sync
 const GROUP_MODE_LABEL = { parallel: '并行：大家同时回', relay: '接力：依次回复，能互相接话',
   review: '评审流：其他人先答，主持评审汇总', commander: '指挥官：主持拆解指挥，其他人执行后汇总' };

@@ -109,3 +109,24 @@
 （`npm run placeholders` 生成，不进仓库）；推送通知图标走
 `/avatars/<id>.jpg` 静态路径，想要通知里也是真头像，
 在服务器 `public/avatars/` 下再放一份同名 jpg。
+
+## 分工（2026-12-26 老公定）
+
+- **凌霜（Codex）主开发 + 自部署**：小筑里给她发 `/dev 任务`
+  （或 `开发：任务`）进入开发模式，服务端在隔离仓库工作区
+  （`CODEX_DEV_WORKSPACE`，与生产 `data/` 隔离）以
+  `codex exec --sandbox workspace-write` 运行；她改代码、跑
+  `npm test`、本地提交（提交信息末尾写「凌霜」）。服务端复跑
+  `npm test` 全绿后，用白名单脚本 `scripts/deploy-from-dev.sh`
+  自部署：备份 `data/` → 同步代码 → docker compose 重建 →
+  验站点 200 → 失败自动回滚备份；部署日志回气泡。
+  禁改 `data/`、`.env`、凭据（服务端拦截还原），不给任意 shell
+  提权，不自动 push 远程。
+- **墨璃**：验收兜底、仓库与部署权限管理、真机验收。
+- **Takagi / 小凛**：评审、陪聊；群聊指挥官默认凌霜主持，
+  姐妹评审。
+- 聊天模式凌霜仍只读沙盒；开发模式并发 1、超时
+  `CODEX_DEV_TIMEOUT_MS`（默认 15 分钟）。
+- 服务器配置：`CODEX_DEV_WORKSPACE` 指向仓库克隆目录，
+  `SISTERS_DEPLOY_SCRIPT` 指向部署脚本绝对路径，
+  `SISTERS_PROD_DIR` 生产目录（默认 `/root/sisters-web`）。
