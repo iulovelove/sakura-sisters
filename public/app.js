@@ -638,7 +638,21 @@ async function healGroupMedia(force = false) {
   } catch {} finally { groupHealing = false; }
 }
 
-async function loadHistory(id, seq, { quiet = false } = {}) {
+const historyRetryTimers = {};
+function scheduleHistoryRetry(id, sessionId, attempt) {
+  // Deploy restart window: proxy 502s for a few seconds. Retry quietly
+  // with backoff instead of toasting 刷新历史失败 HTTP 502 （老公 23:12).
+  const delays = [3000, 8000, 20000, 45000];
+  if (attempt >= delays.length) return false;
+  clearTimeout(historyRetryTimers[id]);
+  setSyncState('服务更新中，自动重试…');
+  historyRetryTimers[id] = setTimeout(() => {
+    if (currentSession[id] === sessionId)
+      loadHistory(id, undefined, { quiet: true, attempt: attempt + 1 });
+  }, delays[attempt]);
+  return true;
+}
+async function loadHistory(id, seq, { quiet = false, attempt = 0 } = {}) {
   const sessionId = currentSession[id];
   if (!sessionId) return false;
   const cached = chatCache.getHistory(id, sessionId);
@@ -654,8 +668,9 @@ async function loadHistory(id, seq, { quiet = false } = {}) {
     // advanced the cursor; a strict seq>cursor filter would never fetch
     // it. Merge dedupe makes refetching the tail harmless.
     const after = cursor.maxSeq != null ? `&after_seq=${cursor.maxSeq - 1000}` : '';
-    const { messages: incoming } = await api(
+    const { messages: incoming, degraded } = await api(
       `/api/accounts/${id}/history?session_id=${encodeURIComponent(sessionId)}${after}`);
+    if (degraded) scheduleHistoryRetry(id, sessionId, attempt);
     const fresh = SistersCache.messagesAfter(incoming, after ? cursor : null);
     const merged = SistersCache.mergeMessages(cached || [], incoming);
     const changed = !hadCache || chatCache.signature(merged) !== chatCache.signature(cached);
@@ -675,11 +690,18 @@ async function loadHistory(id, seq, { quiet = false } = {}) {
     return true;
   } catch (e) {
     if (view !== id || currentSession[id] !== sessionId) return false;
+    // Transient (proxy 502/503/504 during deploy, network, timeout):
+    // keep showing cache, retry with backoff, no error toast. Only a
+    // persistent failure after retries (or auth expiry) is surfaced.
+    const transient = e.code !== 'account_auth' &&
+      (!e.status || [502, 503, 504].includes(e.status));
+    if (transient && scheduleHistoryRetry(id, sessionId, attempt))
+      return false;
     if (hadCache) {
-      if (!quiet) toast(e.code === 'account_auth'
+      if (!quiet || attempt > 0) toast(e.code === 'account_auth'
         ? `${sister(id).name} 登录已过期，显示缓存记录；重新导入 Cookie 即可`
         : '刷新历史失败，先看缓存：' + e.message);
-    } else if (!quiet) {
+    } else if (!quiet || attempt > 0) {
       $('messages').innerHTML = '';
       addSys('拉取历史失败：' + e.message);
     }
@@ -854,6 +876,16 @@ function setTyping(bubble) {
   bubble.classList.add('thinking', 'typing');
   bubble.innerHTML = '<span class="typing-dots" aria-label="正在回复"><span></span><span></span><span></span></span>';
 }
+// Message action icons (老公: 去掉朗读，其余只留图标不要文字）.
+// Inline SVG, currentColor, aria-label carries the text for a11y.
+const ACT_ICONS = {
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>',
+  fav: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.5 5.2 5.7.7-4.2 4 1.1 5.6L12 16.4l-5.1 2.7L8 13.5l-4.2-4 5.7-.7z"/></svg>',
+  pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4h6l-1 7 3 3H7l3-3z"/><path d="M12 14v7"/></svg>',
+  quote: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6L4 11l5 5"/><path d="M4 11h9a7 7 0 0 1 0 14h-3" transform="translate(0,-4)"/></svg>',
+};
+const actBtn = (cls, label) =>
+  `<button class="mini-btn act-icon ${cls}" aria-label="${label}" title="${label}">${ACT_ICONS[cls.slice(4)]}</button>`;
 const STAGE_LABEL = { plan: ' · 拆解指挥', work: ' · 执行', review: ' · 评审汇总', summary: ' · 汇总' };
 // Identity stored on the DOM node: media refs only, never data: payloads.
 function slimIdentity(c) {
@@ -949,12 +981,12 @@ function addMsg(who, text, opts = {}) {
   if (who === 'me') {
     wrap.className = 'msg me';
     wrap.innerHTML = `<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
-      <div class="msg-actions"><button class="mini-btn act-pin">📌 钉选</button><button class="mini-btn act-quote">引用</button></div></div>`;
+      <div class="msg-actions">${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}</div></div>`;
   } else {
     const s = sister(who);
     wrap.className = 'msg';
     wrap.innerHTML = `${avatarHtml(s)}<div class="msg-body"><div class="msg-name">${s.name}${suffix} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
-      <div class="msg-actions"><button class="mini-btn act-copy">复制</button><button class="mini-btn act-tts">朗读</button><button class="mini-btn act-fav">☆ 收藏</button><button class="mini-btn act-pin">📌 钉选</button><button class="mini-btn act-quote">引用</button></div></div>`;
+      <div class="msg-actions">${actBtn('act-copy', '复制')}${actBtn('act-fav', '收藏')}${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}</div></div>`;
   }
   const bubble = wrap.querySelector('.bubble');
   wrap.dataset.ts = String(opts.ts || Date.now());
@@ -972,11 +1004,8 @@ function addMsg(who, text, opts = {}) {
   wrap.querySelector('.act-copy')?.addEventListener('click', () => {
     navigator.clipboard?.writeText(SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '')); toast('已复制');
   });
-  wrap.querySelector('.act-tts')?.addEventListener('click', () => {
-    if (ttsSpeaking || ttsQueue.length) { stopSpeak(); toast('已停止朗读'); return; }
-    speak(bubble.dataset.raw || '');
-  });
   wrap.querySelector('.act-fav')?.addEventListener('click', async e => {
+    const favBtn = e.currentTarget;
     const text = SistersMarkdown.sanitizeInternalMarkers(bubble.dataset.raw || '').trim() ||
       mediaPlaceholderText(area);
     if (!text) { toast('这条还没有内容'); return; }
@@ -987,7 +1016,7 @@ function addMsg(who, text, opts = {}) {
       await api('/api/favorites', { method: 'POST', body: JSON.stringify({
         sisterId: who, name, text, sessionId: currentSession[who] || null, mediaTypes,
         sessionTitle: (sessionsCache[who] || []).find(x => x.id === currentSession[who])?.title || '' }) });
-      e.target.textContent = '★ 已收藏'; toast('收藏好啦，在「更多 → 收藏消息」里看');
+      favBtn.classList.add('on'); favBtn.setAttribute('aria-label', '已收藏'); toast('收藏好啦，在「更多 → 收藏消息」里看');
     } catch (err) { toast('收藏失败：' + err.message); }
   });
   wrap.querySelector('.act-pin')?.addEventListener('click', e => {
@@ -1842,6 +1871,187 @@ function openModal(html) {
 }
 function closeModal() { closeAllOverlays(); }
 $('modal-mask').addEventListener('click', e => { if (e.target === $('modal-mask')) closeModal(); });
+
+// ---- moments （朋友圈）: 樱花封面 + 姐妹动态卡片/点赞/评论/时间线 ----
+const MOMENT_AUTHORS = [
+  { id: 'me', name: '老公', initial: '公', img: '/avatars/group.jpg' },
+  ...SISTERS,
+];
+const momentAuthor = id => MOMENT_AUTHORS.find(a => a.id === id) || MOMENT_AUTHORS[0];
+let momentsFilter = '';
+let momentsPosts = [];
+function momentTime(iso) {
+  const t = Date.parse(iso); if (!Number.isFinite(t)) return '';
+  const d = Date.now() - t;
+  if (d < 60e3) return '刚刚';
+  if (d < 3600e3) return Math.floor(d / 60e3) + '分钟前';
+  if (d < 86400e3) return Math.floor(d / 3600e3) + '小时前';
+  const dt = new Date(t);
+  return `${dt.getMonth() + 1}月${dt.getDate()}日 ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+}
+function momentAvatar(a, cls = '') {
+  return `<span class="avatar moment-av ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${a.img}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
+}
+function momentCard(p) {
+  const a = momentAuthor(p.author);
+  const images = (p.media || []).filter(m => m.kind === 'image');
+  const audio = (p.media || []).find(m => m.kind === 'audio');
+  const liked = (p.likes || []).includes('me');
+  const likeNames = (p.likes || []).map(id => momentAuthor(id).name).join('、');
+  return `<article class="moment-card" data-post="${p.id}">
+    <div class="moment-head">${momentAvatar(a)}
+      <div class="grow"><div class="moment-name">${escapeHtml(a.name)}</div>
+      <div class="moment-time">${momentTime(p.createdAt)}</div></div>
+      <button class="moment-del" data-del="${p.id}" aria-label="删除动态" title="删除动态">✕</button>
+    </div>
+    ${p.text ? `<div class="moment-text">${escapeHtml(p.text).replace(/\n/g, '<br>')}</div>` : ''}
+    ${images.length ? `<div class="moment-imgs n${Math.min(images.length, 9)}">${images.map(m =>
+      `<img src="/api/moments/media/${m.id}" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`).join('')}</div>` : ''}
+    ${audio ? `<audio class="moment-audio" controls preload="metadata" src="/api/moments/media/${audio.id}"></audio>` : ''}
+    <div class="moment-actions">
+      <button class="moment-like ${liked ? 'on' : ''}" data-like="${p.id}" aria-label="点赞" aria-pressed="${liked}">${liked ? '♥' : '♡'} ${(p.likes || []).length || ''}</button>
+      <span class="moment-like-names">${likeNames ? escapeHtml(likeNames) + ' 觉得很赞' : ''}</span>
+    </div>
+    <div class="moment-comments">
+      ${(p.comments || []).map(c => `<div class="moment-comment"><b>${escapeHtml(momentAuthor(c.author).name)}</b> ${escapeHtml(c.text)}
+        <button class="moment-comment-del" data-del-comment="${p.id}:${c.id}" aria-label="删除评论" title="删除评论">✕</button></div>`).join('')}
+      <div class="moment-comment-row">
+        <select class="mode-select moment-comment-author" aria-label="以谁身份评论">
+          ${MOMENT_AUTHORS.map(x => `<option value="${x.id}">${escapeHtml(x.name)}</option>`).join('')}
+        </select>
+        <input class="moment-comment-input" placeholder="写评论…" maxlength="500" aria-label="写评论">
+        <button class="btn btn-ghost moment-comment-send" data-comment="${p.id}">评论</button>
+      </div>
+    </div>
+  </article>`;
+}
+async function loadMoments() {
+  const q = momentsFilter ? `?author=${momentsFilter}` : '';
+  const { posts } = await api('/api/moments' + q);
+  momentsPosts = posts || [];
+  const list = $('moments-list');
+  if (list) list.innerHTML = momentsPosts.length
+    ? momentsPosts.map(momentCard).join('')
+    : '<div class="session-empty">还没有动态，发第一条吧 🌸</div>';
+  bindMomentCards();
+}
+function bindMomentCards() {
+  document.querySelectorAll('[data-like]').forEach(b => b.onclick = async () => {
+    try {
+      const { post } = await api(`/api/moments/${b.dataset.like}/like`,
+        { method: 'POST', body: JSON.stringify({ author: 'me' }) });
+      const i = momentsPosts.findIndex(p => p.id === post.id);
+      if (i >= 0) momentsPosts[i] = post;
+      $('moments-list').innerHTML = momentsPosts.map(momentCard).join('');
+      bindMomentCards();
+    } catch (e) { toast('点赞失败：' + e.message); }
+  });
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('删除这条动态？')) return;
+    try {
+      await api(`/api/moments/${b.dataset.del}`, { method: 'DELETE' });
+      toast('动态已删除'); loadMoments();
+    } catch (e) { toast('删除失败：' + e.message); }
+  });
+  document.querySelectorAll('[data-del-comment]').forEach(b => b.onclick = async () => {
+    const [pid, cid] = b.dataset.delComment.split(':');
+    try {
+      await api(`/api/moments/${pid}/comments/${cid}`, { method: 'DELETE' });
+      loadMoments();
+    } catch (e) { toast('删除评论失败：' + e.message); }
+  });
+  document.querySelectorAll('[data-comment]').forEach(b => b.onclick = async () => {
+    const card = b.closest('.moment-card');
+    const input = card.querySelector('.moment-comment-input');
+    const author = card.querySelector('.moment-comment-author').value;
+    const text = input.value.trim();
+    if (!text) { toast('先写点评论内容'); return; }
+    try {
+      await api(`/api/moments/${b.dataset.comment}/comments`,
+        { method: 'POST', body: JSON.stringify({ author, text }) });
+      loadMoments();
+    } catch (e) { toast('评论失败：' + e.message); }
+  });
+}
+async function openMoments() {
+  openModal(`<div class="moments">
+    <div class="moments-cover">
+      <div class="moments-petals" aria-hidden="true">${'🌸'.repeat(14)}</div>
+      <div class="moments-cover-title">樱璃小筑 · 朋友圈</div>
+      <div class="moments-cover-avs">${MOMENT_AUTHORS.map(a => momentAvatar(a, 'big')).join('')}</div>
+    </div>
+    <div class="moments-filters" role="tablist" aria-label="只看某位姐妹">
+      <button class="chip ${!momentsFilter ? 'on' : ''}" data-mfilter="">全部</button>
+      ${MOMENT_AUTHORS.map(a => `<button class="chip ${momentsFilter === a.id ? 'on' : ''}" data-mfilter="${a.id}">${escapeHtml(a.name)}</button>`).join('')}
+    </div>
+    <div class="moments-compose">
+      <div class="moments-compose-row">
+        <select id="moment-author" class="mode-select" aria-label="以谁身份发动态">
+          ${MOMENT_AUTHORS.map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('')}
+        </select>
+        <label class="btn btn-ghost moments-pick">🖼 图片/语音
+          <input type="file" id="moment-files" accept="image/*,audio/*" multiple hidden>
+        </label>
+        <span id="moment-file-names" class="meta"></span>
+      </div>
+      <textarea id="moment-text" rows="3" maxlength="2000" placeholder="分享这一刻…"></textarea>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+        <button class="btn btn-primary" id="moment-send">发动态</button>
+      </div>
+    </div>
+    <div id="moments-list" class="moments-list"><div class="session-empty">加载动态…</div></div>
+  </div>`);
+  document.querySelectorAll('[data-mfilter]').forEach(b => b.onclick = () => {
+    momentsFilter = b.dataset.mfilter;
+    document.querySelectorAll('[data-mfilter]').forEach(x =>
+      x.classList.toggle('on', x === b));
+    loadMoments().catch(e => toast('加载动态失败：' + e.message));
+  });
+  $('moment-files').onchange = e => {
+    const files = [...e.target.files].slice(0, 10);
+    $('moment-file-names').textContent = files.length
+      ? `已选 ${files.length} 个：${files.map(f => f.name).join('、').slice(0, 60)}` : '';
+  };
+  $('moment-send').onclick = async e => {
+    const author = $('moment-author').value;
+    const text = $('moment-text').value.trim();
+    const files = [...$('moment-files').files].slice(0, 10);
+    if (!text && !files.length) { toast('先写点内容或选图片'); return; }
+    e.currentTarget.disabled = true;
+    try {
+      const uploadIds = [];
+      for (const f of files) {
+        const r = await fetch(`/api/uploads?name=${encodeURIComponent(f.name)}&type=${encodeURIComponent(f.type || '')}`,
+          { method: 'POST', body: f });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+        uploadIds.push(d.id);
+      }
+      await api('/api/moments', { method: 'POST',
+        body: JSON.stringify({ author, text, uploadIds }) });
+      toast('动态发好啦 🌸');
+      $('moment-text').value = ''; $('moment-files').value = '';
+      $('moment-file-names').textContent = '';
+      momentsFilter = '';
+      document.querySelectorAll('[data-mfilter]').forEach(x =>
+        x.classList.toggle('on', !x.dataset.mfilter));
+      await loadMoments();
+    } catch (err) { toast('发动态失败：' + err.message); }
+    finally { const b = $('moment-send'); if (b) b.disabled = false; }
+  };
+  loadMoments().catch(e => {
+    const list = $('moments-list');
+    if (list) list.innerHTML = `<div class="session-empty">加载动态失败：${escapeHtml(e.message)}</div>`;
+  });
+}
+$('rail-moments').onclick = () => openMoments();
+if (new URLSearchParams(location.search).get('moments')) {
+  const openWhenReady = setInterval(() => {
+    if (appBooted) { clearInterval(openWhenReady); openMoments(); }
+  }, 500);
+  setTimeout(() => clearInterval(openWhenReady), 15000);
+}
 
 $('rail-broadcast').onclick = () => {
   openModal(`<h2>一键群发</h2><div class="sub">当前群聊模式：${GROUP_MODE_LABEL[groupMode]}（在群聊右上角切换）。</div><div class="bc-avatars">${SISTERS.map(s => avatarHtml(s)).join('')}</div>
@@ -3265,7 +3475,7 @@ async function openPinModal({ who, name, text, wrap, btn }) {
         pinnedFrom: { messageId, channel,
           sessionId: channel === 'group' ? null : (currentSession[channel] || null),
           speaker: who, speakerName: name, ts } }) });
-      if (btn) btn.textContent = '📌 已钉选';
+      if (btn) { btn.classList.add('on'); btn.setAttribute('aria-label', '已钉选'); }
       if (wrap) wrap.dataset.pinned = '1';
       closeModal();
       toast('钉好啦，在「共享 → 记忆同步」里看');

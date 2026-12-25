@@ -19,6 +19,7 @@ const groupModes = require('./lib/groupmodes');
 const { RouterGuard } = require('./lib/router-guard');
 const { TaskStore } = require('./lib/tasks');
 const { ExtrasStore } = require('./lib/extras');
+const { MomentsStore } = require('./lib/moments');
 const searchLib = require('./lib/search');
 let docPreview = null;
 try { docPreview = require('./lib/docpreview'); } catch {}
@@ -518,6 +519,11 @@ const shared = new SharedStore(DATA_DIR);
 const memoryStore = new MemoryStore(DATA_DIR);
 const taskStore = new TaskStore(DATA_DIR);
 const extras = new ExtrasStore(DATA_DIR);
+const moments = new MomentsStore(DATA_DIR);
+// Last good history payload per sister+session: served (marked
+// degraded) when upstream history fails, instead of a 502 toast.
+const lastGoodHistory = new Map();
+const HISTORY_DEADLINE_MS = Number(process.env.SISTERS_HISTORY_DEADLINE_MS || 14000);
 // 群聊路由防环：只约束姐妹触发的自动续聊，老公发言永不拦截。
 // 决策落 data/router-decisions.json（只存指纹）；冷却/hop 可用环境变量调。
 const routerGuard = new RouterGuard(DATA_DIR, {
@@ -1361,13 +1367,36 @@ const server = http.createServer(async (req, res) => {
         if (action === 'history' && req.method === 'GET') {
           const sid = url.searchParams.get('session_id') || null;
           const afterSeq = Number(url.searchParams.get('after_seq'));
-          let messages = await withConn(id, c => muse.fetchHistory(c, sid, 40), { retry: true });
+          // History refresh must never hard-fail the chat view: during
+          // a deploy restart the reverse proxy 502s, and an upstream
+          // Muse hiccup used to surface as 刷新历史失败 HTTP 502
+          // （老公 23:12). Degrade to the last good payload (or empty)
+          // with a retryable marker; the client keeps its cache and
+          // retries quietly. Auth expiry stays 409 so the UI can say
+          // 登录已过期 instead of silently showing stale history.
+          const cacheKey = id + ':' + (sid || '');
+          let messages, degraded = false;
+          try {
+            messages = await withDeadline(
+              withConn(id, c => muse.fetchHistory(c, sid, 40), { retry: true }),
+              HISTORY_DEADLINE_MS,
+              () => Object.assign(new Error('历史拉取超时'), { status: 504 }));
+            lastGoodHistory.set(cacheKey, messages);
+            if (lastGoodHistory.size > 60)
+              lastGoodHistory.delete(lastGoodHistory.keys().next().value);
+          } catch (e) {
+            if (e instanceof muse.NeedsAuth) throw e;
+            degraded = true;
+            messages = lastGoodHistory.get(cacheKey) || [];
+          }
           const seqs = messages.map(m => m.seq).filter(Number.isFinite);
           const cursor = seqs.length ? Math.max(...seqs) : null;
           // Incremental sync: only messages past the client's cursor.
           if (Number.isFinite(afterSeq) && seqs.length)
             messages = messages.filter(m => !Number.isFinite(m.seq) || m.seq > afterSeq);
-          return json(res, 200, { messages, cursor });
+          return json(res, 200, { messages, cursor,
+            ...(degraded ? { degraded: true, retryable: true,
+              error: '历史暂时拉不到，显示缓存并自动重试' } : {}) });
         }
         if (action === 'media' && req.method === 'GET') {
           const daemonPath = url.searchParams.get('path');
@@ -1924,6 +1953,96 @@ const server = http.createServer(async (req, res) => {
       }
       if (promptM && req.method === 'DELETE')
         return json(res, 200, { ok: extras.deletePrompt(promptM[1]) });
+      // ---- moments （朋友圈）: 老公+三姐妹图文动态/点赞/评论 ----
+      if (p === '/api/moments' && req.method === 'GET') {
+        return json(res, 200, { posts: moments.list({
+          author: url.searchParams.get('author') || null,
+          before: url.searchParams.get('before') || null,
+          limit: url.searchParams.get('limit') || 30 }) });
+      }
+      if (p === '/api/moments' && req.method === 'POST') {
+        const body = await readJson(req);
+        const uploadIds = (Array.isArray(body.uploadIds) ? body.uploadIds : []).slice(0, 10);
+        const media = [];
+        const copied = [];
+        try {
+          for (const uid of uploadIds) {
+            const u = uploads.get(uid);
+            if (!u || !fs.existsSync(u.file))
+              throw Object.assign(new Error('附件已过期，请重新选择图片'), { status: 409, code: 'ATTACHMENT_EXPIRED' });
+            const kind = mediaLib.classifyMediaKind(u.name, u.mime, u.name);
+            if (!['image', 'audio'].includes(kind))
+              throw Object.assign(new Error('朋友圈只支持图片和语音'), { status: 400 });
+            if (u.size > 30 * 1024 * 1024)
+              throw Object.assign(new Error('朋友圈图片/语音单个不超过 30MB'), { status: 413 });
+            const mediaId = crypto.randomUUID();
+            fs.mkdirSync(moments.mediaDir, { recursive: true });
+            const dest = path.join(moments.mediaDir, mediaId);
+            fs.copyFileSync(u.file, dest);
+            try { fs.chmodSync(dest, 0o600); } catch {}
+            copied.push(dest);
+            media.push({ id: mediaId, kind, mime: u.mime, name: u.name });
+          }
+          const { post, pruned } = moments.create(
+            { author: body.author, text: body.text, media });
+          for (const old of pruned)
+            for (const m of old.media)
+              fs.rmSync(path.join(moments.mediaDir, m.id), { force: true });
+          dropUploads(uploadIds.map(id => ({ ...uploads.get(id), id })).filter(u => u.file));
+          // New sister post -> 小筑 App 通知 (Web Push); own posts don't push.
+          if (post.author !== 'me') {
+            const sis = SISTERS.find(x => x.id === post.author);
+            const settings = notifySettings();
+            if (settings.webPush.enabled && settings.webPush.subscriptions > 0)
+              sendWebPushAll({ title: `${sis?.name || '姐姐'} 发了朋友圈`,
+                body: (post.text || '发了一张图片').slice(0, 80),
+                icon: `/avatars/${post.author}.jpg`, badge: '/icon-192.png',
+                tag: 'moment-' + post.id, url: '/?moments=1' }).catch(() => {});
+          }
+          return json(res, 200, { post });
+        } catch (e) {
+          for (const f of copied) fs.rmSync(f, { force: true });
+          throw e;
+        }
+      }
+      const momentMediaM = /^\/api\/moments\/media\/([0-9a-f-]{36})$/.exec(p);
+      if (momentMediaM && req.method === 'GET') {
+        const meta = moments.mediaMeta(momentMediaM[1]);
+        const file = path.join(moments.mediaDir, momentMediaM[1]);
+        if (!meta || !fs.existsSync(file)) return json(res, 404, { error: '图片不存在' });
+        const bytes = fs.readFileSync(file);
+        res.writeHead(200, { 'content-type': meta.mime || 'application/octet-stream',
+          'content-length': bytes.length, 'cache-control': 'private, max-age=86400',
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "sandbox; default-src 'none'",
+          'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(meta.name || 'file')}` });
+        return res.end(bytes);
+      }
+      const momentLikeM = /^\/api\/moments\/([0-9a-f-]{36})\/like$/.exec(p);
+      if (momentLikeM && req.method === 'POST') {
+        const body = await readJson(req).catch(() => ({}));
+        const post = moments.toggleLike(momentLikeM[1], body.author || 'me');
+        return post ? json(res, 200, { post }) : json(res, 404, { error: '动态不存在' });
+      }
+      const momentCommentM = /^\/api\/moments\/([0-9a-f-]{36})\/comments$/.exec(p);
+      if (momentCommentM && req.method === 'POST') {
+        const body = await readJson(req);
+        const r = moments.addComment(momentCommentM[1], body);
+        return r ? json(res, 200, r) : json(res, 404, { error: '动态不存在' });
+      }
+      const momentCommentDelM = /^\/api\/moments\/([0-9a-f-]{36})\/comments\/([0-9a-f-]{36})$/.exec(p);
+      if (momentCommentDelM && req.method === 'DELETE') {
+        const post = moments.deleteComment(momentCommentDelM[1], momentCommentDelM[2]);
+        return post ? json(res, 200, { post }) : json(res, 404, { error: '评论不存在' });
+      }
+      const momentM = /^\/api\/moments\/([0-9a-f-]{36})$/.exec(p);
+      if (momentM && req.method === 'DELETE') {
+        const post = moments.deletePost(momentM[1]);
+        if (!post) return json(res, 404, { error: '动态不存在' });
+        for (const m of post.media)
+          fs.rmSync(path.join(moments.mediaDir, m.id), { force: true });
+        return json(res, 200, { ok: true });
+      }
       if (p === '/api/favorites' && req.method === 'GET')
         return json(res, 200, { favorites: extras.listFavorites() });
       if (p === '/api/favorites' && req.method === 'POST')

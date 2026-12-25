@@ -402,7 +402,7 @@
   // Dedupe by client_msg_id/message id anywhere, and collapse an exact
   // consecutive repeat (optimistic bubble + synced copy of the same send).
   // Non-consecutive identical texts are kept (user may legitimately repeat).
-  function dedupeMessages(list) {
+  function dedupePass(list) {
     const out = [];
     for (const raw of list || []) {
       if (!raw) continue;
@@ -433,6 +433,81 @@
     const kept = out.filter((m, i) => !m.pendingReply ||
       !out.slice(i + 1).some(x => pendingSupersededBy(m, x, maxSeqOf(out.slice(0, i)))));
     return sortMessages(kept); // heal lists persisted in wrong order
+  }
+  // One reply, many history segments: upstream stores a message_break
+  // reply as separate chat_events (text segment / shown image / text
+  // segment), so 私聊一条回复发成三条气泡 on history reload while the
+  // live accumulator had shown ONE bubble （老公 23:14 小凛截图）.
+  // Consecutive assistant segments with no user message between, no
+  // group stage, no turn conflict and close timestamps are one turn:
+  // merge text in order + media into a single bubble. Group stage
+  // bubbles (plan/work/review/summary) and far-apart proactive
+  // messages (>20min, heartbeat is >=90min) never merge.
+  const SEGMENT_WINDOW_MS = 20 * 60e3;
+  function canCoalesce(a, b) {
+    if (!a || !b || !isAssistant(a) || !isAssistant(b) || !sameSpeaker(a, b)) return false;
+    if (a.pendingReply || b.pendingReply) return false;
+    if (a.stage || b.stage) return false;
+    if (a.turnId && b.turnId && a.turnId !== b.turnId) return false;
+    if (a.clientMsgId && b.clientMsgId && a.clientMsgId !== b.clientMsgId) return false;
+    // Verbatim repeat with its own identity is a legit second bubble
+    // (or a replay dedupePass already folded) — never a segment.
+    const ta = identityText(a.text), tb = identityText(b.text);
+    if (ta && ta === tb) return false;
+    if (ta.length > 10000 || tb.length > 10000) return false; // huge bubbles are whole replies, not segments
+    if (a.ts && b.ts) return Math.abs(a.ts - b.ts) <= SEGMENT_WINDOW_MS;
+    // No timestamps: only a media-only shown-item segment joins its
+    // neighbouring text bubble; two text bubbles stay separate.
+    return !identityText(a.text) || !identityText(b.text);
+  }
+  function coalesceAssistantSegments(list) {
+    // Group consecutive candidate segments, then merge a group only
+    // when it really is one turn split apart: a media segment inside
+    // (text/image/text) or a seconds-level burst (message_break).
+    // Two complete replies a minute apart stay two bubbles.
+    const groups = [];
+    for (const raw of list || []) {
+      const m = { ...raw, media: dedupeMedia(raw.media || []) };
+      const prevGroup = groups[groups.length - 1];
+      const prev = prevGroup && prevGroup[prevGroup.length - 1];
+      if (prev && canCoalesce(prev, m)) prevGroup.push(m);
+      else groups.push([m]);
+    }
+    const out = [];
+    for (const group of groups) {
+      const burst = group.every((m, i) => i === 0 ||
+        (m.ts && group[i - 1].ts && Math.abs(m.ts - group[i - 1].ts) <= 15000));
+      const hasMedia = group.some(m => (m.media || []).length);
+      if (group.length < 2 || (!hasMedia && !burst)) {
+        for (const m of group) { if (!m.media.length) delete m.media; out.push(m); }
+        continue;
+      }
+      let acc = group[0];
+      for (const m of group.slice(1)) {
+        const pa = identityText(acc.text), pb = identityText(m.text);
+        const text = !pb || pa.includes(pb) ? acc.text
+          : !pa || pb.includes(pa) ? m.text
+          : acc.text.replace(/\s+$/, '') + '\n\n' + m.text.replace(/^\s+/, '');
+        acc = { ...acc, text,
+          media: dedupeMedia([...(acc.media || []), ...(m.media || [])]),
+          id: m.id || acc.id,
+          seq: Number.isFinite(acc.seq) && Number.isFinite(m.seq)
+            ? Math.max(acc.seq, m.seq) : (Number.isFinite(m.seq) ? m.seq : acc.seq),
+          ts: acc.ts && m.ts ? Math.min(acc.ts, m.ts) : (acc.ts || m.ts),
+          turnId: acc.turnId || m.turnId,
+          clientMsgId: acc.clientMsgId || m.clientMsgId,
+          who: acc.who || m.who,
+          options: m.options?.length ? m.options : acc.options };
+      }
+      if (!acc.media.length) delete acc.media;
+      out.push(acc);
+    }
+    return out;
+  }
+  function dedupeMessages(list) {
+    // Segments coalesce first, then a second pass folds the merged
+    // bubble with the live full-text copy (fingerprint/text identity).
+    return dedupePass(coalesceAssistantSegments(dedupePass(list)));
   }
   // Group bubbles only ever got live SSE media; an image that exists
   // solely as a history entry (shown-item after the text bubble) never
@@ -680,6 +755,6 @@
     };
   }
 
-  return { createCache, cleanMessages, dedupeMessages, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, isPrefixCopy, contentFingerprint, isReplayCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
+  return { createCache, cleanMessages, dedupeMessages, coalesceAssistantSegments, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, isPrefixCopy, contentFingerprint, isReplayCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
     MAX_BYTES, MAX_HISTORIES, MAX_MESSAGES };
 });

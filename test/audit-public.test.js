@@ -66,7 +66,9 @@ assert(!app.includes('slice(0, 1200)'), 'TTS must not truncate at 1200');
 has(app, 'function ttsChunks', 'TTS chunking');
 has(app, 'speak(finalText, { queue: true })', 'group TTS queued in order');
 has(app, 'function stopSpeak()', 'TTS stop');
-has(app, '已停止朗读', 'manual TTS stop提示');
+// 老公 2026-12-25: per-message 朗读 action removed (icon-only actions);
+// auto-read toggle (rail-tts) remains.
+assert.ok(!app.includes('act-tts'), 'per-message TTS action removed');
 has(app, 'updateSendState(); updateMentionHint();\n    closeModal()',
   'prompt use refreshes send state');
 has(app, "api('/api/notify')", 'settings refresh on open');
