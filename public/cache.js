@@ -123,6 +123,9 @@
     if (Number.isFinite(m.seq)) out.seq = m.seq;
     if (m.who) out.who = m.who;
     if (m.ts) out.ts = m.ts;
+    if (Array.isArray(m.options) && m.options.length)
+      out.options = m.options.filter(x => typeof x === 'string' && x.trim())
+        .map(x => x.trim().slice(0, 80)).slice(0, 6);
     if (media) out.media = media;
     return out;
   }
@@ -161,12 +164,42 @@
     if (a.stage && b.stage && a.stage !== b.stage) return true;
     return false;
   }
+  // Content fingerprint unique key (muse-hub's (trigger, agent) unique
+  // constraint, adapted): a long assistant reply replayed by history
+  // sync / send reconcile often carries a DIFFERENT id/seq, so id-based
+  // dedupe (strongContradiction) deliberately let it through and 老公
+  // saw the same long bubble twice with his question in between.
+  // Verbatim long assistant text within a short window is a replay,
+  // not a new reply. Short texts （好的/收到） and user messages never
+  // fingerprint, so legit repeats survive.
+  const REPLAY_MIN_LEN = 80;
+  const REPLAY_WINDOW_MS = 30 * 60e3;
+  function contentFingerprint(m) {
+    if (!m || !isAssistant(m)) return null;
+    const t = identityText(m.text);
+    if (t.length < REPLAY_MIN_LEN) return null;
+    return 'f:' + speakerOf(m) + ':' + t.length + ':' + hashStr(t);
+  }
+  const REPEAT_REQUEST = /再发|重发|重复|再说一遍|再来一遍|复制一遍|原样再/;
+  // Is b a replay copy of a (same fingerprint, close in time), given
+  // the messages between them? A user explicitly asking for a repeat
+  // in between makes the second copy legitimate.
+  function isReplayCopy(a, b, between) {
+    if (!a || !b || !sameSpeaker(a, b)) return false;
+    const fa = contentFingerprint(a), fb = contentFingerprint(b);
+    if (!fa || fa !== fb) return false;
+    if ((between || []).some(x => (x.role === 'user' || x.who === 'me') &&
+        REPEAT_REQUEST.test(x.text || ''))) return false;
+    if (a.ts && b.ts) return Math.abs(a.ts - b.ts) <= REPLAY_WINDOW_MS;
+    return identityText(a.text).length >= 160; // no ts: only very long
+  }
   function identityKeys(m) {
     if (!m) return [];
     const keys = [];
     const k = messageKey(m); if (k) keys.push(k);
     if (m.id) keys.push('i:' + m.id);
     if (Number.isFinite(m.seq)) keys.push('s:' + m.seq); // cursor is per-session
+    const fp = contentFingerprint(m); if (fp) keys.push(fp);
     for (const mk of (m.media || []).flatMap(mediaKeys))
       keys.push('m:' + mk); // history copies may lack `who`
     return [...new Set(keys)];
@@ -230,6 +263,7 @@
       id: prev.id || m.id,
       seq: Number.isFinite(prev.seq) ? prev.seq : m.seq,
       media: dedupeMedia([...(prev.media || []), ...(m.media || [])]),
+      options: (m.options?.length ? m.options : prev.options),
       ts: prev.ts && m.ts ? Math.min(prev.ts, m.ts) : (prev.ts || m.ts) };
     if (prev.pendingReply && m.pendingReply) out.pendingReply = true;
     else delete out.pendingReply; // real copy arrived: placeholder resolved
@@ -267,7 +301,11 @@
       if (idx < 0 && m.text) {
         for (let i = out.length - 1; i >= 0; i--) {
           const x = out[i];
-          if (!sameSpeaker(x, m) || !x.text || strongContradiction(x, m)) continue;
+          if (!sameSpeaker(x, m) || !x.text) continue;
+          // Replay copy with a fresh id/seq folds despite the id
+          // contradiction — checked before the strong-id guard.
+          if (isReplayCopy(x, m, out.slice(i + 1))) { idx = i; break; }
+          if (strongContradiction(x, m)) continue;
           if (isTextCopy(x, m)) { idx = i; break; }
           if (x.text === m.text && (x.clientMsgId || x.turnId || !messageKey(x)) &&
               !(x.ts && m.ts && Math.abs(x.ts - m.ts) > 2 * 3600e3)) { idx = i; break; }
@@ -322,7 +360,18 @@
       if (!raw) continue;
       const m = { ...raw, media: dedupeMedia(raw.media || []) };
       if (!m.media.length) delete m.media;
+      // Empty assistant bubble echoing 老公's own attachment (shown-item
+      // misattributed to the sister): never render/store it. A real
+      // media-only reply carries media he didn't just send.
+      if (isAssistant(m) && !m.pendingReply && !identityText(m.text)) {
+        const keys = (m.media || []).flatMap(mediaKeys);
+        if (!keys.length) continue;
+        const userKeys = new Set(out.filter(x => x.role === 'user' || x.who === 'me')
+          .flatMap(x => (x.media || []).flatMap(mediaKeys)));
+        if (keys.every(k => userKeys.has(k))) continue;
+      }
       let idx = out.findIndex(x => sameMessage(x, m));
+      if (idx < 0) idx = out.findIndex((x, i) => isReplayCopy(x, m, out.slice(i + 1)));
       if (idx < 0) idx = out.findIndex(x => isTextCopy(x, m));
       if (idx >= 0) { out[idx] = mergeTwo(out[idx], m); continue; }
       const prev = out[out.length - 1];
@@ -515,6 +564,6 @@
     };
   }
 
-  return { createCache, cleanMessages, dedupeMessages, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
+  return { createCache, cleanMessages, dedupeMessages, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, contentFingerprint, isReplayCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
     MAX_BYTES, MAX_HISTORIES, MAX_MESSAGES };
 });

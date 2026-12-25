@@ -40,4 +40,28 @@ assert.deepStrictEqual(extractWidgetOptions({ payload: { text: 'hi' } }), []);
 assert.deepStrictEqual(
   extractWidgetOptions({ payload: { decision_options: ['allow_once'] } }), []);
 
+// 原生聊天同步进来的 hatch_widget token：正文里列了选项时派生可点
+// 按钮，不再只剩占位 chip（老公截图：墨璃单聊看不到选项）
+{
+  const { deriveWidgetOptions } = require('../public/markdown');
+  const native = '老公选一个嘛：\n- 继续帮我按肩颈\n- 陪我一起泡进浴缸\n\n[[hatch_widget:widget-abc]]';
+  assert.deepStrictEqual(deriveWidgetOptions(native),
+    ['继续帮我按肩颈', '陪我一起泡进浴缸']);
+  const html2 = renderMarkdown(native);
+  assert.strictEqual((html2.match(/option-btn/g) || []).length, 2, html2);
+  assert(!html2.includes('旧版文案未同步'), html2);
+  const quoted = '要「现在验收」还是「等姐姐部署」？[[hatch_widget:widget-x]]';
+  assert.deepStrictEqual(deriveWidgetOptions(quoted), ['现在验收', '等姐姐部署']);
+  assert.deepStrictEqual(deriveWidgetOptions('没有 token 的普通列表\n- 甲\n- 乙'), [],
+    'no token -> no derived card');
+  // 结构化 presentation 深层嵌套也能提取；审批选项不误报
+  assert.deepStrictEqual(
+    extractWidgetOptions({ payload: { presentation: { cards: [{ buttons:
+      [{ label: '甲' }, { label: '乙' }] }] } } }), ['甲', '乙']);
+  // options 随缓存持久化，刷新后仍可点
+  const cache = require('../public/cache');
+  const kept = cache.cleanMessages([{ role: 'assistant', text: '选', options: ['甲', '乙'] }]);
+  assert.deepStrictEqual(kept[0].options, ['甲', '乙']);
+}
+
 console.log('options.test.js ok');

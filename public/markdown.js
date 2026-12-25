@@ -46,6 +46,32 @@
     const { blocks } = extractOptionBlocks(src);
     return blocks[0] || [];
   }
+  // Native-widget fallback: a hatch_widget token synced from Muse
+  // 原生聊天 carries no labels, but sisters almost always spell the
+  // choices out in the prose (list lines or 「…」/“…” quotes). Derive
+  // clickable labels from that prose so 老公 can still tap in 小筑
+  // instead of staring at a placeholder chip.
+  function deriveWidgetOptions(src) {
+    const s = String(src || '');
+    if (!/\[\[\s*(?:hatch_[a-z0-9_]+|widget)\s*:/i.test(s)) return [];
+    const block = extractOptions(s);
+    if (block.length) return block;
+    const lines = s.replace(/\r\n/g, '\n').split('\n');
+    let best = [], run = [];
+    for (const line of lines) {
+      const m = /^\s*(?:[-*•]|\d+[.)、])\s*(.+?)\s*$/.exec(line);
+      const label = m ? m[1].replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/^「|」$/g, '').trim() : '';
+      if (label && label.length <= 60) run.push(label);
+      else { if (run.length > best.length) best = run; run = []; }
+    }
+    if (run.length > best.length) best = run;
+    if (best.length >= 2) return [...new Set(best)].slice(0, 6);
+    const quoted = [...s.matchAll(/[「“]([^」”]{2,40})[」”]/g)]
+      .map(m => m[1].trim()).filter(Boolean);
+    const uniq = [...new Set(quoted)];
+    return uniq.length >= 2 ? uniq.slice(0, 6) : [];
+  }
   function renderOptionCard(labels) {
     const btns = (labels || []).map(l =>
       `<button type="button" class="option-btn" data-option="${escapeHtml(l)}">${escapeHtml(l)}</button>`).join('');
@@ -177,7 +203,9 @@
       out.push(`<p>${buf.map(l => inline(escapeHtml(l))).join('<br>')}</p>`);
     }
     closeList();
-    let html = out.join('\n').split(CHIP_SENTINEL).join(WIDGET_CHIP);
+    const derived = blocks.length ? [] : deriveWidgetOptions(src);
+    let html = out.join('\n').split(CHIP_SENTINEL)
+      .join(derived.length ? renderOptionCard(derived) : WIDGET_CHIP);
     blocks.forEach((labels, n) => {
       const card = renderOptionCard(labels);
       html = html.split(`<p>\uE001${n}\uE002</p>`).join(card)
@@ -193,5 +221,5 @@
       .replace(/[#>*`~_-]{1,3}/g, ' ')
       .replace(/\s+/g, ' ').trim();
   }
-  return { escapeHtml, renderMarkdown, stripMarkdown, safeUrl, sanitizeInternalMarkers, stripHiddenContext, WIDGET_PLACEHOLDER, extractOptions, renderOptionCard };
+  return { escapeHtml, renderMarkdown, stripMarkdown, safeUrl, sanitizeInternalMarkers, stripHiddenContext, WIDGET_PLACEHOLDER, extractOptions, deriveWidgetOptions, renderOptionCard };
 });

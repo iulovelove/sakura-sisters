@@ -1179,7 +1179,8 @@ async function send(opts = {}) {
           if (timeout || incomplete) addRetryButton(b, d.id, d.stage || '', turnId);
           if (!d.error) {
             lastGroupReplies[d.id] = finalText;
-            chatCache.appendGroup([{ who: d.id, text: finalText, ts: Date.now(), media: groupMedia[d.id + ':' + (d.stage || '')], turnId, stage: d.stage || '' }]);
+            appendOptionCard(b, d.options);
+            chatCache.appendGroup([{ who: d.id, text: finalText, ts: Date.now(), media: groupMedia[d.id + ':' + (d.stage || '')], options: d.options, turnId, stage: d.stage || '' }]);
             if (ttsOn) speak(finalText);
           }
           if (stillHere()) scheduleFollow();
@@ -1191,15 +1192,16 @@ async function send(opts = {}) {
     } else {
       const bubble = addMsg(view, '', { turnId: clientMsgId });
       if (stillHere()) setTyping(bubble);
-      let replyText = null, timedOut = false; const replyMedia = [];
+      let replyText = null, timedOut = false, replyOptions = []; const replyMedia = [];
       await sse(`/api/accounts/${view}/chat`, { sessionId: currentSession[view] || null, text, attachmentIds: attIds, clientMsgId, ...sharedPayload }, {
         status: () => {},
         delta: () => {}, // buffered server-side; full reply renders once on done
         media: d => { pushMediaUnique(replyMedia, d.media); },
         approval: d => showApprovalCard(sentView, d.approval),
-        done: d => { replyText = d.text; bubble.classList.remove('thinking', 'typing');
+        done: d => { replyText = d.text; replyOptions = d.options || []; bubble.classList.remove('thinking', 'typing');
           setBubble(bubble, d.text + (d.incomplete ? '\n\n（这条可能还没说完，稍后刷新历史可看完整版）' : ''));
           if (stillHere()) for (const mItem of replyMedia) appendMedia(bubble, mItem, sentView);
+          appendOptionCard(bubble, replyOptions);
           mergeSentSkillKeys({ [sentView]: d.sentSkillKeys }); if (ttsOn) speak(d.text); if (stillHere()) scheduleFollow(); },
         error: d => {
           if (d.code === 'REPLY_TIMEOUT') {
@@ -1220,7 +1222,7 @@ async function send(opts = {}) {
       if (replyText != null && sentSession)
         chatCache.appendHistory(sentView, sentSession, [
           { role: 'user', text, ts: Date.now(), clientMsgId },
-          { role: 'assistant', who: sentView, text: replyText, ts: Date.now(), media: replyMedia, turnId: clientMsgId },
+          { role: 'assistant', who: sentView, text: replyText, ts: Date.now(), media: replyMedia, options: replyOptions, turnId: clientMsgId },
         ]);
       else if (timedOut && sentSession) {
         // Persist the placeholder so reopening still shows 等待中, and

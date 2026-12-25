@@ -1003,7 +1003,7 @@ const server = http.createServer(async (req, res) => {
           routerGuard.humanSpoke(); // 真人发言：取消排队中的群聊自动续聊
           const { send, finish } = recordingSend(claim.record, sse0.send);
           const stop = () => { finish(); sse0.stop(); };
-          let incomplete = false;
+          let incomplete = false, replyOptions = [];
           try {
             const reply = await sendChatQueued(id, body.sessionId || null, ctx.prefix + text.trim(), {
               attachments: atts, timeoutMs: 240000,
@@ -1011,11 +1011,11 @@ const server = http.createServer(async (req, res) => {
               onDelta: t => send('delta', { text: t }),
               onMedia: mItem => send('media', { media: mItem }),
               onApproval: a => send('approval', { approval: a }),
-              onMeta: m => { incomplete = !!m.incomplete; },
+              onMeta: m => { incomplete = !!m.incomplete; if (m.options?.length) replyOptions = m.options; },
             });
             recordOwnReply(reply);
             extras.recordUsage(id, reply.length);
-            send('done', { text: reply, incomplete, clientMsgId: body.clientMsgId || null,
+            send('done', { text: reply, incomplete, options: replyOptions, clientMsgId: body.clientMsgId || null,
               sentSkillKeys: ctx.newlySent });
           } catch (e) { send('error', { error: e.message, code: e.code }); }
           finally { dropUploads(atts); stop(); }
@@ -1094,7 +1094,7 @@ const server = http.createServer(async (req, res) => {
               { sessionId: body.sessionIds?.[sis.id] || null, prompt: ctx.prefix + promptText, stage };
             saveRounds();
           }
-          let incomplete = false;
+          let incomplete = false, replyOptions = [];
           // 自动续聊排队期间可被老公新发言取消；真正派发后注销，不再取消。
           const ac = guard.trigger === 'auto' ? new AbortController() : null;
           const unregister = ac ? routerGuard.registerPending(decision.key, ac) : null;
@@ -1107,12 +1107,12 @@ const server = http.createServer(async (req, res) => {
               onDelta: t => send('delta', { id: sis.id, stage, text: t, turnId }),
               onMedia: mItem => send('media', { id: sis.id, stage, media: mItem, turnId }),
               onApproval: a => send('approval', { id: sis.id, approval: a }),
-              onMeta: m => { incomplete = !!m.incomplete; },
+              onMeta: m => { incomplete = !!m.incomplete; if (m.options?.length) replyOptions = m.options; },
             });
             send('status', { id: sis.id, stage, state: incomplete ? 'incomplete' : 'replied', turnId });
             recordOwnReply(reply);
             extras.recordUsage(sis.id, reply.length);
-            send('result', { id: sis.id, stage, text: reply, incomplete, turnId });
+            send('result', { id: sis.id, stage, text: reply, incomplete, options: replyOptions, turnId });
             return sanitizeInternalMarkers(reply);
           } catch (e) {
             if (e.code === 'ABORTED' && !e.sent) { // 排队中被老公新发言取消，未送达
