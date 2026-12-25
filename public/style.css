@@ -1471,3 +1471,25 @@ body[data-uiskin="b"] .profile-page,body[data-uiskin="b"] .modal:has(.profile-pa
 body[data-uiskin="b"] .profile-topbar,body[data-uiskin="b"] .profile-page .profile-head,
 body[data-uiskin="b"] .profile-moments-row,body[data-uiskin="b"] .profile-poke-row,
 body[data-uiskin="b"] .profile-msg-row{background:rgba(255,255,255,.62)}
+
+/* 节日强调色叠在三皮肤之上 */
+body[data-uiskin][data-skin="sakura"]{--accent:#ec4899;--accent-soft:rgba(236,72,153,.12);
+  --grad:linear-gradient(135deg,#f472b6,#ec4899 60%,#db2777)}
+body[data-uiskin][data-skin="spring"]{--accent:#dc2626;--accent-soft:rgba(220,38,38,.12);
+  --grad:linear-gradient(135deg,#ef4444,#dc2626 60%,#b45309)}
+body[data-uiskin][data-skin="christmas"]{--accent:#059669;--accent-soft:rgba(5,150,105,.14);
+  --grad:linear-gradient(135deg,#10b981,#059669 60%,#dc2626)}
+body[data-uiskin][data-skin="midautumn"]{--accent:#b45309;--accent-soft:rgba(180,83,9,.14);
+  --grad:linear-gradient(135deg,#f59e0b,#b45309 60%,#78350f)}
+body[data-uiskin][data-skin="valentine"],body[data-uiskin][data-skin="love520"]{--accent:#e11d48;
+  --accent-soft:rgba(225,29,72,.12);--grad:linear-gradient(135deg,#fb7185,#e11d48 60%,#9f1239)}
+body[data-uiskin][data-skin="halloween"]{--accent:#ea580c;--accent-soft:rgba(234,88,12,.14);
+  --grad:linear-gradient(135deg,#f97316,#7c3aed 70%)}
+body[data-uiskin][data-skin="newyear"]{--accent:#ca8a04;--accent-soft:rgba(202,138,4,.14);
+  --grad:linear-gradient(135deg,#eab308,#ca8a04 60%,#a16207)}
+
+body[data-uiskin="c"] .wx-moments{background:#101014;color:#f2f2f5}
+body[data-uiskin="c"] .wx-social,body[data-uiskin="c"] .wx-comment-bar{background:#1c1c22}
+body[data-uiskin="c"] .splash{background:#101014;color:#f2f2f5}
+body[data-uiskin="a"] .wx-moments{background:#fff;color:#111}
+body[data-uiskin="b"] .wx-moments{background:rgba(255,255,255,.55);color:#33222e}

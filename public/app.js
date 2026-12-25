@@ -2272,6 +2272,7 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
   });
   // 版本比对兜底：旧 SW 若没被浏览器发现更新，前端自己拉 sw.js
   // （no-store）比对 BUILD，不一致就清缓存强制刷新，绝不吃旧壳。
+  if (safeSession.get('sakura-updated-to') && safeSession.get('sakura-updated-to') !== APP_BUILD) safeSession.remove('sakura-updated-to');
   let versionChecking = false;
   const checkForNewBuild = async reg => {
     if (versionChecking || swReloading) return;
@@ -4150,15 +4151,15 @@ function openSkinPicker() {
     </div>
     <div class="modal-actions"><button class="btn btn-ghost" id="skin-close">关闭</button></div>`);
   $('skin-close').onclick = () => closeModal();
-  document.querySelectorAll('[data-uiskin]').forEach(b => b.onclick = () => {
+  document.querySelectorAll('button[data-uiskin]').forEach(b => b.onclick = () => {
     wxData.uiSkin = b.dataset.uiskin; wxSave(); applySkin();
-    document.querySelectorAll('[data-uiskin]').forEach(x =>
+    document.querySelectorAll('button[data-uiskin]').forEach(x =>
       x.classList.toggle('on', x === b));
     toast('皮肤换好啦 🎨');
   });
-  document.querySelectorAll('[data-skin]').forEach(b => b.onclick = () => {
+  document.querySelectorAll('button[data-skin]').forEach(b => b.onclick = () => {
     wxData.skin = b.dataset.skin; wxSave(); applySkin();
-    document.querySelectorAll('[data-skin]').forEach(x =>
+    document.querySelectorAll('button[data-skin]').forEach(x =>
       x.classList.toggle('on', x === b));
     toast('皮肤换好啦 🎨');
   });
