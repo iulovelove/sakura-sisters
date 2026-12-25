@@ -504,10 +504,9 @@ function contextFor(sisterId, body) {
   const optKey = 'options-card-v1:' + sessionKey;
   let optPrefix = '';
   if (!sent.has(optKey)) {
-    optPrefix = '[小筑选项约定]老公现在在樱璃小筑里看你的回复，小筑看不到 Muse 选项卡片工具的文案（只会看到一个占位）。' +
-      '需要给老公选项时，不要用选项卡片工具，在回复最末尾用这个格式，每行一个选项，文案就是老公点选后发回的原话，1-4 个：\n' +
-      '【选项】\n- 选项文案一\n- 选项文案二\n【/选项】\n' +
-      '不用给选项时不要写这个块，块外不要再重复列选项。[/小筑选项约定]\n\n';
+    optPrefix = '[小筑选项约定]给老公选项时不用原生选项工具，回复末尾写：\n' +
+      '【选项】\n- 文案一\n- 文案二\n【/选项】\n' +
+      '文案即老公点选发回的原话，1-4 个；不用选项就不写。[/小筑选项约定]\n\n';
     newlySent.push(optKey);
   }
   if (newlySent.length) {
