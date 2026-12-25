@@ -106,15 +106,16 @@ try {
     </button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="rail-moments" title="朋友圈"><span class="rail-icon">❀</span><span class="rail-label">朋友圈</span></button>
-    <button class="rail-btn" id="rail-search" title="全文搜索"><span class="rail-icon">⌕</span><span class="rail-label">搜索</span></button>
-    <button class="rail-btn" id="rail-status" title="姐妹状态与用量"><span class="rail-icon">❀</span><span class="rail-label">状态</span></button>
-    <button class="rail-btn" id="rail-favorites" title="收藏消息"><span class="rail-icon">☆</span><span class="rail-label">收藏</span></button>
-    <button class="rail-btn" id="rail-scheduled" title="定时消息"><span class="rail-icon">⏰</span><span class="rail-label">定时</span></button>
-    <button class="rail-btn" id="rail-broadcast" title="一键群发"><span class="rail-icon">✦</span><span class="rail-label">群发</span></button>
-    <button class="rail-btn" id="rail-shared" title="共享知识库与技能"><span class="rail-icon">❦</span><span class="rail-label">共享</span></button>
-    <button class="rail-btn" id="rail-tts" title="语音朗读回复"><span class="rail-icon">♪</span><span class="rail-label">朗读</span></button>
-    <button class="rail-btn" id="rail-theme" title="深浅切换"><span class="rail-icon">◐</span><span class="rail-label">主题</span></button>
-    <button class="rail-btn" id="rail-settings" title="设置"><span class="rail-icon">⚙</span><span class="rail-label">设置</span></button>
+    <button class="rail-btn" id="rail-more" title="更多功能" aria-haspopup="true" aria-expanded="false"><span class="rail-icon">···</span><span class="rail-label">更多</span></button>
+    <button class="rail-btn rail-hidden" id="rail-search" aria-hidden="true" tabindex="-1" title="全文搜索"><span class="rail-icon">⌕</span><span class="rail-label">搜索</span></button>
+    <button class="rail-btn rail-hidden" id="rail-status" aria-hidden="true" tabindex="-1" title="姐妹状态与用量"><span class="rail-icon">❀</span><span class="rail-label">状态</span></button>
+    <button class="rail-btn rail-hidden" id="rail-favorites" aria-hidden="true" tabindex="-1" title="收藏消息"><span class="rail-icon">☆</span><span class="rail-label">收藏</span></button>
+    <button class="rail-btn rail-hidden" id="rail-scheduled" aria-hidden="true" tabindex="-1" title="定时消息"><span class="rail-icon">⏰</span><span class="rail-label">定时</span></button>
+    <button class="rail-btn rail-hidden" id="rail-broadcast" aria-hidden="true" tabindex="-1" title="一键群发"><span class="rail-icon">✦</span><span class="rail-label">群发</span></button>
+    <button class="rail-btn rail-hidden" id="rail-shared" aria-hidden="true" tabindex="-1" title="共享知识库与技能"><span class="rail-icon">❦</span><span class="rail-label">共享</span></button>
+    <button class="rail-btn rail-hidden" id="rail-tts" aria-hidden="true" tabindex="-1" title="语音朗读回复"><span class="rail-icon">♪</span><span class="rail-label">朗读</span></button>
+    <button class="rail-btn rail-hidden" id="rail-theme" aria-hidden="true" tabindex="-1" title="深浅切换"><span class="rail-icon">◐</span><span class="rail-label">主题</span></button>
+    <button class="rail-btn rail-hidden" id="rail-settings" aria-hidden="true" tabindex="-1" title="设置"><span class="rail-icon">⚙</span><span class="rail-label">设置</span></button>
   </nav>
 
   <aside class="sidebar glass">
@@ -208,14 +209,17 @@ try {
   </button>
 </nav>
 <div id="more-sheet" class="more-sheet glass" role="menu" aria-label="更多功能">
+  <div class="more-group">常用</div>
   <button class="more-item" data-more="rail-moments"><span class="more-icon">❀</span>朋友圈</button>
   <button class="more-item" data-more="rail-search"><span class="more-icon">⌕</span>全文搜索</button>
-  <button class="more-item" data-more="rail-status"><span class="more-icon">❀</span>姐妹状态与用量</button>
   <button class="more-item" id="more-favorites"><span class="more-icon">☆</span>收藏消息</button>
   <button class="more-item" id="more-scheduled"><span class="more-icon">⏰</span>定时消息</button>
-  <button class="more-item" id="more-prompts"><span class="more-icon">⚡</span>快捷指令库</button>
   <button class="more-item" data-more="rail-broadcast"><span class="more-icon">✦</span>一键群发</button>
+  <button class="more-item" id="more-prompts"><span class="more-icon">⚡</span>快捷指令库</button>
+  <div class="more-group">小筑</div>
+  <button class="more-item" data-more="rail-status"><span class="more-icon">❀</span>姐妹状态与用量</button>
   <button class="more-item" data-more="rail-shared"><span class="more-icon">❦</span>共享知识库与技能</button>
+  <div class="more-group">偏好</div>
   <button class="more-item" data-more="rail-tts"><span class="more-icon">♪</span><span id="more-tts-label">语音朗读回复</span></button>
   <button class="more-item" data-more="rail-theme"><span class="more-icon">◐</span>深浅主题切换</button>
   <button class="more-item" data-more="rail-settings"><span class="more-icon">⚙</span>设置</button>

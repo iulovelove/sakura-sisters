@@ -1,5 +1,6 @@
 FROM node:22-alpine
 WORKDIR /app
+RUN npm install -g @openai/codex && codex --version
 COPY package.json server.js ./
 COPY lib ./lib
 COPY public ./public

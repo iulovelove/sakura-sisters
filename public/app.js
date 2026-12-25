@@ -354,6 +354,7 @@ function noteOverlayOpened() {
 function closeOverlays() {
   document.body.classList.remove('drawer-open', 'more-open');
   $('tab-more')?.setAttribute('aria-expanded', 'false');
+  $('rail-more')?.setAttribute('aria-expanded', 'false');
   $('drawer-btn')?.setAttribute('aria-expanded', 'false');
 }
 // Close drawer + more sheet + modal + lightbox and clear every scrim.
@@ -1868,6 +1869,12 @@ $('tab-more').onclick = () => {
   $('tab-more').setAttribute('aria-expanded', String(open));
   if (open) noteOverlayOpened(); else closeAllOverlays();
 };
+$('rail-more')?.addEventListener('click', () => {
+  const open = document.body.classList.toggle('more-open');
+  document.body.classList.remove('drawer-open');
+  $('rail-more').setAttribute('aria-expanded', String(open));
+  if (open) noteOverlayOpened(); else closeAllOverlays();
+});
 $('scrim').onclick = () => closeAllOverlays();
 document.querySelectorAll('[data-more]').forEach(b => b.onclick = () => {
   closeAllOverlays({ keepHistory: true }); // modal reuses the entry
@@ -1877,7 +1884,7 @@ document.querySelectorAll('[data-more]').forEach(b => b.onclick = () => {
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeAllOverlays(); });
 // Rotating/resizing past the drawer breakpoint must not strand the scrim.
 window.addEventListener('resize', () => {
-  if (window.innerWidth > 900) closeAllOverlays();
+  if (window.innerWidth > 900 && window.innerWidth <= 1100) closeAllOverlays();
 });
 window.addEventListener('orientationchange', () => setTimeout(() => {
   if (window.innerWidth > 900) closeAllOverlays();
@@ -1965,11 +1972,12 @@ function momentCard(p) {
   const audio = (p.media || []).find(m => m.kind === 'audio');
   const liked = (p.likes || []).includes('me');
   const likeNames = (p.likes || []).map(id => momentAuthor(id).name).join('、');
+  const commentCount = (p.comments || []).length;
   return `<article class="moment-card" data-post="${p.id}">
     <div class="moment-head">${momentAvatar(a)}
-      <div class="grow"><div class="moment-name">${escapeHtml(a.name)}</div>
-      <div class="moment-time">${momentTime(p.createdAt)}</div></div>
-      <button class="moment-del" data-del="${p.id}" aria-label="删除动态" title="删除动态">✕</button>
+      <div class="grow"><div class="moment-name">${escapeHtml(a.name)} <span class="moment-flower" aria-hidden="true">🌸</span></div>
+      <div class="moment-time">${momentTime(p.createdAt)} · 仅小筑可见</div></div>
+      <button class="moment-del" data-del="${p.id}" aria-label="删除动态" title="删除动态">···</button>
     </div>
     ${p.text ? `<div class="moment-text">${escapeHtml(p.text).replace(/\n/g, '<br>')}</div>` : ''}
     ${images.length ? `<div class="moment-imgs n${Math.min(images.length, 9)}">${images.map(m =>
@@ -1977,10 +1985,11 @@ function momentCard(p) {
     ${audio ? `<audio class="moment-audio" controls preload="metadata" src="/api/moments/media/${audio.id}"></audio>` : ''}
     <div class="moment-actions">
       <button class="moment-like ${liked ? 'on' : ''}" data-like="${p.id}" aria-label="点赞" aria-pressed="${liked}">${liked ? '♥' : '♡'} ${(p.likes || []).length || ''}</button>
-      <span class="moment-like-names">${likeNames ? escapeHtml(likeNames) + ' 觉得很赞' : ''}</span>
+      <span class="moment-act-count" aria-label="评论数">💬 ${commentCount || ''}</span>
     </div>
+    ${likeNames ? `<div class="moment-like-strip">♡ <span>${escapeHtml(likeNames)}</span> 觉得很赞</div>` : ''}
     <div class="moment-comments">
-      ${(p.comments || []).map(c => `<div class="moment-comment"><b>${escapeHtml(momentAuthor(c.author).name)}</b> ${escapeHtml(c.text)}
+      ${(p.comments || []).map(c => `<div class="moment-comment">${momentAvatar(momentAuthor(c.author), 'sm')}<div class="grow"><b>${escapeHtml(momentAuthor(c.author).name)}：</b>${escapeHtml(c.text)}</div>
         <button class="moment-comment-del" data-del-comment="${p.id}:${c.id}" aria-label="删除评论" title="删除评论">✕</button></div>`).join('')}
       <div class="moment-comment-row">
         <select class="mode-select moment-comment-author" aria-label="以谁身份评论">
@@ -1996,6 +2005,8 @@ async function loadMoments() {
   const q = momentsFilter ? `?author=${momentsFilter}` : '';
   const { posts } = await api('/api/moments' + q);
   momentsPosts = posts || [];
+  const stats = $('moments-stats');
+  if (stats) stats.textContent = `${momentsPosts.length} 动态 · ${MOMENT_AUTHORS.length} 位家人 · ${momentsPosts.reduce((n, p) => n + (p.likes || []).length, 0)} 获赞`;
   const list = $('moments-list');
   if (list) list.innerHTML = momentsPosts.length
     ? momentsPosts.map(momentCard).join('')
@@ -2041,17 +2052,26 @@ function bindMomentCards() {
   });
 }
 async function openMoments() {
+  const coverAuthor = MOMENT_AUTHORS.find(x => x.id === momentsFilter) || MOMENT_AUTHORS[1];
   openModal(`<div class="moments">
     <div class="moments-cover">
-      <div class="moments-petals" aria-hidden="true">${'🌸'.repeat(14)}</div>
-      <div class="moments-cover-title">樱璃小筑 · 朋友圈</div>
+      <div class="moments-cover-bar"><span class="moments-cover-back" aria-hidden="true">‹</span><span class="moments-cover-h">朋友圈</span><button class="moments-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button></div>
+      <div class="moments-cover-main">
+        <div class="moments-cover-info">
+          <div class="moments-cover-name">${escapeHtml(coverAuthor.name)} <span aria-hidden="true">♡</span></div>
+          <div class="moments-cover-sign">✧ 冬日里的碎碎念，是星星在发光 ✧</div>
+          <div class="moments-cover-stats" id="moments-stats">樱璃小筑 · 姐妹动态</div>
+        </div>
+        ${momentAvatar(coverAuthor, 'cover')}
+      </div>
+      <button class="moments-say" id="moment-say" type="button"><span>📷 说点什么…</span><span class="moments-say-plus">＋</span></button>
       <div class="moments-cover-avs">${MOMENT_AUTHORS.map(a => momentAvatar(a, 'big')).join('')}</div>
     </div>
     <div class="moments-filters" role="tablist" aria-label="只看某位姐妹">
       <button class="chip ${!momentsFilter ? 'on' : ''}" data-mfilter="">全部</button>
       ${MOMENT_AUTHORS.map(a => `<button class="chip ${momentsFilter === a.id ? 'on' : ''}" data-mfilter="${a.id}">${escapeHtml(a.name)}</button>`).join('')}
     </div>
-    <div class="moments-compose">
+    <div class="moments-compose" id="moments-compose">
       <div class="moments-compose-row">
         <select id="moment-author" class="mode-select" aria-label="以谁身份发动态">
           ${MOMENT_AUTHORS.map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('')}
@@ -2107,6 +2127,9 @@ async function openMoments() {
     } catch (err) { toast('发动态失败：' + err.message); }
     finally { const b = $('moment-send'); if (b) b.disabled = false; }
   };
+  const focusCompose = () => { $('moments-compose')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); $('moment-text')?.focus(); };
+  $('moment-say').onclick = focusCompose;
+  $('moment-cam').onclick = focusCompose;
   loadMoments().catch(e => {
     const list = $('moments-list');
     if (list) list.innerHTML = `<div class="session-empty">加载动态失败：${escapeHtml(e.message)}</div>`;
