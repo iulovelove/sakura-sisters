@@ -138,6 +138,8 @@ html.dark .login-card h1{background:linear-gradient(120deg,#c7d2fe,#a5b4fc 40%,#
 .av-group{background:linear-gradient(145deg,#f472b6,#a855f7)}
 .avatar-img{position:absolute;inset:0;width:100%;height:100%;border-radius:50%;object-fit:cover}
 .avatar-face{background-size:235% auto;background-position:center 6%;background-repeat:no-repeat}
+/* 小凛 override avatar is already a square face crop: show it as-is, no 235% zoom */
+.av-xiaolin .avatar-face{background-size:cover;background-position:center 18%}
 .avatar{overflow:visible}
 .head-avatar .avatar{width:52px;height:52px}
 .side-head{gap:12px}

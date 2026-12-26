@@ -1281,8 +1281,20 @@ async function validateAccount(id, { withQuota = true } = {}) {
 const AVATAR_DIR = path.join(DATA_DIR, 'avatars');
 const AVATAR_TTL = 24 * 3600e3;
 function avatarFile(id) { return path.join(AVATAR_DIR, id + '.img'); }
+// Manual design override: public/avatars/<id>.override.jpg wins over the
+// dynamic muse.ai profile cache and is never refreshed over (小凛 new
+// design, 2026-12-26). Delete the override file to return to dynamic.
+// NOTE: the override jpeg binary lives on the server/local only (the
+// GitHub connector is text-only); it is intentionally not in the repo.
+function avatarOverrideFile(id) {
+  return path.join(__dirname, 'public', 'avatars', id + '.override.jpg');
+}
+function hasAvatarOverride(id) {
+  try { return fs.statSync(avatarOverrideFile(id)).size > 100; } catch { return false; }
+}
 function avatarVersion(id) {
-  try { return Math.floor(fs.statSync(avatarFile(id)).mtimeMs / 1000); } catch { return 0; }
+  const f = hasAvatarOverride(id) ? avatarOverrideFile(id) : avatarFile(id);
+  try { return Math.floor(fs.statSync(f).mtimeMs / 1000); } catch { return 0; }
 }
 function sniffImageMime(b) {
   if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
@@ -1303,6 +1315,7 @@ async function refreshAvatars(cookie, { force = false } = {}) {
       const profiles = await muse.fetchMuseProfiles(cookie);
       let any = false;
       for (const sis of SISTERS.filter(x => !isExternal(x.id))) {
+        if (hasAvatarOverride(sis.id)) continue; // design override: never overwrite
         const url = profiles[sis.name];
         if (!url) continue;
         try {
@@ -1721,10 +1734,12 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, await accountState(id));
         }
         if (action === 'avatar' && req.method === 'GET') {
-          // Dynamic current Muse avatar (cached); static crop as fallback.
+          // Design override first; else dynamic Muse avatar (cached);
+          // static crop as fallback.
+          const override = hasAvatarOverride(id);
           let bytes = null;
-          try { bytes = fs.readFileSync(avatarFile(id)); } catch {}
-          if (!isExternal(id) &&
+          try { bytes = fs.readFileSync(override ? avatarOverrideFile(id) : avatarFile(id)); } catch {}
+          if (!override && !isExternal(id) &&
               (!avatarVersion(id) || Date.now() - avatarVersion(id) * 1000 > AVATAR_TTL)) {
             const anyCookie = getCookie(id) || SISTERS.map(x => getCookie(x.id)).find(Boolean);
             // stale-while-revalidate: cached avatar/cover paints instantly,

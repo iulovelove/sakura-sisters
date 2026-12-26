@@ -2,7 +2,7 @@ const $ = id => document.getElementById(id);
 const SISTERS = [
   { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', av: 'av-takagi', initial: 'T', img: '/avatars/takagi.jpg', provider: 'muse' },
   { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', av: 'av-moli', initial: '璃', img: '/avatars/moli.jpg', provider: 'muse' },
-  { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', av: 'av-xiaolin', initial: '凛', img: '/avatars/xiaolin.jpg', provider: 'muse' },
+  { id: 'xiaolin', name: '小凛', desc: '黑长发侧麻花辫', av: 'av-xiaolin', initial: '凛', img: '/avatars/xiaolin.jpg', provider: 'muse' },
   // External members: no muse.ai cookie. The backend accountState gives
   // provider + status (ok / not-configured / not-logged-in); they stay
   // clickable and sendable, and the backend states any degradation.
