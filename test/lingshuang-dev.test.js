@@ -90,11 +90,11 @@ function fakeSpawn(bin, args, opts) {
   await providers.sendExternal('lingshuang', '陪我聊天', { _spawn: fakeSpawn });
   assert(calls.find(c => c.bin === 'codex').args.includes('read-only'), 'chat read-only');
 
-  // no workspace -> honest notice
+  // no workspace -> friendly unavailable, no server path/instructions leak
   process.env.CODEX_DEV_WORKSPACE = path.join(ws, 'nope');
-  const notice = await providers.sendExternal('lingshuang', '/dev 修按钮',
-    { _spawn: fakeSpawn });
-  assert(notice.includes('开发工作区还没准备好'), 'honest workspace notice');
+  await assert.rejects(providers.sendExternal('lingshuang', '/dev 修按钮',
+    { _spawn: fakeSpawn }),
+    e => e.code === 'PROVIDER_UNAVAILABLE' && !e.message.includes(ws));
 
   console.log('lingshuang-dev.test.js OK');
 })().catch(e => { console.error(e); process.exit(1); });

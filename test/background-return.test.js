@@ -108,6 +108,44 @@ const gapMerged = cache.mergeMessages(
   [101, 120, 150].map(n => ({ role: 'assistant', who: 'xiaolin', text: '第' + n + '条补拉回来的完整消息内容在这里哦老公', id: 'g' + n, seq: n, ts: T0 + n * 60000 })));
 assert.deepStrictEqual(gapMerged.map(m => m.seq), [100, 101, 120, 150], 'M5 merged order continuous');
 // 溟月 M6 并发: warming 锁 + finally 释放接线
-assert(appSrc.includes('if (warming ||'), 'M6 warming lock');
+assert(appSrc.includes('if (warming)'), 'M6 warming lock');
 assert(/finally\s*\{[^}]*warming = false/.test(appSrc), 'M6 lock released in finally');
 console.log('mingyue-m5loop ok');
+// 溟月 M6 pending rerun / M5 停止分支接线
+assert(appSrc.includes('warmPending = true'), 'M6 pending set on concurrent warm');
+assert(appSrc.includes('if (warmPending) { warmPending = false; warmUpAll(); }'),
+  'M6 pending rerun after lock release');
+assert(appSrc.includes('else break;'), 'M5 stop when refetch stops growing');
+console.log('mingyue-m6pending ok');
+// 老公 12-26: 底栏贴边方正/输入框无 placeholder/回执分离
+const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), 'utf8');
+const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+assert(cssSrc.includes('.tabbar,body[data-uiskin="b"] .tabbar{left:0;right:0;bottom:0'),
+  'tabbar flush square all skins');
+assert(!/<textarea id="composer"[^>]*placeholder=/.test(htmlSrc), 'composer no placeholder');
+assert(!appSrc.includes("$('composer').placeholder = isMobile"), 'composer placeholder not set');
+assert(appSrc.includes('function splitActionText') &&
+  appSrc.includes('renderActionStrip(bubble, actions)'), 'action receipts split from bubble');
+assert(appSrc.includes("className = 'sys action-sys'"), 'receipt system strip');
+console.log('tabbar-placeholder-action-strip ok');
+
+// 老公 12-26: 三点微信详情页 + 表情裸显 + 凌霜报错不外泄
+assert(appSrc.includes('群聊信息（${SISTERS.length + 1}）'), 'wechat group detail title');
+assert(appSrc.includes('wx-add-circle'), 'round add member cell');
+assert(!/menu-(poke|redpacket|transfer|location)/.test(appSrc), 'send actions not in detail page');
+assert(!appSrc.includes('menu-state'), 'no on/off text, real switch');
+assert(appSrc.includes('role="switch"'), 'switch semantics');
+assert(appSrc.includes("bubble.classList.add('emoji-bubble')"), 'emoji-only bare');
+const provSrc = fs.readFileSync(path.join(__dirname, '..', 'lib', 'providers.js'), 'utf8');
+assert(!/codex login|还没登录|device-auth 授权|DEEPSEEK_API_KEY 后/.test(provSrc),
+  'no raw setup text in providers');
+assert(provSrc.includes('PROVIDER_UNAVAILABLE'), 'unavailable throws friendly');
+console.log('chat-detail-emoji-noleak ok');
+// 溟月审查: emoji grapheme(ZWJ/肤色/旗帜) + 加号面板发送动作齐全
+const SakuraChatTest = require('../public/sakura.js');
+for (const e of ['👨‍👩‍👧', '👍🏽', '🇨🇳', '❤️', '🤔'])
+  assert(SakuraChatTest.isEmojiCluster(e), 'emoji cluster ' + e);
+assert(!SakuraChatTest.isEmojiCluster('好'), 'text not emoji');
+for (const id of ['plus-redpacket', 'plus-transfer', 'plus-poke', 'plus-location'])
+  assert(appSrc.includes(id), 'plus panel has ' + id);
+console.log('emoji-grapheme-plus-panel ok');

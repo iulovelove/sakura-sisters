@@ -7,17 +7,6 @@
 <link rel="icon" href="/favicon.svg?v=__BUILD__" type="image/svg+xml">
 <link rel="manifest" href="/manifest.webmanifest?v=__BUILD__">
 <meta name="theme-color" id="theme-color" content="#5b6cff">
-<script>
-/* Theme before first paint: no white flash for dark-mode users, and
-   theme-color follows. app.js keeps html/body/meta in sync after. */
-try {
-  if (localStorage.getItem('sisters-theme') === 'dark') {
-    document.documentElement.classList.add('dark');
-    document.documentElement.style.colorScheme = 'dark';
-    document.getElementById('theme-color').content = '#0d0f16';
-  }
-} catch (e) {}
-</script>
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -122,7 +111,6 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
     <button class="rail-btn rail-hidden" id="rail-broadcast" aria-hidden="true" tabindex="-1" title="一键群发"><span class="rail-icon">✦</span><span class="rail-label">群发</span></button>
     <button class="rail-btn rail-hidden" id="rail-shared" aria-hidden="true" tabindex="-1" title="共享知识库与技能"><span class="rail-icon">❦</span><span class="rail-label">共享</span></button>
     <button class="rail-btn rail-hidden" id="rail-tts" aria-hidden="true" tabindex="-1" title="语音朗读回复"><span class="rail-icon">♪</span><span class="rail-label">朗读</span></button>
-    <button class="rail-btn rail-hidden" id="rail-theme" aria-hidden="true" tabindex="-1" title="深浅切换"><span class="rail-icon">◐</span><span class="rail-label">主题</span></button>
     <button class="rail-btn rail-hidden" id="rail-settings" aria-hidden="true" tabindex="-1" title="设置"><span class="rail-icon">⚙</span><span class="rail-label">设置</span></button>
   </nav>
 
@@ -201,7 +189,7 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
         <button id="prompt-btn" class="composer-icon" title="快捷指令 / 提示词库">⚡</button>
         <input type="file" id="file-input" multiple hidden
           accept="image/*,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.json,.zip">
-        <textarea id="composer" rows="1" placeholder="给 Takagi 发消息…（Enter 发送，Shift+Enter 换行，可拖入或粘贴图片）"></textarea>
+        <textarea id="composer" rows="1" aria-label="输入消息"></textarea>
         <button id="emoji-btn" class="composer-icon" title="表情" aria-label="表情面板">😀</button>
         <button id="mic-btn" class="composer-icon" title="按住说话，松手发送">🎙</button>
         <button id="send-btn">发送</button>
@@ -253,7 +241,6 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
   <button class="more-item" data-more="rail-shared"><span class="more-icon">❦</span>共享知识库与技能</button>
   <div class="more-group">偏好</div>
   <button class="more-item" data-more="rail-tts"><span class="more-icon">♪</span><span id="more-tts-label">语音朗读回复</span></button>
-  <button class="more-item" data-more="rail-theme"><span class="more-icon">◐</span>深浅主题切换</button>
   <button class="more-item" id="clear-chat"><span class="more-icon">⌫</span>清除聊天记录</button>
   <button class="more-item" data-more="rail-settings"><span class="more-icon">⚙</span>设置</button>
 </div>

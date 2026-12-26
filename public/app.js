@@ -279,36 +279,77 @@ function renderMainStatus() {
   el.className = 'status-pill status-' + st.key;
 }
 $('chat-menu').onclick = openChatMenu;
+// 微信聊天详情页（老公 12-26：照微信样子、圆形头像）：整页、圆形
+// 头像格+名字+加号、圆角卡片分组整行、真开关；红包/转账/拍一拍/
+// 位置是发送动作，归加号面板/双击头像，不进详情页。
+const wxSwitch = (id, on, label) =>
+  `<button class="wx-row" id="${id}" role="switch" aria-checked="${!!on}" aria-label="${label}">
+     <span class="wx-row-label">${label}</span>
+     <span class="wx-switch${on ? ' on' : ''}" aria-hidden="true"><i></i></span></button>`;
+const wxRow = (id, label, value = '') =>
+  `<button class="wx-row" id="${id}"><span class="wx-row-label">${label}</span>
+     ${value ? `<span class="wx-row-value">${escapeHtml(value)}</span>` : ''}
+     <span class="wx-chev" aria-hidden="true">›</span></button>`;
 function openChatMenu() {
   const isGroup = view === 'group';
   const title = isGroup ? SakuraChat.BRAND.group : sister(view).name;
   const pinned = pinnedChats.has(view), muted = mutedChats.has(view);
   const st = isGroup ? null : presenceFor(view);
-  // 右上角三点 = 聊天详情（照微信：查找/置顶/背景/清空；不做投诉）
-  openModal(`<div class="chat-detail"><h2 class="visually-hidden">${escapeHtml(title)} · 聊天详情</h2>
-    <div class="menu-list">
-      ${isGroup
-        ? '<button class="btn menu-item" id="menu-group">👥 群公告 / 群昵称 / 群成员</button>'
-        : `<button class="btn menu-item" id="menu-profile">👤 个人信息 / 她的朋友圈</button>`}
-      <button class="btn menu-item" id="menu-search">🔍 查找聊天内容</button>
-      <button class="btn menu-item" id="menu-export">⬇ 导出当前对话</button>
-      ${isGroup ? '<button class="btn menu-item" id="menu-distill">✦ 沉淀结论</button>' : ''}
-      <button class="btn menu-item" id="menu-pin">📌 置顶聊天<span class="menu-state">${pinned ? '开' : '关'}</span></button>
-      <button class="btn menu-item" id="menu-mute">${muted ? '🔔 取消免打扰' : '🔕 免打扰（本机）'}</button>
-      ${isGroup ? '' : `<div class="menu-row"><span>她的状态：${st.label}${st.manual ? '（手动）' : ''}</span>
-        ${['', 'online', 'busy', 'sleep'].map(v =>
-          `<button class="mini-btn ${(statusOverrides[view] || '') === v ? 'on' : ''}" data-status="${v}">${v ? SakuraChat.STATUS_LABEL[v] : '自动'}</button>`).join('')}</div>`}
-      <button class="btn menu-item" id="menu-poke">👉 拍一拍</button>
-      <button class="btn menu-item" id="menu-redpacket">🧧 发红包</button>
-      <button class="btn menu-item" id="menu-transfer">💸 转账</button>
-      <button class="btn menu-item" id="menu-location">📍 分享位置卡</button>
-      <button class="btn menu-item" id="menu-bg">🖼 聊天背景</button>
-      <button class="btn menu-item menu-danger" id="menu-clear">🗑 清空聊天记录</button>
+  const members = isGroup ? SISTERS : [sister(view)];
+  const memberCells = members.map(s =>
+    `<button class="wx-member" data-detail-member="${s.id}" aria-label="看${escapeHtml(s.name)}的资料">
+       <span class="wx-member-av">${avatarHtml(s)}</span>
+       <span class="wx-member-name">${escapeHtml(displayName(s.id, isGroup))}</span></button>`).join('') +
+    (isGroup ? `<button class="wx-member" data-detail-member="me" aria-label="我的资料">
+       <span class="wx-member-av">${myAvatarHtml()}</span>
+       <span class="wx-member-name">老公</span></button>` : '') +
+    `<button class="wx-member wx-member-add" id="menu-add" aria-label="添加成员">
+       <span class="wx-member-av wx-add-circle">＋</span>
+       <span class="wx-member-name">&nbsp;</span></button>`;
+  openModal(`<div class="chat-detail chat-detail-page">
+    <div class="wx-detail-head">
+      <button class="wx-back" id="menu-back" aria-label="返回">‹</button>
+      <h2>${isGroup ? `群聊信息（${SISTERS.length + 1}）` : '聊天信息'}</h2>
+      <span class="wx-head-spacer"></span>
+    </div>
+    <div class="wx-detail-scroll">
+      <section class="wx-card wx-members-card"><div class="wx-members">${memberCells}</div></section>
+      ${isGroup ? `<section class="wx-card">
+        ${wxRow('menu-group-name', '群聊名称', title)}
+        ${wxRow('menu-group', '群公告', wxData.groupAnnounce || '未设置')}
+        ${wxRow('menu-group-nick', '我在本群的昵称', '老公')}
+      </section>` : `<section class="wx-card">
+        ${wxRow('menu-profile', '个人信息 / 她的朋友圈', st.label)}
+        <div class="wx-row wx-row-static"><span class="wx-row-label">她的状态</span>
+          <span class="wx-status-seg">${['', 'online', 'busy', 'sleep'].map(v =>
+            `<button class="mini-btn ${(statusOverrides[view] || '') === v ? 'on' : ''}" data-status="${v}">${v ? SakuraChat.STATUS_LABEL[v] : '自动'}</button>`).join('')}</span></div>
+      </section>`}
+      <section class="wx-card">
+        ${wxRow('menu-search', '查找聊天内容')}
+      </section>
+      <section class="wx-card">
+        ${wxSwitch('menu-pin', pinned, '置顶聊天')}
+        ${wxSwitch('menu-mute', muted, '消息免打扰')}
+      </section>
+      <section class="wx-card">
+        ${wxRow('menu-bg', '设置当前聊天背景')}
+        ${wxRow('menu-export', '导出当前对话')}
+        ${isGroup ? wxRow('menu-distill', '沉淀结论') : ''}
+      </section>
+      <section class="wx-card">
+        <button class="wx-row wx-row-danger" id="menu-clear">清空聊天记录</button>
+      </section>
     </div></div>`);
+  $('menu-back').onclick = closeModal;
+  document.querySelectorAll('[data-detail-member]').forEach(b =>
+    b.onclick = () => openProfile(b.dataset.detailMember));
+  $('menu-add').onclick = () => toast(isGroup ? '五姐妹都在这个群里啦' : '想拉姐妹一起聊，去群聊吧');
   if ($('menu-profile')) $('menu-profile').onclick = () => openProfile(view);
   if ($('menu-group')) $('menu-group').onclick = () => openGroupDetail();
+  if ($('menu-group-name')) $('menu-group-name').onclick = () =>
+    toast('群名是 Sakura · 樱璃小筑，老公定的');
+  if ($('menu-group-nick')) $('menu-group-nick').onclick = () => openProfile('me');
   $('menu-bg').onclick = () => openChatBg();
-  // 查找聊天内容：默认只搜当前聊天（群聊搜全部）
   $('menu-search').onclick = () => openSearch(isGroup ? 'all' : view);
   $('menu-export').onclick = () => openExport();
   if ($('menu-distill')) $('menu-distill').onclick = e => distillGroup(e.currentTarget);
@@ -318,7 +359,7 @@ function openChatMenu() {
   };
   $('menu-mute').onclick = () => {
     const on = toggleInSet(mutedChats, view, 'sakura-muted-chats');
-    renderRail(); toast(on ? '已免打扰：本机不再红点提醒（服务器推送不受影响）' : '已取消免打扰'); openChatMenu();
+    renderRail(); toast(on ? '已免打扰：本机不再红点提醒' : '已取消免打扰'); openChatMenu();
   };
   document.querySelectorAll('[data-status]').forEach(b => b.onclick = () => {
     if (b.dataset.status) statusOverrides[view] = b.dataset.status;
@@ -326,10 +367,6 @@ function openChatMenu() {
     wxSave();
     renderMainStatus(); renderSide(); openChatMenu();
   });
-  $('menu-poke').onclick = () => pokeSister();
-  $('menu-redpacket').onclick = () => openMoneyCard('redpacket');
-  $('menu-transfer').onclick = () => openMoneyCard('transfer');
-  $('menu-location').onclick = () => openLocationCard();
   $('menu-clear').onclick = openClearChat;
 }
 $('clear-chat').onclick = openClearChat;
@@ -879,7 +916,7 @@ async function selectView(v) {
   if (v === 'group') {
     $('main-title').textContent = SakuraChat.BRAND.group;
     renderMainStatus();
-    $('composer').placeholder = isMobile() ? '跟姐妹们说点什么…（@点名）' : `跟 ${SISTERS.map(x => x.name).join('、')} 说点什么…（@点名只让她回，@所有人一起回）`;
+    $('composer').placeholder = '';
     const cachedGroup = chatCache.getGroup();
     lastGroupReplies = {};
     for (const m of cachedGroup) if (m.who && m.who !== 'me') lastGroupReplies[m.who] = m.text;
@@ -897,7 +934,7 @@ async function selectView(v) {
   const s = sister(v), a = accounts[v] || {};
   $('main-title').textContent = s.name;
   renderMainStatus(); // status pill only — no intro/desc in header
-  $('composer').placeholder = isMobile() ? `给 ${s.name} 发消息…` : `给 ${s.name} 发消息…（Enter 发送，Shift+Enter 换行）`;
+  $('composer').placeholder = '';
   // Instant render from cache (if any) — no blank/loading flash on switch.
   const cachedHistory = currentSession[v] ? chatCache.getHistory(v, currentSession[v]) : null;
   if (cachedHistory && cachedHistory.length) renderHistoryMessages(v, cachedHistory);
@@ -1240,8 +1277,11 @@ function scheduleWarm() {
     window.addEventListener('online', resumeSync);
   }
 }
+let warmPending = false;
 async function warmUpAll() {
-  if (warming || document.visibilityState !== 'visible') return;
+  // 溟月 M6: 并发调用不丢需求——置 pending，锁释放后补跑一轮
+  if (warming) { warmPending = true; return; }
+  if (document.visibilityState !== 'visible') return;
   warming = true;
   setSyncState('同步中…');
   const started = Date.now();
@@ -1280,6 +1320,7 @@ async function warmUpAll() {
   } finally {
     warming = false;
     console.debug('[sync]', Date.now() - started, 'ms');
+    if (warmPending) { warmPending = false; warmUpAll(); }
   }
 }
 
@@ -1358,11 +1399,76 @@ function applyFluent(root) {
     node.replaceWith(frag);
   }
 }
+// 动作回执/卡片与回复内容分离（老公 12-26）：气泡只看内容，
+// 拍一拍/表情包/相册/朋友圈等回执单独系统小条/卡片，标记原文剥离。
+const ACTION_LINE_RE = /^(\[Sakura(?:拍一拍|表情包|红包|转账|位置|接龙|投票)\].*|🌸 (?:已|这条|想评论|签名|状态|群昵称|群公告|朋友圈这次|评论这次|这个标记).*|🖼 .*|❤️ .*|💬 .*|📢 .*)$/;
+function splitActionText(text) {
+  let s = String(text || '')
+    .replace(/【朋友圈评论[:：][^】]*】[\s\S]*?【\/朋友圈评论】/g, '')
+    .replace(/【朋友圈】[\s\S]*?【\/朋友圈】/g, '')
+    .replace(/【相册】[\s\S]*?【\/相册】/g, '')
+    .replace(/【私聊[:：][^】]*】[\s\S]*?【\/私聊】/g, '')
+    .replace(/【(?:朋友圈)?点赞[:：][^】]*】/g, '')
+    .replace(/【(?:红包|转账|拍一拍|位置|表情包|接龙|投票|签名|状态|群公告|群昵称)[:：][^】]*】/g, '');
+  const actions = [], keep = [];
+  for (const line of s.split('\n')) {
+    const t = line.trim();
+    if (t && ACTION_LINE_RE.test(t)) actions.push(t); else keep.push(line);
+  }
+  return { content: keep.join('\n').replace(/\n{3,}/g, '\n\n').trim(), actions };
+}
+function renderActionStrip(bubble, actions) {
+  bubble.parentElement?.querySelector(':scope > .action-strip')?.remove();
+  if (!actions.length || !bubble.parentElement) return;
+  const strip = document.createElement('div');
+  strip.className = 'action-strip';
+  for (const line of actions) {
+    if (SakuraChat.parseCard(line)) {
+      const card = document.createElement('div');
+      card.className = 'action-card';
+      paintCard(card, line);
+      strip.appendChild(card);
+    } else {
+      const d = document.createElement('div');
+      d.className = 'sys action-sys'; d.textContent = line;
+      strip.appendChild(d);
+    }
+  }
+  bubble.after(strip);
+}
+// 单个/几个 emoji 就是大表情（微信式裸显示，不套气泡框）；
+// 文字+emoji 混合仍是正常气泡。表情包卡片本来就裸显示。
+function emojiOnlyClusters(content) {
+  const t = String(content || '').trim();
+  if (!t || t.length > 24) return null;
+  let clusters;
+  if (typeof Intl.Segmenter === 'function')
+    clusters = [...new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(t)]
+      .map(x => x.segment).filter(x => x.trim());
+  else clusters = [...t].filter(x => x.trim());
+  if (!clusters.length || clusters.length > 3) return null;
+  return clusters.every(c => SakuraChat.isEmojiCluster(c)) ? clusters : null;
+}
 function setBubble(bubble, text) {
   bubble.dataset.raw = text || '';
-  bubble.classList.remove('sticker-bubble', 'money-bubble');
-  if (text && paintCard(bubble, text)) return;
-  bubble.innerHTML = text ? SistersMarkdown.renderMarkdown(text) : '';
+  bubble.classList.remove('sticker-bubble', 'money-bubble', 'emoji-bubble');
+  const { content, actions } = splitActionText(text);
+  renderActionStrip(bubble, actions);
+  if (!content) {
+    bubble.innerHTML = '';
+    bubble.classList.add('hidden');
+    return;
+  }
+  bubble.classList.remove('hidden');
+  if (paintCard(bubble, content)) return;
+  const emojiOnly = emojiOnlyClusters(content);
+  if (emojiOnly) {
+    bubble.classList.add('emoji-bubble');
+    bubble.innerHTML = emojiOnly.map(c =>
+      fluentImgHtml(c, 'emoji-big')).join('');
+    return;
+  }
+  bubble.innerHTML = SistersMarkdown.renderMarkdown(content);
   applyFluent(bubble);
   bubble.querySelectorAll('.copy-code').forEach(btn => btn.onclick = () => {
     navigator.clipboard?.writeText(btn.closest('.code-block').querySelector('code').textContent);
@@ -1500,8 +1606,7 @@ function paintCard(bubble, text) {
         ? `<span class="sticker-avatar">${avatarHtml(sister(card.avatarId))}</span>`
         : fluentImgHtml(card.emoji || '🌸', 'sticker-fluent');
     bubble.innerHTML = `<button type="button" class="chat-card chat-card-sticker sticker-pop"
-      title="${escapeHtml(card.label || '表情包')}">${big}
-      ${card.label ? `<small>${escapeHtml(card.label)}</small>` : ''}</button>`;
+      title="${escapeHtml(card.label || '表情包')}">${big}</button>`;
   } else if (card.kind === 'redpacket' || card.kind === 'transfer') {
     bubble.classList.add('money-bubble');
     const headEmoji = card.kind === 'redpacket' ? '🧧' : '💸';
@@ -2777,18 +2882,11 @@ window.addEventListener('orientationchange', () => setTimeout(() => {
   if (wrap && 'ResizeObserver' in window) new ResizeObserver(apply).observe(wrap);
   apply();
 })();
-function applyTheme(dark) {
-  document.documentElement.classList.toggle('dark', dark);
-  document.body.classList.toggle('dark', dark);
-  document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
-  const meta = document.getElementById('theme-color');
-  if (meta) meta.content = dark ? '#0d0f16' : '#5b6cff';
-  safeStore.set('sisters-theme', dark ? 'dark' : 'light');
-}
-$('rail-theme').onclick = () =>
-  applyTheme(!document.documentElement.classList.contains('dark'));
-applyTheme(safeStore.get('sisters-theme') === 'dark' ||
-  document.documentElement.classList.contains('dark'));
+// 深浅主题切换已移除（老公 12-26）：保留 A/B/C 三皮肤与节日皮肤，
+// 清掉旧版存下的 dark 状态，避免残留深色盖住选定皮肤。
+document.documentElement.classList.remove('dark');
+document.body.classList.remove('dark');
+safeStore.remove('sisters-theme');
 
 // ---- modals ----
 function askHouseNotice(message) { return askHouse(message, undefined, true); }

@@ -1709,7 +1709,7 @@ const server = http.createServer(async (req, res) => {
             messages = (externalChats[id] || []).slice(-200);
           } else try {
             const histLimit = Math.min(500, Math.max(40,
-              Number(url.searchParams.get('limit')) || 40));
+              Math.trunc(Number(url.searchParams.get('limit'))) || 40));
             messages = await withDeadline(
               withConn(id, c => muse.fetchHistory(c, sid, histLimit), { retry: true }),
               HISTORY_DEADLINE_MS,

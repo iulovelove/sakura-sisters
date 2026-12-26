@@ -34,7 +34,7 @@ for (const id of ['head-search', 'head-export', 'distill-btn', 'main-subtitle'])
 assert(html.includes('mode-capsule') && css.includes('.mode-capsule'), 'mode capsule');
 assert(html.includes('id="main-status"') && html.includes('id="chat-menu"'), 'status pill + menu');
 for (const id of ['menu-search', 'menu-export', 'menu-distill', 'menu-pin', 'menu-mute', 'menu-clear'])
-  assert(app.includes(`id="${id}"`), `chat menu has ${id}`);
+  assert(app.includes(`id="${id}"`) || app.includes(`'${id}'`), `chat menu has ${id}`);
 assert(!app.includes("$('main-subtitle')"), 'no subtitle wiring');
 assert(app.includes("presenceFor(id).label"), 'side shows status not intro');
 

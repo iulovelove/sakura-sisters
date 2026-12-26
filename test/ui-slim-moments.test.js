@@ -18,7 +18,7 @@ for (const id of ['rail-members', 'rail-group', 'rail-contacts', 'rail-more']) {
 }
 // secondary rail buttons hidden but present for handler reuse
 for (const id of ['rail-moments', 'rail-search', 'rail-status', 'rail-favorites',
-  'rail-scheduled', 'rail-broadcast', 'rail-shared', 'rail-tts', 'rail-theme',
+  'rail-scheduled', 'rail-broadcast', 'rail-shared', 'rail-tts',
   'rail-settings']) {
   assert(html.includes(`rail-hidden" id="${id}"`), `${id} hidden from rail`);
 }
@@ -29,7 +29,7 @@ for (const g of ['常用', 'Sakura', '偏好']) {
   assert(html.includes(`<div class="more-group">${g}</div>`), `more group ${g}`);
 }
 for (const m of ['rail-moments', 'rail-search', 'rail-broadcast', 'rail-status',
-  'rail-shared', 'rail-tts', 'rail-theme', 'rail-settings']) {
+  'rail-shared', 'rail-tts', 'rail-settings']) {
   assert(html.includes(`data-more="${m}"`), `more reaches ${m}`);
 }
 for (const id of ['more-favorites', 'more-scheduled', 'more-prompts']) {
@@ -126,7 +126,7 @@ assert(css.includes('.house-dialog::backdrop') && css.includes('.modal:has(.wx-m
 
 assert(html.includes('id="chat-menu"'));
 // 三点聊天详情按微信叫「清空聊天记录」，设置里仍叫「清除聊天记录」
-assert(app.includes('id="menu-clear">🗑 清空聊天记录'));
+assert(app.includes('id="menu-clear">清空聊天记录'));
 assert(app.includes('id="settings-clear">清除聊天记录'));
 for (const id of ['menu-clear','settings-clear'])
   assert(app.includes("$('" + id + "').onclick = openClearChat"));

@@ -2266,3 +2266,79 @@ body[data-uiskin="c"] .skin-sheet .mini-btn.on{background:#f9a8d4;color:#111}
 .approval-actions .btn-danger{background:rgba(127,127,127,.14);color:var(--text)}
 @media(max-width:768px){.modal-actions .btn{flex:1 1 28%}.approval-actions .btn{flex:1}}
 .chat-detail #menu-clear{color:#fa5151;background:transparent;margin-top:0}
+
+/* 老公 12-26: 底栏贴边方正学微信，不要大圆角悬浮空隙（三皮肤一致） */
+:root,body[data-uiskin="b"]{--tabbar-h:calc(76px + env(safe-area-inset-bottom,0px))}
+.tabbar,body[data-uiskin="b"] .tabbar{left:0;right:0;bottom:0;height:calc(76px + env(safe-area-inset-bottom,0px));
+  padding:0 0 env(safe-area-inset-bottom,0px);border-radius:0;box-shadow:none}
+body[data-uiskin="b"] .tabbar{background:rgba(255,255,255,.85);border:none;border-top:1px solid rgba(255,255,255,.9)}
+.tab-btn,body[data-uiskin="b"] .tab-btn{border-radius:0}
+@media(max-width:360px){body[data-uiskin="b"]{--tabbar-h:calc(76px + env(safe-area-inset-bottom,0px))}
+  body[data-uiskin="b"] .tabbar{bottom:0;height:calc(76px + env(safe-area-inset-bottom,0px))}}
+/* 动作回执系统小条/卡片：不在气泡里 */
+.action-strip{display:flex;flex-direction:column;gap:6px;margin-top:6px;align-items:flex-start}
+.msg.me .action-strip{align-items:flex-end}
+.action-strip .sys{margin:0}
+.action-card{max-width:min(320px,78vw)}
+.action-card.chat-card,.action-card.chat-card-money{white-space:normal;line-height:1.4}
+
+/* 老公 12-26: 单 emoji/表情包裸显示无气泡框（三皮肤一致） */
+.bubble.emoji-bubble,.bubble.sticker-bubble{background:none!important;box-shadow:none!important;border:none!important;padding:2px}
+.emoji-big{width:72px;height:72px}
+.msg.me .emoji-bubble{text-align:right}
+@media(max-width:360px){.emoji-big{width:60px;height:60px}}
+
+/* 老公 12-26: 三点=微信聊天详情页整页，圆形头像格+圆角卡片分组 */
+.modal-mask:has(.chat-detail-page){align-items:stretch;justify-content:center;padding:0;background:rgba(0,0,0,.35)}
+.modal:has(.chat-detail-page){width:min(560px,100vw);max-width:100vw;height:100dvh;max-height:100dvh;
+  border-radius:0;padding:0;overflow:hidden;background:#ededed;box-shadow:none}
+body[data-uiskin="b"] .modal:has(.chat-detail-page){background:linear-gradient(180deg,#fff5f8,#ffeef4)}
+body[data-uiskin="c"] .modal:has(.chat-detail-page){background:#101014}
+.chat-detail-page{display:flex;flex-direction:column;height:100%;color:var(--text)}
+.wx-detail-head{display:flex;align-items:center;gap:4px;min-height:54px;
+  padding:calc(6px + env(safe-area-inset-top,0px)) 10px 6px}
+.wx-detail-head h2{flex:1;text-align:center;font-size:17px;font-weight:600;margin:0}
+.wx-back{width:44px;height:44px;border:none;background:none;font-size:30px;line-height:1;
+  color:var(--text);cursor:pointer;border-radius:50%}
+.wx-head-spacer{width:44px}
+.wx-detail-scroll{flex:1;overflow-y:auto;padding:4px 12px calc(20px + env(safe-area-inset-bottom,0px));
+  display:flex;flex-direction:column;gap:10px;box-sizing:border-box}
+.wx-card{background:#fff;border-radius:16px;overflow:hidden;flex:none}
+body[data-uiskin="b"] .wx-card{background:rgba(255,255,255,.82);backdrop-filter:blur(16px);
+  border:1px solid rgba(255,255,255,.9)}
+body[data-uiskin="c"] .wx-card{background:#1c1c22}
+.wx-members{display:grid;grid-template-columns:repeat(5,1fr);gap:14px 6px;padding:18px 14px 14px}
+.wx-member{display:flex;flex-direction:column;align-items:center;gap:6px;border:none;background:none;
+  cursor:pointer;color:var(--text);padding:0;min-width:0}
+.wx-member-av{display:block;width:56px;height:56px}
+.wx-member-av .avatar{width:56px;height:56px;border-radius:50%;overflow:hidden}
+.wx-member-av .avatar-img{border-radius:50%}
+.wx-add-circle{display:flex;align-items:center;justify-content:center;border-radius:50%;
+  border:1.5px dashed #c9c9c9;color:#999;font-size:26px;background:transparent;box-sizing:border-box}
+body[data-uiskin="c"] .wx-add-circle{border-color:#444;color:#888}
+.wx-member-name{font-size:12px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wx-row{display:flex;align-items:center;gap:10px;width:100%;min-height:54px;padding:12px 16px;
+  border:none;background:transparent;color:var(--text);font-size:16px;text-align:left;cursor:pointer;
+  box-sizing:border-box;position:relative}
+.wx-card .wx-row + .wx-row::before,.wx-card .wx-row + .wx-row-static::before{
+  content:"";position:absolute;top:0;left:16px;right:0;height:1px;background:rgba(128,128,128,.16)}
+.wx-row:active{background:rgba(128,128,128,.1)}
+.wx-row-static{cursor:default}
+.wx-row-label{flex:none}
+.wx-row-value{flex:1;text-align:right;color:var(--meta,#888);font-size:14px;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.wx-chev{color:#c7c7cc;font-size:20px;line-height:1;flex:none}
+.wx-row-danger{justify-content:center;color:#fa5151;font-weight:500}
+.wx-switch{margin-left:auto;width:52px;height:32px;border-radius:99px;background:#e5e5e5;
+  position:relative;flex:none;transition:background .2s}
+.wx-switch i{position:absolute;top:2px;left:2px;width:28px;height:28px;border-radius:50%;
+  background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.25);transition:left .2s}
+.wx-switch.on{background:#07c160}
+body[data-uiskin="b"] .wx-switch.on{background:#ec4899}
+.wx-switch.on i{left:22px}
+.wx-status-seg{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+@media(max-width:360px){.wx-members{grid-template-columns:repeat(4,1fr)}
+  .wx-member-av,.wx-member-av .avatar{width:50px;height:50px}}
+.wx-member-add .wx-add-circle{font-weight:300}
+.wx-members-card{padding:0}
+.wx-row-static .wx-row-label{flex:none}

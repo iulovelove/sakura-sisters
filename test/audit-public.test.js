@@ -81,9 +81,12 @@ const rawStorage = app.split('\n').filter(l =>
   !l.includes('try {') && !l.trim().startsWith('//'));
 assert.deepStrictEqual(rawStorage, [],
   'all storage via safe wrapper: ' + rawStorage.join(' | '));
-has(html, "localStorage.getItem('sisters-theme')", 'theme head inline init');
+// 深浅主题切换已移除（老公 12-26），节日皮肤与 A/B/C 三皮肤保留
+assert(!html.includes('rail-theme') && !html.includes('深浅主题'), 'no dark/light toggle entry');
+assert(!app.includes('applyTheme'), 'no dark/light toggle logic');
+has(html, '节日皮肤', 'festival skin entry kept');
+has(app, 'data-uiskin', 'A/B/C skins kept');
 has(html, 'id="theme-color"', 'theme-color meta');
-has(app, "meta.content = dark ? '#0d0f16'", 'theme-color follows theme');
 
 // ---------- 8. quote / mention ----------
 has(app, 'mediaPlaceholderText(area)', 'pure-media quote/pin/fav');
@@ -160,7 +163,6 @@ const parity = [
   ['rail-broadcast', 'data-more="rail-broadcast"'],
   ['rail-shared', 'data-more="rail-shared"'],
   ['rail-tts', 'data-more="rail-tts"'],
-  ['rail-theme', 'data-more="rail-theme"'],
   ['rail-settings', 'data-more="rail-settings"'],
   ['rail-group', 'id="tab-group"'],
   ['rail-members', 'id="tab-members"'],
@@ -177,8 +179,8 @@ assert(!html.includes('id="tab-sisters"'), 'no per-sister mobile tabs');
 // 老公拍板顶部简洁：搜索/导出收进聊天菜单，顶部不再放按钮
 assert(!html.includes('id="head-search"') && !html.includes('id="head-export"'),
   'head slim: search/export in chat menu');
-has(app, 'id="menu-search"', 'menu search entry');
-has(app, 'id="menu-export"', 'menu export entry');
+has(app, "wxRow('menu-search'", 'menu search entry');
+has(app, "wxRow('menu-export'", 'menu export entry');
 
 // ---------- 17/18. service worker ----------
 has(sw, "'/icon-maskable-512.png'", 'maskable in precache');
