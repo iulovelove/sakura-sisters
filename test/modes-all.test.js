@@ -96,7 +96,7 @@ function assertNoDuplicate(who, text) {
   assertNoDuplicate('moli', single.reply);
 
   // 2) 并行（@all 直发原话）
-  assert.strictEqual(gm.parallelPrompt(' 陪我洗澡 '), '陪我洗澡');
+  assert(gm.parallelPrompt(' 陪我洗澡 ').includes('陪我洗澡') && gm.parallelPrompt('x').includes('直接在群聊里回复'));
   const par = await Promise.all(sis.map(s =>
     longToolReply(`结论：${s.name} 并行回复完整。` + long + OPTS_BLOCK, '陪我洗澡')));
   par.forEach((r, i) => assertNoDuplicate(sis[i].id, r.reply));

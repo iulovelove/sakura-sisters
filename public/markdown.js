@@ -133,9 +133,9 @@
     // Group wrappers in a sister's own history (parallel head / relay /
     // review / commander): show only 老公's own words, never the
     // routing instructions, digests or decomposition scaffolding.
-    const head = /^【小筑群聊(?: · 接力聊天)?】老公(?:在群聊里)?说：\n([\s\S]*)$/.exec(trimmed);
+    const head = /^【(?:Sakura|小筑)群聊(?: · 接力聊天)?】老公(?:在群聊里)?说：\n([\s\S]*)$/.exec(trimmed);
     if (head) {
-      let body = head[1];
+      let body = head[1].replace(/\n\n你现在在 Sakura 群聊里[\s\S]*?(?=\n\n|$)/, '');
       const tail = GROUP_TAIL_RE.exec(body);
       if (tail) body = body.slice(0, tail.index);
       return body.trim();

@@ -2007,3 +2007,29 @@ body[data-uiskin="a"] .tag{background:rgba(87,107,149,.12);color:#576b95}
   .sticker-pop,.emoji-cell:hover .fluent-cell{animation:none}
 }
 .sticker-gone{font-size:64px;line-height:1.2}
+
+/* ===== 2026-12-26 老公截图修：顶部一行居中/模式不重叠/底栏贴底 ===== */
+@media(max-width:768px){
+  /* 顶部头像名字图标同一行垂直居中一条线 */
+  .main-head-row{flex-wrap:nowrap!important;align-items:center!important;height:54px;min-height:54px}
+  .main-head-row>*{align-self:center}
+  .drawer-btn,.head-icon-btn{display:inline-flex;align-items:center;justify-content:center;height:44px;min-height:44px;line-height:1}
+  .head-avatar{display:inline-flex;align-items:center;justify-content:center;height:44px;line-height:0}
+  .main-title-wrap{display:flex;align-items:center;height:44px;line-height:1.2}
+  #main-title{line-height:1.2}
+  /* 手机模式只用分段条，顶部下拉隐藏不再溢出重叠；主持选择保留 */
+  #group-mode{display:none!important}
+  .group-mode-wrap{flex:none;order:0}
+  .group-mode-seg{margin:8px 16px 0;flex:none}
+  .group-mode-seg button{height:38px;display:flex;align-items:center;justify-content:center}
+  /* 底栏紧贴底部，不留白色空隙 */
+  body[data-uiskin="b"]{--tabbar-h:84px;background:linear-gradient(160deg,#fdf2f8,#eef2ff 55%,#ecfeff)}
+  body[data-uiskin="b"] .tabbar{bottom:8px;height:76px}
+  body[data-uiskin="a"]{background:#ededed}
+  body[data-uiskin="c"]{background:#101014}
+  html{background:inherit}
+}
+@media(max-width:768px){
+  .main-head-row:has(.group-mode-wrap:not(.hidden)) #head-moments{display:none}
+  #group-lead{max-width:78px;font-size:11.5px!important;padding:6px 6px!important}
+}

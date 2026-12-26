@@ -80,8 +80,10 @@ assert(gm.commanderWorkerPrompt('q', sis[1], sis[0], '分工').includes('结论�
   assert.strictEqual(mention.parseMentions('@所有人 开会啦').targets, null, '@all = everyone');
   assert.strictEqual(gm.sanitizeMode({}), 'parallel', 'default mode is parallel');
   const prompt = gm.parallelPrompt('  @所有人 开会啦  ');
-  assert.strictEqual(prompt, '@所有人 开会啦', 'parallel sends the raw human text');
-  for (const marker of ['接力', '评审', '指挥官', '轮到你了', '小筑群聊'])
+  assert(prompt.includes('@所有人 开会啦'), 'parallel carries the human text');
+  assert(prompt.includes('Sakura群聊') && prompt.includes('直接在群聊里回复'),
+    'parallel tells sisters to reply in the group, not main chat');
+  for (const marker of ['接力', '评审', '指挥官', '轮到你了'])
     assert(!prompt.includes(marker), `parallel prompt has no ${marker} template`);
 }
 
