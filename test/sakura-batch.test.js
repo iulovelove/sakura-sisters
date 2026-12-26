@@ -164,7 +164,7 @@ assert(app.includes('dispatch-progress') && css.includes('.msg.dispatch-progress
   fs.rmSync(dir2, { recursive: true, force: true });
   // wiring: identity defaults to profile （主页代发）, selector, receipt
   assert(app.includes("momentIdentity = momentsFilter || 'me'"), 'identity = profile');
-  assert(app.includes('data-moment-identity') && app.includes('以谁的身份发'), 'author selector');
+  assert(!app.includes('wx-identity-seg'), 'no identity switch strip'); assert(app.includes('wx-compose-head'), 'compose own page head');
   assert(app.includes('已以${authorName}的身份发到朋友圈'), 'receipt names author');
   assert(app.includes('idempotencyKey') && srv.includes('findByClientKey'),
     'post idempotency client+server');

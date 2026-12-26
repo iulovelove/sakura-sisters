@@ -149,3 +149,36 @@ assert(!SakuraChatTest.isEmojiCluster('好'), 'text not emoji');
 for (const id of ['plus-redpacket', 'plus-transfer', 'plus-poke', 'plus-location'])
   assert(appSrc.includes(id), 'plus panel has ' + id);
 console.log('emoji-grapheme-plus-panel ok');
+// 老公 12-26: 拍一拍一行「小凛拍了拍老公」/详情圆形/表情去框/节日保留去深浅
+{
+  const card = SakuraChatTest.parseCard('[Sakura拍一拍] 小凛拍了拍老公');
+  assert(card.actor === '小凛' && card.target === '老公', 'poke actor+target parsed');
+  assert(appSrc.includes("class=\"poke-line\""), 'poke one-line render');
+  assert(!appSrc.includes("poke: '拍一拍'"), 'poke no second line sub');
+  assert(cssSrc.includes('body[data-uiskin] .wx-member-av .avatar'), 'detail avatar round beats skin A');
+  assert(cssSrc.includes('.sticker-img{border-radius:0;background:transparent}'), 'sticker no frame');
+  assert(htmlSrc.includes('节日皮肤'), 'festival skin kept');
+  assert(!/theme-btn|more-theme/.test(htmlSrc + appSrc), 'dark/light toggle removed');
+  const autoSrc = fs.readFileSync(path.join(__dirname, '..', 'lib', 'automoments.js'), 'utf8');
+  assert(autoSrc.includes('RAW_ERROR_RE') && autoSrc.includes('cleanGenerated'), 'error comments silently skipped');
+  console.log('poke-oneline-detail-round-sticker-noframe ok');
+}
+// 老公 12-26: 发朋友圈单独一页，取消/发表顶栏两端，无身份条
+assert(appSrc.includes('wx-compose-head') && appSrc.includes('id="moment-cancel"'), 'compose cancel/send head');
+assert(!appSrc.includes('wx-identity-seg'), 'no identity strip in compose');
+assert(cssSrc.includes('.wx-moments.composing #moments-list{display:none}'), 'compose page hides feed');
+console.log('moments-compose-page ok');
+// 老公 12-26: 朋友圈背景缓存预加载不闪 + 溟月审查修
+assert(appSrc.includes('momentProfileCache') && appSrc.includes('preloadMomentAssets'), 'cover cache+preload');
+assert(appSrc.includes('src="${momentCoverSrc(coverAuthor)}"'), 'cover src synchronous in template');
+assert(cssSrc.includes('.wx-portrait{object-fit:cover'), 'cover fills visible');
+assert(cssSrc.includes('action-card.poke-bubble:only-child'), 'pure poke centered no avatar');
+assert(appSrc.includes("$('modal-box').scrollTop = 0"), 'compose scroll reset');
+console.log('moments-cover-cache ok');
+// 老公 12-26: 旧消息原始时间，历史同步不刷新时间
+assert(appSrc.includes("if (!ts) return '';"), 'fmtTime no ts blank not now');
+assert(!appSrc.includes('const d = ts ? new Date(ts) : new Date();'), 'fmtTime never now');
+assert(appSrc.includes('Math.min(prevTs, opts.ts)'), 'existing bubble keeps earliest ts');
+const museSrc = fs.readFileSync(path.join(__dirname, '..', 'lib', 'muse.js'), 'utf8');
+assert(museSrc.includes('e.createdAt') && museSrc.includes('e.sent_at'), 'history ts fields expanded');
+console.log('original-timestamp ok');

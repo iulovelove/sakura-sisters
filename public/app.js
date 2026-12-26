@@ -1346,7 +1346,10 @@ function addSys(text) {
   $('messages').appendChild(d); scrollBottom(); return d;
 }
 function fmtTime(ts) {
-  const d = ts ? new Date(ts) : new Date();
+  // 原始发送时间：没有时间戳就留空，绝不拿现在时间冒充旧消息
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (!Number.isFinite(d.getTime())) return '';
   const today = new Date().toDateString() === d.toDateString();
   return (today ? '' : (d.getMonth() + 1) + '/' + d.getDate() + ' ') +
     String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
@@ -1451,7 +1454,7 @@ function emojiOnlyClusters(content) {
 }
 function setBubble(bubble, text) {
   bubble.dataset.raw = text || '';
-  bubble.classList.remove('sticker-bubble', 'money-bubble', 'emoji-bubble');
+  bubble.classList.remove('sticker-bubble', 'money-bubble', 'emoji-bubble', 'poke-bubble');
   const { content, actions } = splitActionText(text);
   renderActionStrip(bubble, actions);
   if (!content) {
@@ -1581,15 +1584,21 @@ function paintCard(bubble, text) {
   if (!card) return false;
   const icons = { poke: '👉', redpacket: '🧧', transfer: '💸', location: '📍',
     sticker: card.emoji || '🌸', chain: '🔗', vote: '🗳' };
-  const titles = { poke: '拍了拍' + card.target, redpacket: '红包 ¥' + card.amount,
+  const titles = { poke: (card.actor || '老公') + '拍了拍' + card.target, redpacket: '红包 ¥' + card.amount,
     transfer: '转账 ¥' + card.amount + (card.target ? ' 给' + card.target : ''),
     location: card.place, sticker: card.label || '表情包',
     chain: '接龙：' + card.title, vote: '投票：' + card.question };
-  const subs = { poke: '拍一拍', redpacket: (card.note || '恭喜发财'),
+  const subs = { poke: '', redpacket: (card.note || '恭喜发财'),
     transfer: card.note || '转账',
     location: card.lat != null ? card.lat.toFixed(4) + ', ' + card.lng.toFixed(4) : '位置卡',
     sticker: '表情包，点开可收藏', chain: '点开参与接龙',
     vote: (card.options || []).join(' / ') + ' · 点开投票' };
+  if (card.kind === 'poke') {
+    // 微信式一行系统小条：「小凛拍了拍老公」，不要两行卡片。
+    bubble.classList.add('poke-bubble');
+    bubble.innerHTML = `<span class="poke-line">${escapeHtml(titles.poke)}</span>`;
+    return true;
+  }
   if (card.kind === 'sticker') {
     // 微信式大表情：无气泡底，Fluent 大图/自定义图片/GIF/姐妹头像，
     // 入场弹跳动画；点开可收藏/管理。
@@ -1743,6 +1752,13 @@ function addMsg(who, text, opts = {}) {
       if (opts.clientMsgId) existing.dataset.clientMsgId = opts.clientMsgId;
       if (opts.turnId) existing.dataset.turnId = opts.turnId;
       if (opts.id) existing.dataset.messageId = opts.id;
+      if (opts.ts) {
+        const prevTs = Number(existing.dataset.ts) || 0;
+        const origTs = prevTs ? Math.min(prevTs, opts.ts) : opts.ts;
+        existing.dataset.ts = String(origTs);
+        const timeEl = existing.querySelector('.msg-time');
+        if (timeEl) timeEl.textContent = fmtTime(origTs);
+      }
       const b = existing.querySelector('.bubble');
       if ((existing.dataset.pendingReply && !opts.pendingReply && (text || opts.media?.length)) ||
           (text && b.dataset.raw !== text && text.length >= (b.dataset.raw || '').length)) {
@@ -1769,7 +1785,7 @@ function addMsg(who, text, opts = {}) {
           media: SistersCache.dedupeMedia([...(prev.media || []), ...(candidate.media || [])]),
           clientMsgId: prev.clientMsgId || candidate.clientMsgId,
           turnId: prev.turnId || candidate.turnId, id: prev.id || candidate.id,
-          seq: prev.seq ?? candidate.seq, ts: prev.ts || candidate.ts }));
+          seq: prev.seq ?? candidate.seq, ts: prev.ts && candidate.ts ? Math.min(prev.ts, candidate.ts) : (prev.ts || candidate.ts) }));
       } catch {}
       b._mediaArea = area; b._wrap = existing;
       return b;
@@ -1799,16 +1815,16 @@ function addMsg(who, text, opts = {}) {
   const suffix = STAGE_LABEL[opts.stage] || '';
   if (who === 'me') {
     wrap.className = 'msg me';
-    wrap.innerHTML = `${myAvatarHtml()}<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
+    wrap.innerHTML = `${myAvatarHtml()}<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts || (opts.noScroll ? null : Date.now()))}</span></div><div class="bubble"></div><div class="media-area"></div>
       <div class="msg-actions">${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}${actBtn('act-recall', '撤回')}</div></div>`;
   } else {
     const s = sender;
     wrap.className = 'msg' + (wrap.dataset.dispatchProgress ? ' dispatch-progress' : '');
-    wrap.innerHTML = `${avatarHtml(s)}<div class="msg-body"><div class="msg-name">${escapeHtml(displayName(who, view === 'group'))}${suffix} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
+    wrap.innerHTML = `${avatarHtml(s)}<div class="msg-body"><div class="msg-name">${escapeHtml(displayName(who, view === 'group'))}${suffix} <span class="msg-time">${fmtTime(opts.ts || (opts.noScroll ? null : Date.now()))}</span></div><div class="bubble"></div><div class="media-area"></div>
       <div class="msg-actions">${actBtn('act-copy', '复制')}${actBtn('act-fav', '收藏')}${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}</div></div>`;
   }
   const bubble = wrap.querySelector('.bubble');
-  wrap.dataset.ts = String(opts.ts || Date.now());
+  wrap.dataset.ts = String(opts.ts || (opts.noScroll ? '' : Date.now()));
   if (opts.clientMsgId) wrap.dataset.clientMsgId = opts.clientMsgId;
   if (opts.id) wrap.dataset.messageId = opts.id;
   if (opts.pendingReply) {
@@ -3259,6 +3275,22 @@ function bindMomentCards() {
     };
   });
 }
+const momentProfileCache = (() => { try {
+  return JSON.parse(safeStore.get('sakura-moment-profiles') || '{}');
+} catch { return {}; } })();
+function momentCoverSrc(a) {
+  const c = momentProfileCache[a.id];
+  return c?.version ? '/api/moments/profiles/' + a.id + '/cover?v=' + c.version
+    : momentCoverDefault(a);
+}
+function preloadMomentAssets() {
+  // 背景/头像预加载进浏览器缓存，进朋友圈直接显示不闪（微信式）
+  for (const a of MOMENT_AUTHORS) {
+    for (const src of [momentCoverSrc(a), momentPortrait(a)]) {
+      const im = new Image(); im.decoding = 'async'; im.src = src;
+    }
+  }
+}
 function updateMomentCover() {
   const coverAuthor = momentAuthor(momentsFilter || momentCommentAuthor);
   const [color, signature] = profiles[coverAuthor.id];
@@ -3274,8 +3306,21 @@ function updateMomentCover() {
     const v = typeof profile.version === 'number' ? profile.version : 0;
     if (v < paintedVersion) return;
     paintedVersion = v;
+    if ('version' in profile || 'signature' in profile) {
+      momentProfileCache[coverAuthor.id] = { ...momentProfileCache[coverAuthor.id], ...profile };
+      safeStore.set('sakura-moment-profiles', JSON.stringify(momentProfileCache));
+    }
     const image = cover.querySelector('.wx-portrait');
-    image.src = profile.version ? url + '/cover?v=' + profile.version : momentCoverDefault(coverAuthor);
+    const nextSrc = profile.version ? url + '/cover?v=' + profile.version
+      : momentCoverDefault(coverAuthor);
+    image.onerror = () => { if (!image.src.endsWith(momentCoverDefault(coverAuthor)))
+      image.src = momentCoverDefault(coverAuthor); };
+    if (image.getAttribute('src') !== nextSrc) {
+      const pre = new Image();
+      pre.onload = () => { if (current()) image.src = nextSrc; };
+      pre.onerror = () => { if (current()) image.src = momentCoverDefault(coverAuthor); };
+      pre.src = nextSrc;
+    }
     image.classList.toggle('custom', !!profile.version);
     cover.style.background = 'linear-gradient(120deg,' + color + ',#fff 50%,' + color + ')';
     if ('signature' in profile) sign.textContent = profile.signature || signature;
@@ -3289,7 +3334,7 @@ function updateMomentCover() {
       toast('✅ 签名保存好啦');
     } catch (e) { toast('签名没保存成：' + friendlyError(e) + '，再试一次'); }
   }
-  paint({});
+  paint(momentProfileCache[coverAuthor.id] || {});
   const pending = api(url).then(paint).catch(e => toast(friendlyError(e)));
   sign.onclick = async () => {
     await pending;
@@ -3328,7 +3373,7 @@ async function openMoments(personId = '') {
   const coverAuthor = momentAuthor(momentsFilter || momentCommentAuthor);
   openModal(`<div class="moments wx-moments">
     <div class="wx-cover">
-      <img class="wx-portrait" alt="">
+      <img class="wx-portrait" alt="" src="${momentCoverSrc(coverAuthor)}" fetchpriority="high" decoding="async">
       <div class="wx-cover-bar"><button class="wx-cover-back" aria-label="返回" id="moment-back">‹ 返回</button>
         <span class="wx-cover-actions">
           <button class="wx-cover-cam wx-bell" id="moment-notify" aria-label="朋友圈提醒" title="提醒：点赞/评论/新动态">🔔<span class="wx-dot hidden" id="moment-notify-dot"></span></button>
@@ -3342,14 +3387,16 @@ async function openMoments(personId = '') {
           aria-label="${coverAuthor.id === 'me' ? '换我的头像' : '看资料'}">${momentAvatar(coverAuthor, 'wx-cover-av')}</button>
       </span>
     </div>
-    <button class="wx-sign" aria-label="编辑签名"></button>
+    <button class="wx-sign" aria-label="编辑签名">${escapeHtml(momentProfileCache[coverAuthor.id]?.signature || profiles[coverAuthor.id][1])}</button>
     <div class="wx-compose hidden" id="moments-compose">
-      <div class="seg wx-identity-seg" role="tablist" aria-label="以谁的身份发">
-        ${MOMENT_AUTHORS.map(a => `<button type="button" class="wx-identity ${a.id === momentIdentity ? 'on' : ''}" data-moment-identity="${a.id}">${a.name}</button>`).join('')}
+      <div class="wx-compose-head">
+        <button type="button" class="wx-compose-cancel" id="moment-cancel">取消</button>
+        <span class="grow"></span>
+        <button type="button" class="wx-compose-send" id="moment-send">发表</button>
       </div>
       <textarea id="moment-text" class="ta" rows="3" maxlength="2000" placeholder="分享这一刻，好友可见…"></textarea>
       <div class="grid9" id="moment-grid9">
-        <label class="add" title="添加图片/语音">＋
+        <label class="add" title="添加照片/语音">＋
           <input type="file" id="moment-files" accept="image/*,audio/*" multiple hidden>
         </label>
       </div>
@@ -3362,9 +3409,6 @@ async function openMoments(personId = '') {
       <div class="wx-compose-row">
         <button type="button" class="wx-pick" id="moment-emoji">😀 表情</button>
         <span id="moment-file-names" class="meta"></span>
-        <span class="grow"></span>
-        <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
-        <button class="btn btn-primary" id="moment-send">发表</button>
       </div>
     </div>
     <div id="moments-list" class="wx-list"><div class="session-empty">加载动态…</div></div>
@@ -3374,8 +3418,6 @@ async function openMoments(personId = '') {
     if (!b) return;
     momentsFilter = b.dataset.profile || '';
     momentIdentity = momentsFilter || 'me';
-    document.querySelectorAll('.wx-identity[data-moment-identity]').forEach(x =>
-      x.classList.toggle('on', x.dataset.momentIdentity === momentIdentity));
     momentsPosts = [];
     refreshMoments();
     $('modal-box').scrollTop = 0;
@@ -3387,12 +3429,6 @@ async function openMoments(personId = '') {
     momentsPosts = [];
     refreshMoments();
   };
-  document.querySelectorAll('.wx-identity[data-moment-identity]').forEach(b => b.onclick = () => {
-    momentIdentity = b.dataset.momentIdentity;
-    document.querySelectorAll('.wx-identity[data-moment-identity]').forEach(x =>
-      x.classList.toggle('on', x === b));
-    toast('将以' + momentIdentityName() + '的身份发动态/点赞/评论');
-  });
   let momentLoc = false, momentRemind = false;
   $('moment-loc').onclick = () => {
     momentLoc = !momentLoc;
@@ -3431,7 +3467,7 @@ async function openMoments(personId = '') {
         SISTERS.map(x => '@' + x.name).join(' ') + ' 来看看';
     const files = [...$('moment-files').files].slice(0, 9);
     if (!text && !files.length) { toast('先写点内容或选图片'); return; }
-    e.currentTarget.disabled = true;
+    e.currentTarget.disabled = true; $('moment-cancel').disabled = true;
     const idempotencyKey = crypto.randomUUID();
     try {
       const uploadIds = [];
@@ -3460,6 +3496,7 @@ async function openMoments(personId = '') {
       $('moment-text').value = ''; $('moment-files').value = '';
       $('moment-file-names').textContent = '';
       $('moments-compose').classList.add('hidden');
+      document.querySelector('.wx-moments')?.classList.remove('composing');
       momentsFilter = author;
       // 自己发的（哪怕代姐妹身份）不提醒自己：只抑制这一条，
       // 不动水位，免得顺手清掉别的姐妹的未读
@@ -3470,13 +3507,16 @@ async function openMoments(personId = '') {
       toast(`已以${authorName}的身份发到朋友圈 🌸`);
       loadMoments();
     } catch (err) { toast('发动态失败：' + friendlyError(err) + '（内容已保留，可重试）'); }
-    finally { const b = $('moment-send'); if (b) b.disabled = false; }
+    finally { const b = $('moment-send'); if (b) b.disabled = false; const c = $('moment-cancel'); if (c) c.disabled = false; }
   };
-  const focusCompose = () => { $('moments-compose')?.classList.remove('hidden'); $('moment-text')?.focus(); };
+  let momentsScrollTop = 0;
+  const focusCompose = () => { momentsScrollTop = $('modal-box').scrollTop; document.querySelector('.wx-moments')?.classList.add('composing'); $('moments-compose')?.classList.remove('hidden'); $('modal-box').scrollTop = 0; $('moment-text')?.focus(); };
+  $('moment-cancel').onclick = () => { document.querySelector('.wx-moments')?.classList.remove('composing'); $('moments-compose')?.classList.add('hidden'); $('modal-box').scrollTop = momentsScrollTop; };
   $('moment-cam').onclick = focusCompose;
   $('moment-emoji').onclick = () =>
     openEmojiPanel({ insert: e => insertAtCursor($('moment-text'), e) });
   $('moment-notify').onclick = () => openMomentsNotify();
+  preloadMomentAssets();
   refreshMoments(); refreshMomentsNotify();
 }
 // ---- 朋友圈提醒照微信：自己发的不提醒自己；别人发新动态 -> 入口红点；

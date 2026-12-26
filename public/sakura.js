@@ -149,8 +149,8 @@
     const mm = /^@([^\s@]{1,30})\s+(?=\[Sakura)/.exec(s);
     if (mm) { mention = mm[1]; s = s.slice(mm[0].length); }
     let m;
-    if ((m = /^\[Sakura拍一拍\]\s*.{1,20}拍了拍(.+)$/.exec(s)))
-      return { kind: 'poke', target: m[1].trim(), mention };
+    if ((m = /^\[Sakura拍一拍\]\s*(.{1,20}?)拍了拍(.+)$/.exec(s)))
+      return { kind: 'poke', actor: m[1].trim(), target: m[2].trim(), mention };
     if ((m = /^\[Sakura红包\]\s*¥([\d.]+)\s*·\s*([^\n（]+)/.exec(s)))
       return { kind: 'redpacket', amount: m[1], note: m[2].trim(), mention };
     if ((m = /^\[Sakura转账\]\s*¥([\d.]+)(?:\s*给([^\s·（]+))?(?:\s*·\s*([^\n（]+))?/.exec(s)))

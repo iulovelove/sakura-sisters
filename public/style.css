@@ -2342,3 +2342,54 @@ body[data-uiskin="b"] .wx-switch.on{background:#ec4899}
 .wx-member-add .wx-add-circle{font-weight:300}
 .wx-members-card{padding:0}
 .wx-row-static .wx-row-label{flex:none}
+
+/* 老公 12-26: 拍一拍一行系统小条；详情页头像圆形压过 A 皮肤方头像；
+   表情包去框（图本身透明底，无圆角无底色） */
+.bubble.poke-bubble,.action-card.poke-bubble{background:transparent!important;
+  border:none!important;box-shadow:none!important;padding:2px 0;text-align:center}
+.poke-line{display:inline-block;color:var(--meta,#888);font-size:13px;line-height:1.5;
+  background:rgba(128,128,128,.12);border-radius:99px;padding:3px 14px;white-space:nowrap}
+.action-strip:has(.poke-bubble){align-items:center;width:100%}
+body[data-uiskin] .wx-member-av .avatar,body[data-uiskin] .wx-member-av .avatar-img{
+  border-radius:50%}
+.sticker-img{border-radius:0;background:transparent}
+.chat-card-sticker{background:transparent!important;border:none!important;box-shadow:none!important}
+.msg:has(>.msg-body>.bubble.poke-bubble){justify-content:center}
+.msg:has(>.msg-body>.bubble.poke-bubble)>.avatar,
+.msg:has(>.msg-body>.bubble.poke-bubble) .msg-name,
+.msg:has(>.msg-body>.bubble.poke-bubble) .msg-actions{display:none}
+.msg:has(>.msg-body>.bubble.poke-bubble) .msg-body{align-items:center}
+
+/* 老公 12-26: 发朋友圈单独一页微信式：不看其他人动态，取消/发表顶栏两端，
+   无身份切换条 */
+.wx-moments.composing .wx-cover,.wx-moments.composing .wx-sign,
+.wx-moments.composing #moments-list{display:none}
+.wx-moments.composing .wx-compose{margin:0;padding:0 0 24px;min-height:100dvh;
+  background:var(--card,#fff);box-sizing:border-box}
+body[data-uiskin="c"] .wx-moments.composing .wx-compose{background:#101014}
+.wx-compose-head{display:flex;align-items:center;justify-content:space-between;
+  padding:calc(10px + env(safe-area-inset-top,0px)) 16px 10px}
+.wx-compose-head .grow{flex:1}
+.wx-compose-cancel{background:none;border:none;color:var(--text);font-size:16px;
+  padding:8px 4px;cursor:pointer;min-height:44px}
+.wx-compose-send{background:#07c160;color:#fff;border:none;border-radius:6px;
+  font-size:15px;font-weight:600;padding:8px 20px;cursor:pointer;min-height:40px}
+body[data-uiskin="b"] .wx-compose-send{background:#ec4899}
+.wx-compose-send:disabled{opacity:.5}
+
+/* 溟月审查修 + 朋友圈背景：纯拍一拍居中无头像；发表按钮尺寸；
+   背景图铺满可见不闪 */
+.msg:has(>.msg-body>.bubble.hidden):has(.action-strip>.action-card.poke-bubble:only-child){
+  justify-content:center;align-self:center}
+.msg:has(>.msg-body>.bubble.hidden):has(.action-strip>.action-card.poke-bubble:only-child)>.avatar,
+.msg:has(>.msg-body>.bubble.hidden):has(.action-strip>.action-card.poke-bubble:only-child) .msg-name,
+.msg:has(>.msg-body>.bubble.hidden):has(.action-strip>.action-card.poke-bubble:only-child) .msg-actions{display:none}
+.msg:has(>.msg-body>.bubble.poke-bubble){align-self:center}
+.poke-line{white-space:normal;max-width:min(320px,78vw);text-align:center}
+#moment-send{padding:8px 20px;font-size:15px;border-radius:6px}
+body[data-uiskin="b"] #moment-send{border-radius:99px}
+.wx-moments.composing .wx-compose{min-height:calc(100dvh - 30px)}
+.sticker-avatar .avatar,.sticker-avatar .avatar-img{border-radius:50%}
+.wx-portrait{object-fit:cover;object-position:50% 20%}
+.wx-cover{background:linear-gradient(150deg,#f9a8d4,#a78bfa,#60a5fa)}
+body[data-uiskin] .sticker-avatar .avatar,body[data-uiskin] .sticker-avatar .avatar-img{border-radius:50%}

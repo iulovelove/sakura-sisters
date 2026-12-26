@@ -5,8 +5,7 @@ const fs = require('fs');
 const app = fs.readFileSync('public/app.js', 'utf8');
 // 1. 消息 wrap 的 data-identity(JSON) 与朋友圈身份按钮必须不同名、选择器限定
 assert(!app.includes("querySelectorAll('[data-identity]')"), 'no unscoped data-identity binding');
-assert(app.includes('data-moment-identity="${a.id}"'), 'identity buttons renamed');
-assert(app.includes("querySelectorAll('.wx-identity[data-moment-identity]')"), 'identity binding scoped');
+assert(!app.includes('data-moment-identity'), 'identity switch strip removed');
 assert(app.includes('wrap.dataset.identity = JSON.stringify'), 'msg identity kept');
 // 2. 封面默认图不取自定义头像
 assert(app.includes('momentCoverDefault(coverAuthor)'), 'cover uses default, not avatar');
