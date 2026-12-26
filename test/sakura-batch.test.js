@@ -18,7 +18,7 @@ const S = require('../public/sakura');
 // 1. Rename Sakura, 樱璃小筑 subtitle; repo/package name untouched
 assert(html.includes('<title>Sakura · 樱璃小筑</title>'), 'title Sakura');
 assert(html.includes('content="Sakura"'), 'apple title Sakura');
-assert(html.includes('<h1>Sakura</h1>') && html.includes('樱璃小筑 · 五姐妹都在这里'), 'login brand+subtitle');
+assert(html.includes('<h1>Sakura</h1>') && html.includes('樱 璃 小 筑'), 'login brand+subtitle');
 assert(manifest.name === 'Sakura · 樱璃小筑' && manifest.short_name === 'Sakura', 'manifest Sakura');
 assert(sw.includes("data.title || 'Sakura'"), 'push default title Sakura');
 assert(read('lib/notify.js').includes("group: 'Sakura'"), 'bark group Sakura');
@@ -77,7 +77,7 @@ assert(S.VOICE_TRANSCRIPT_NOTICE.includes('Fish 通道'), 'ASR channel stated');
 // wiring
 for (const fn of ['pokeSister', 'openMoneyCard', 'openLocationCard', 'openVoiceToText',
   'openPlusMenu', 'renderQuoteBar', 'act-recall', 'sakura-pinned-chats',
-  'sakura-muted-chats', 'sakura-status', 'voice-to-text', 'chatBadge'])
+  'sakura-muted-chats', 'sakura-status', 'voice-menu-text', 'chatBadge'])
   assert(app.includes(fn), `app wires ${fn}`);
 assert(app.includes("searchByPerson(data.results, searchSister)"), 'search filter guard');
 assert(html.includes('id="quote-bar"'), 'quote bar');

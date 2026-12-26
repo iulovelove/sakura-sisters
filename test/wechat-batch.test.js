@@ -86,6 +86,14 @@ const S = require('../public/sakura');
     assert(app.includes(fn), 'moments wiring ' + fn);
   assert(html.includes('id="rail-moments-dot"') && html.includes('id="head-moments-dot"'),
     'red dots in rail+head');
+  // 红点归属（老公 2026-12-26）: 他的未读通知数字不挂姐妹单聊顶部；
+  // 单聊顶部只小红点不带数字（她的新动态），数字只在他的入口。
+  assert(app.includes('momentsNewPostBy[view]') && app.includes("head.textContent = ''"),
+    'head dot is numberless per-sister new-post dot');
+  assert(!app.includes("for (const id of ['rail-moments-dot', 'head-moments-dot'])"),
+    'user notify count no longer painted on sister header');
+  assert(app.includes('members-moments-dot') && app.includes('我的朋友圈'),
+    'user notify count on members page my-moments row');
 }
 
 // ---- 2. 纯函数：表情包/接龙/投票卡、倒数、节日皮肤 ----

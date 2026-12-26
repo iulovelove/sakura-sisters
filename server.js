@@ -801,6 +801,34 @@ async function attachReplyMediaToMoment(author, replyMedia) {
   }
   return out;
 }
+// 姐妹私聊互聊真投递：【私聊:id】把话送进对方单聊，她自然回复
+// （回复同样走标记执行，可再私聊回来）。同对姐妹 5 分钟冷却防
+// 互相触发刷屏/死循环；投递异步不挡当前气泡，回执先行。
+const sisterDmCooldown = new Map();
+function deliverSisterDm(author, target, text) {
+  if (!target || target === author || !canReceive(target)) return false;
+  const pair = [author, target].sort().join('|');
+  if (Date.now() - (sisterDmCooldown.get(pair) || 0) < 5 * 60e3) return false;
+  sisterDmCooldown.set(pair, Date.now());
+  const from = SISTERS.find(x => x.id === author)?.name || author;
+  setTimeout(async () => {
+    let ctx = null;
+    try {
+      ctx = await contextFor(target, {});
+      const reply = await sendChatQueued(target, null,
+        ctx.prefix + `[姐妹私聊] ${from}私聊你说：「${text}」` +
+        '像真人姐妹聊天一样自然回她一句，可以撒娇拌嘴分享生活；' +
+        '想回私聊就写【私聊:' + author + '】你的话【/私聊】，不想回标记就直接说话。',
+        { timeoutMs: 240000 });
+      ctx.commit();
+      recordOwnReply(await applySisterMomentActions(target, reply));
+      recordUsage(target, reply.length);
+    } catch (e) {
+      if (ctx) { if (e.sent) ctx.commit(); else ctx.rollback(); }
+    }
+  }, 1500 + Math.random() * 4000).unref?.();
+  return true;
+}
 async function applySisterMomentActions(author, text, replyMedia = []) {
   if (!momentActions.hasMomentAction(text)) return text;
   const { text: out, actions } = await momentActions.applyMomentActions(
@@ -824,6 +852,15 @@ async function applySisterMomentActions(author, text, replyMedia = []) {
       addComment: (postId, a, t, clientKey) =>
         moments.addComment(postId, { author: a, text: t, clientKey }),
       attachMedia: a => attachReplyMediaToMoment(a, replyMedia),
+      like: (postId, a) => moments.setLike(postId, a, true),
+      setProfile: (a, patch) => {
+        const cur = prefsStore.get().prefs;
+        prefsStore.update({ profiles: { ...cur.profiles,
+          [a]: { ...(cur.profiles[a] || {}), ...patch } } });
+        return true;
+      },
+      setGroupAnnounce: t => { prefsStore.update({ groupAnnounce: t }); return true; },
+      dm: (a, target, t) => deliverSisterDm(a, target, t),
     });
   if (actions.some(a => a.ok && !a.duplicate))
     console.log('[moments] sister self-post', author,
@@ -1116,7 +1153,7 @@ async function contextFor(sisterId, body) {
   // 朋友圈自助发帖约定：每姐妹每会话注入一次（含凌霜/溟月外部成员，
   // 群聊各模式都经 contextFor）。新 key 保证老会话也会补注入一次，
   // 姐妹不会再说没有自助发帖通道。
-  const momentKey = 'moments-selfpost-v1:' + sessionKey;
+  const momentKey = 'sister-capabilities-v2:' + sessionKey;
   let momentPrefix = '';
   if (!sent.has(momentKey)) {
     momentPrefix = momentActions.MOMENT_CONVENTION;
@@ -1671,8 +1708,10 @@ const server = http.createServer(async (req, res) => {
             }
             messages = (externalChats[id] || []).slice(-200);
           } else try {
+            const histLimit = Math.min(500, Math.max(40,
+              Number(url.searchParams.get('limit')) || 40));
             messages = await withDeadline(
-              withConn(id, c => muse.fetchHistory(c, sid, 40), { retry: true }),
+              withConn(id, c => muse.fetchHistory(c, sid, histLimit), { retry: true }),
               HISTORY_DEADLINE_MS,
               () => Object.assign(new Error('历史拉取超时'), { status: 504 }));
             lastGoodHistory.set(cacheKey, messages);

@@ -90,7 +90,7 @@ assert.strictEqual(
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 
   // ---- 服务端接线：约定注入 + 各落点 ----
-  for (const needle of ['moments-selfpost-v1', 'MOMENT_CONVENTION',
+  for (const needle of ['sister-capabilities-v2', 'MOMENT_CONVENTION',
     'applySisterMomentActions(id, finalReply, replyMedia)',
     'applySisterMomentActions(sis.id, finalReply, replyMedia)',
     'applySisterMomentActions(sis.id, reply, turn.media',
@@ -174,4 +174,66 @@ assert.strictEqual(
     srv.kill(); mock.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+})().catch(e => { console.error(e); process.exit(1); });
+
+// ---- 五位成员统一能力通道（老公 2026-12-26: 每个人都要会操作）----
+// 每人逐个走: 发朋友圈带图/评论/点赞/相册/红包/转账/拍一拍/位置/
+// 表情包/接龙/投票/签名/状态/群昵称/群公告/私聊互聊，真落数据有回执。
+(async () => {
+  const store = new MomentsStore(fs.mkdtempSync(path.join(os.tmpdir(), 'sister-actions-')));
+  const seed = store.create({ author: 'me', text: '老公的动态', media: [] }).post;
+  const profiles = {}; let announce = ''; const dms = [];
+  const deps = {
+    createPost: (a, t, k, media) => store.create({ author: a, text: t, media, clientKey: k }),
+    addComment: (id, a, t, k) => store.addComment(id, { author: a, text: t, clientKey: k }),
+    attachMedia: async () => [{ id: 'img1', kind: 'image', mime: 'image/webp', name: 'x.webp' }],
+    like: (id, a) => store.setLike(id, a, true),
+    setProfile: (a, patch) => { profiles[a] = { ...(profiles[a] || {}), ...patch }; return true; },
+    setGroupAnnounce: t => { announce = t; return true; },
+    dm: (a, target, t) => { dms.push([a, target, t]); return true; },
+  };
+  for (const id of ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue']) {
+    const other = id === 'moli' ? 'takagi' : 'moli';
+    const text = `日常分享【朋友圈】${id} 的日常【/朋友圈】` +
+      `【朋友圈评论:${seed.id}】${id} 评论老公【/朋友圈评论】【点赞:${seed.id}】` +
+      `【相册】${id} 的照片【/相册】【红包:5.20:生日快乐】【转账:6.66:老公:奶茶钱】` +
+      `【拍一拍:老公】【位置:樱璃小筑】【表情包:抱抱】【接龙:晚安接龙】` +
+      `【投票:今晚吃什么|火锅|寿司】【签名:${id} 的签名】【状态:在线】` +
+      `【群昵称:${id}酱】【群公告:今晚一起看电影】` +
+      `【私聊:${other}】姐姐想你啦【/私聊】`;
+    const r = await ma.applyMomentActions(id, text, deps);
+    assert(r.actions.every(a => a.ok), id + ' all channels ok: ' +
+      JSON.stringify(r.actions));
+    assert(r.text.includes('已发到朋友圈') && r.text.includes('带 1 张图'), id + ' post+image receipt');
+    assert(r.text.includes('已评论朋友圈') && r.text.includes('已点赞'), id + ' comment+like receipt');
+    assert(r.text.includes('已放进共同相册'), id + ' album receipt');
+    assert(r.text.includes('[Sakura红包] ¥5.20') && r.text.includes('[Sakura转账] ¥6.66'),
+      id + ' money cards');
+    assert(r.text.includes('拍了拍老公') && r.text.includes('[Sakura位置]'), id + ' poke+location');
+    assert(r.text.includes(`pack:${id}-3`), id + ' own sticker pack');
+    assert(r.text.includes('[Sakura接龙]') && r.text.includes('[Sakura投票]'), id + ' chain+vote');
+    assert(r.text.includes('签名改好啦') && r.text.includes('群公告更新啦'), id + ' profile+announce');
+    assert(r.text.includes('已私聊' + other), id + ' dm receipt');
+    assert(!/【(朋友圈|相册|私聊|红包|点赞)/.test(r.text), id + ' no raw markers left');
+  }
+  const after = store.list({ viewer: 'me', limit: 50 });
+  assert.strictEqual(after.find(p => p.id === seed.id).likes.length, 5, 'five likes landed');
+  assert.strictEqual(after.find(p => p.id === seed.id).comments.length, 5, 'five comments landed');
+  assert.strictEqual(dms.length, 5, 'five dms delivered');
+  assert.strictEqual(announce, '今晚一起看电影');
+  for (const id of ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue'])
+    assert(profiles[id].signature && profiles[id].status && profiles[id].groupNick,
+      id + ' profile landed');
+  // 相册无图不假装放好
+  const noImg = await ma.applyMomentActions('moli', '【相册】没图【/相册】',
+    { ...deps, attachMedia: async () => [] });
+  assert(noImg.text.includes('要带图才能放') && !noImg.actions[0].ok, 'album needs image');
+  // 约定覆盖全部能力 + 自主真人行为
+  for (const kw of ['发朋友圈', '点赞', '共享相册', '红包', '转账', '拍一拍',
+    '表情包', '位置卡', '接龙', '投票', '签名', '群公告', '私聊',
+    '不要刷屏', '不要固定排班', '避开12:00-13:00午睡'])
+    assert(ma.MOMENT_CONVENTION.includes(kw), 'convention covers ' + kw);
+  assert(serverSrc.includes("sister-capabilities-v2"), 'convention v2 injected to all five');
+  assert(serverSrc.includes('deliverSisterDm'), 'dm channel wired in server');
+  console.log('sister-actions ok');
 })().catch(e => { console.error(e); process.exit(1); });

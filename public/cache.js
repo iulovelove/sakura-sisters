@@ -117,10 +117,72 @@
     const deduped = dedupeMedia(kept);
     return deduped.length ? deduped : undefined;
   }
+  // Voice-only send echo （老公 2026-12-26): upstream history returns
+  // the auto-transcript glued to our empty-text attachment boilerplate,
+  // sometimes as a separate user entry after her reply. The suffix
+  // proves he typed nothing, so the transcript must never render as
+  // its own bubble next to / below the voice bar.
+  const ATTACHMENT_BOILERPLATE = /\s*请查看并处理我上传的附件。?\s*$/;
+  function isAudioMedia(c) {
+    return c?.kind === 'audio' || /^audio\//.test(c?.mime || '') ||
+      /\.(webm|m4a|mp3|wav|ogg|aac|flac)$/i.test(c?.name || c?.source?.path || '');
+  }
+  const hasAudioMedia = m => (m?.media || []).some(isAudioMedia);
+  const isUserMsg = m => m && (m.role === 'user' || m.who === 'me');
+  // Transcript-only echo entry (no voice bar of its own).
+  function isVoiceTranscriptEcho(m) {
+    // 溟月审查 M1: 仅套话结尾不够——必须带转写正文（套话前有字），
+    // 用户真打一句"请查看并处理我上传的附件。"不算回声、不吞。
+    if (!isUserMsg(m) || hasAudioMedia(m)) return false;
+    const t = String(m.text || '');
+    return ATTACHMENT_BOILERPLATE.test(t) &&
+      t.replace(ATTACHMENT_BOILERPLATE, '').trim().length > 0;
+  }
+  // The voice bubble an echo belongs to: nearest earlier user audio
+  // message, her reply may sit between them.
+  function voiceEchoTarget(list, m) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const x = list[i];
+      if (!isUserMsg(x) || !hasAudioMedia(x)) continue;
+      if (x.ts && m.ts && Math.abs(m.ts - x.ts) > 30 * 60e3) continue;
+      return i;
+    }
+    return -1;
+  }
+  // Duplicate voice bar under a fresh id/seq （截图 u2: transcript echo
+  // carrying the same audio file). Same audio identity + both
+  // voice-only + close in time = one bar; distinct recordings have
+  // distinct timestamped names/keys and survive.
+  function isDuplicateVoiceBar(a, b) {
+    if (!isUserMsg(a) || !isUserMsg(b)) return false;
+    if ((a.text || '').trim() || (b.text || '').trim()) return false;
+    const aKeys = (a.media || []).filter(isAudioMedia).flatMap(mediaKeys);
+    const bKeys = (b.media || []).filter(isAudioMedia).flatMap(mediaKeys);
+    if (!aKeys.length || !bKeys.length || !aKeys.some(k => bKeys.includes(k))) return false;
+    // 溟月审查 M2: 两次真发送（不同 clientMsgId）不折叠；同录音
+    // 隔久重发（>2 分钟且 id 不同）保留，只有紧邻重投才折叠。
+    if (a.clientMsgId && b.clientMsgId && a.clientMsgId !== b.clientMsgId) return false;
+    if (a.ts && b.ts) {
+      const dt = Math.abs(a.ts - b.ts);
+      if (a.id && b.id && a.id !== b.id) return dt <= 2 * 60e3;
+      return dt <= 30 * 60e3;
+    }
+    return true;
+  }
+  function foldVoiceEcho(prev, m) {
+    const out = { ...prev, media: dedupeMedia([...(prev.media || []), ...(m.media || [])]) };
+    if (Number.isFinite(m.seq))
+      out.seq = Number.isFinite(prev.seq) ? Math.max(prev.seq, m.seq) : m.seq;
+    if (!out.id && m.id) out.id = m.id;
+    return out; // text stays the voice bubble's (empty), never transcript
+  }
   function cleanMessage(m) {
     if (!m || typeof m !== 'object') return null;
-    const text = typeof m.text === 'string'
-      ? (Markdown?.stripHiddenContext(m.text) ?? m.text).slice(0, MAX_TEXT) : '';
+    let rawText = typeof m.text === 'string' ? m.text : '';
+    // Voice bar + transcript in one entry: keep the bar, drop transcript.
+    if (isUserMsg(m) && hasAudioMedia(m) && ATTACHMENT_BOILERPLATE.test(rawText))
+      rawText = '';
+    const text = (Markdown?.stripHiddenContext(rawText) ?? rawText).slice(0, MAX_TEXT);
     const media = cleanMedia(m.media);
     // Delivered-but-timed-out send: a pending-reply placeholder keeps the
     // user's place until the late reply syncs in and replaces it. It is
@@ -279,6 +341,35 @@
     return short.length >= 40;
   }
   const isTruncatedCopy = isPrefixCopy; // same fold, both names kept
+  // Same reply, two shapes （老公 2026-12-26 小凛截图）: live bubble is
+  // long text + image; after backgrounding, history reconcile returns
+  // the same image under a short caption （五姐妹动态合照） with fresh
+  // id/seq. Texts neither equal nor containing each other, so media
+  // match + strong-id guard both let it through and the reply showed
+  // twice. Shared media + one short caption + close in time = replay
+  // segment of the long reply. Two long texts sharing an image, a
+  // repeat request in between, or far-apart copies stay separate.
+  function isMediaReplayCopy(a, b, between) {
+    if (!a || !b || !sameSpeaker(a, b) || !isAssistant(a) || !isAssistant(b)) return false;
+    if (a.stage && b.stage && a.stage !== b.stage) return false;
+    if (a.turnId && b.turnId && a.turnId !== b.turnId) return false;
+    const aKeys = (a.media || []).flatMap(mediaKeys);
+    const bKeys = (b.media || []).flatMap(mediaKeys);
+    if (!aKeys.length || !bKeys.length || !aKeys.some(k => bKeys.includes(k))) return false;
+    const ta = identityText(a.text), tb = identityText(b.text);
+    const [short, long] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+    if (short.length > 40 || long.length < 20) return false;
+    // A user turn between usually means a real follow-up round: only
+    // a caption-shaped fragment (short, no sentence punctuation) may
+    // still fold; a sentence reply on the same image is kept
+    // (溟月审查: 同图追问回答不能被吞）。
+    if ((between || []).some(x => (x.role === 'user' || x.who === 'me') &&
+        REPEAT_REQUEST.test(x.text || ''))) return false;
+    if ((between || []).some(x => x.role === 'user' || x.who === 'me') &&
+        (short.length > 20 || /[。！？.!?…~]$/.test(short))) return false;
+    if (a.ts && b.ts) return Math.abs(a.ts - b.ts) <= 5 * 60e3; // 溟月 M3: 窗口缩短
+    return true; // same media + caption shape is proof enough
+  }
   // A real assistant reply supersedes a pending-reply placeholder from
   // a delivered-but-timed-out send: same sister, reply not older than
   // the placeholder (ts/seq guards keep refetched old history from
@@ -298,17 +389,28 @@
   const maxSeqOf = list => list.reduce((a, x) =>
     Number.isFinite(x.seq) ? Math.max(a ?? -Infinity, x.seq) : a, null);
   function mergeTwo(prev, m) {
+    // Voice echo merging into its bar (media-key match): the longer
+    // transcript text must not win over the empty voice bubble.
+    if (isUserMsg(prev) && hasAudioMedia(prev) &&
+        ATTACHMENT_BOILERPLATE.test(m.text || '')) return foldVoiceEcho(prev, m);
     const userWrapper = prev.clientMsgId && m.role === 'user' &&
       m.text.length > prev.text.length && m.text.includes(prev.text);
+    // 溟月 M3: 同图短标题折叠时保留短标题文字（附在长文末行），不丢内容
+    const mediaReplay = isMediaReplayCopy(prev, m, []);
+    const longText = identityText(m.text).length >= identityText(prev.text).length ? m.text : prev.text;
+    const shortText = longText === m.text ? prev.text : m.text;
+    const preserved = mediaReplay && shortText && !longText.includes(shortText.trim())
+      ? longText.replace(/\s+$/, '') + '\n' + shortText.trim() : longText;
     const out = { ...prev, ...m,
       text: userWrapper ? prev.text
         : m.replaced ? m.text // correction beats longer stale copy
-        : (identityText(m.text).length >= identityText(prev.text).length ? m.text : prev.text),
+        : preserved,
       clientMsgId: prev.clientMsgId || m.clientMsgId,
       turnId: prev.turnId || m.turnId, who: prev.who || m.who,
       stage: prev.stage || m.stage,
       id: prev.id || m.id,
-      seq: Number.isFinite(prev.seq) ? prev.seq : m.seq,
+      seq: Number.isFinite(prev.seq) && Number.isFinite(m.seq) ? Math.max(prev.seq, m.seq)
+        : (Number.isFinite(prev.seq) ? prev.seq : m.seq),
       media: dedupeMedia([...(prev.media || []), ...(m.media || [])]),
       options: (m.options?.length ? m.options : prev.options),
       ts: prev.ts && m.ts ? Math.min(prev.ts, m.ts) : (prev.ts || m.ts) };
@@ -323,9 +425,17 @@
   // message); seq breaks near-ties (server order within a session);
   // otherwise stable — existing rendered order never churns.
   function compareOrder(a, b) {
-    if (a.ts && b.ts && Math.abs(a.ts - b.ts) > 2000) return a.ts - b.ts;
-    if (sameSpeaker(a, b) && Number.isFinite(a.seq) && Number.isFinite(b.seq) && a.seq !== b.seq)
+    // Server seq is the session's true order; client ts (optimistic
+    // bubble stamped at send, history ts from upstream) skews and
+    // made records 串行 after background return. Seq wins when both
+    // sides have it — except group stage bubbles from different
+    // sisters, whose seqs come from different sessions and are
+    // incomparable (plan900/work12/summary901 must stay ts-ordered).
+    const crossSisterStage = (a.stage || b.stage) && !sameSpeaker(a, b) &&
+      isAssistant(a) && isAssistant(b);
+    if (!crossSisterStage && Number.isFinite(a.seq) && Number.isFinite(b.seq) && a.seq !== b.seq)
       return a.seq - b.seq;
+    if (a.ts && b.ts && Math.abs(a.ts - b.ts) > 2000) return a.ts - b.ts;
     if (a.ts && b.ts && a.ts !== b.ts) return a.ts - b.ts;
     return 0;
   }
@@ -343,6 +453,29 @@
     const out = (existing || []).map(m => ({ ...m, media: dedupeMedia(m.media || []) }));
     for (const raw of incoming || []) {
       const m = cleanMessage(raw); if (!m) continue;
+      // Transcript echo entry folds into its voice bar even though her
+      // reply sits between and id/seq differ — never a second bubble.
+      if (isVoiceTranscriptEcho(m)) {
+        const vi = voiceEchoTarget(out, m);
+        if (vi >= 0) { out[vi] = foldVoiceEcho(out[vi], m); continue; }
+        m.text = m.text.replace(ATTACHMENT_BOILERPLATE, '').trim();
+        if (!m.text) continue;
+      }
+      // Duplicate voice bar: history copy of the optimistic upload may
+      // carry a renamed file (no shared media key). One optimistic
+      // (clientMsgId, no server seq yet) + one server copy, close in
+      // time, both voice-only -> same bar. An already-sequenced bar
+      // never absorbs a different seq, so two real voices survive.
+      if (isUserMsg(m) && !m.text && hasAudioMedia(m) && Number.isFinite(m.seq)) {
+        const vi = out.findIndex(x => isUserMsg(x) && !x.text && hasAudioMedia(x) &&
+          x.clientMsgId && !Number.isFinite(x.seq) &&
+          (!x.ts || !m.ts || Math.abs(x.ts - m.ts) <= 10 * 60e3));
+        if (vi >= 0) { out[vi] = foldVoiceEcho(out[vi], m); continue; }
+      }
+      if (isUserMsg(m) && !m.text && hasAudioMedia(m)) {
+        const vi = out.findIndex(x => isDuplicateVoiceBar(x, m));
+        if (vi >= 0) { out[vi] = foldVoiceEcho(out[vi], m); continue; }
+      }
       let idx = out.findIndex(x => sameMessage(x, m));
       if (idx < 0) // late reply replaces the timeout placeholder in place
         idx = out.findIndex((x, i) => pendingSupersededBy(x, m, maxSeqOf(out.slice(0, i))));
@@ -352,7 +485,7 @@
           if (!sameSpeaker(x, m) || !x.text) continue;
           // Replay copy with a fresh id/seq folds despite the id
           // contradiction — checked before the strong-id guard.
-          if (isReplayCopy(x, m, out.slice(i + 1)) || isTruncatedCopy(x, m) || isPrefixCopy(x, m)) { idx = i; break; }
+          if (isReplayCopy(x, m, out.slice(i + 1)) || isTruncatedCopy(x, m) || isPrefixCopy(x, m) || isMediaReplayCopy(x, m, out.slice(i + 1))) { idx = i; break; }
           if (strongContradiction(x, m)) continue;
           if (isTextCopy(x, m)) { idx = i; break; }
           if (x.text === m.text && (x.clientMsgId || x.turnId || !messageKey(x)) &&
@@ -418,8 +551,23 @@
           .flatMap(x => (x.media || []).flatMap(mediaKeys)));
         if (keys.every(k => userKeys.has(k))) continue;
       }
+      // Persisted voice echo heals on load: transcript entry folds
+      // into its earlier voice bar; a voice bar carrying its own
+      // transcript text sheds the text.
+      if (isUserMsg(m) && hasAudioMedia(m) && ATTACHMENT_BOILERPLATE.test(m.text || ''))
+        m.text = '';
+      if (isVoiceTranscriptEcho(m)) {
+        const vi = voiceEchoTarget(out, m);
+        if (vi >= 0) { out[vi] = foldVoiceEcho(out[vi], m); continue; }
+        m.text = m.text.replace(ATTACHMENT_BOILERPLATE, '').trim();
+        if (!m.text) continue;
+      }
+      if (isUserMsg(m) && !m.text && hasAudioMedia(m)) {
+        const vi = out.findIndex(x => isDuplicateVoiceBar(x, m));
+        if (vi >= 0) { out[vi] = foldVoiceEcho(out[vi], m); continue; }
+      }
       let idx = out.findIndex(x => sameMessage(x, m));
-      if (idx < 0) idx = out.findIndex((x, i) => isReplayCopy(x, m, out.slice(i + 1)) || isTruncatedCopy(x, m));
+      if (idx < 0) idx = out.findIndex((x, i) => isReplayCopy(x, m, out.slice(i + 1)) || isTruncatedCopy(x, m) || isMediaReplayCopy(x, m, out.slice(i + 1)));
       if (idx < 0) idx = out.findIndex(x => isTextCopy(x, m));
       if (idx < 0) idx = out.findIndex(x => isPrefixCopy(x, m));
       if (idx >= 0) { out[idx] = mergeTwo(out[idx], m); continue; }
@@ -485,7 +633,11 @@
       let acc = group[0];
       for (const m of group.slice(1)) {
         const pa = identityText(acc.text), pb = identityText(m.text);
-        const text = !pb || pa.includes(pb) ? acc.text
+        const sharedMedia = (acc.media || []).flatMap(mediaKeys)
+          .some(k => (m.media || []).flatMap(mediaKeys).includes(k));
+        const text = sharedMedia && Math.min(pa.length, pb.length) <= 40
+          ? (pa.length >= pb.length ? acc.text : m.text)
+          : !pb || pa.includes(pb) ? acc.text
           : !pa || pb.includes(pa) ? m.text
           : acc.text.replace(/\s+$/, '') + '\n\n' + m.text.replace(/^\s+/, '');
         acc = { ...acc, text,
@@ -800,6 +952,6 @@
     };
   }
 
-  return { createCache, cleanMessages, dedupeMessages, coalesceAssistantSegments, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, isPrefixCopy, contentFingerprint, isReplayCopy, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
+  return { createCache, cleanMessages, dedupeMessages, coalesceAssistantSegments, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, isPrefixCopy, contentFingerprint, isReplayCopy, isMediaReplayCopy, isDuplicateVoiceBar, isVoiceTranscriptEcho, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
     MAX_BYTES, MAX_HISTORIES, MAX_MESSAGES };
 });

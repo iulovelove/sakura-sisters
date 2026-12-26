@@ -56,9 +56,23 @@ assert(html.includes('id="members-sheet"') && html.includes('id="members-list"')
 assert(app.includes('function renderMembersSheet()') &&
   app.includes('data-member="${s.id}"') &&
   app.includes('selectView(b.dataset.member)'), 'member rows enter single chat');
-assert(app.includes("$('tab-members').onclick = toggleMembersSheet") &&
-  app.includes("$('rail-members')?.addEventListener('click', toggleMembersSheet)"),
-  'members toggle wired both ends');
+// 老公 2026-12-26 纠正: 成员 = 微信式会话列表页（每人一行点进单聊），
+// 不是选择器弹窗，也不直接跳上次成员；两端都进同一页。
+assert(app.includes("$('tab-members').onclick = openMembersPage") &&
+  app.includes("$('rail-members')?.addEventListener('click', openMembersPage)"),
+  'members opens chat list page both ends');
+assert(app.includes('function openMembersPage()') &&
+  app.includes('data-chat-member="${s.id}"') &&
+  app.includes('selectView(b.dataset.chatMember)') &&
+  app.includes('chat-row-summary') && app.includes('chatListTime(ts)'),
+  'chat list rows: summary + time, tap enters single chat');
+assert(!app.includes('onclick = toggleMembersSheet'),
+  'no member picker popup on tab/rail');
+// 底栏选中态对原型04: 只加粗变色，无大块粉红背景
+assert(!css.includes('.tab-btn.active{background:linear-gradient'),
+  'tab active has no big pink block');
+assert(css.includes('body[data-uiskin="b"] .tab-btn.active{background:transparent;color:#db2777}'),
+  'skin B tab active is colour-only');
 assert(app.includes('function membersBadge()') &&
   app.includes("$('rail-members-av').innerHTML = avatarHtml(cur, membersBadge())") &&
   app.includes("$('tab-members-av').innerHTML = avatarHtml(cur, membersBadge())"),

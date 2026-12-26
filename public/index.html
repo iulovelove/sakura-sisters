@@ -59,7 +59,7 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
       <circle cx="32" cy="34" r="4.5" fill="#fff"/>
     </svg>
     <h1>Sakura</h1>
-    <div class="login-en">樱璃小筑 · 五姐妹都在这里</div>
+    <div class="login-en">樱 璃 小 筑</div>
     <div class="login-chips">
       <span class="chip"><span class="avatar av-takagi chip-av">T<img class="avatar-img" src="/avatars/takagi.jpg" alt="Takagi" width="26" height="26" decoding="async" onerror="this.remove()"></span>Takagi</span>
       <span class="chip"><span class="avatar av-moli chip-av">璃<img class="avatar-img" src="/avatars/moli.jpg" alt="墨璃" width="26" height="26" decoding="async" onerror="this.remove()"></span>墨璃</span>
@@ -105,7 +105,7 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
     <!-- slim nav (rail + mobile tab bar share it): 成员 / 群聊 / 通讯录 / 更多.
          Five sisters collapse into the 成员 picker sheet; everything else
          (朋友圈 included) lives in 更多, head ❀ still opens moments. -->
-    <button class="rail-btn" id="rail-members" title="成员单聊" aria-haspopup="true" aria-expanded="false">
+    <button class="rail-btn" id="rail-members" title="成员会话列表">
       <span class="rail-members-av" id="rail-members-av"><span class="rail-icon">🌸</span></span><span class="rail-label">成员</span>
     </button>
     <button class="rail-btn" id="rail-group" title="Sakura群聊">
@@ -192,8 +192,8 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
       <div id="attach-tray" class="attach-tray hidden"></div>
       <div id="record-bar" class="record-bar hidden">
         <span class="rec-dot"></span><span id="record-time">0:00</span>
-        <span class="rec-hint">录音中，点■结束，点✕取消</span>
-        <button id="record-stop" class="btn btn-primary">■ 完成</button>
+        <span class="rec-hint">录音中，松手直接发送，点✕取消</span>
+        <button id="record-stop" class="btn btn-primary">■ 发送</button>
         <button id="record-cancel" class="btn btn-ghost">✕ 取消</button>
       </div>
       <div class="composer glass" id="composer-box">
@@ -203,7 +203,7 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
           accept="image/*,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.json,.zip">
         <textarea id="composer" rows="1" placeholder="给 Takagi 发消息…（Enter 发送，Shift+Enter 换行，可拖入或粘贴图片）"></textarea>
         <button id="emoji-btn" class="composer-icon" title="表情" aria-label="表情面板">😀</button>
-        <button id="mic-btn" class="composer-icon" title="录语音">🎙</button>
+        <button id="mic-btn" class="composer-icon" title="按住说话，松手发送">🎙</button>
         <button id="send-btn">发送</button>
       </div>
       <div id="drop-hint" class="drop-hint hidden">松手发送文件给姐姐</div>
@@ -214,9 +214,8 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
 <!-- mobile only: drawer scrim, bottom tab bar, more sheet -->
 <div id="scrim" class="scrim"></div>
 <nav id="tabbar" class="tabbar" aria-label="主导航">
-  <!-- 4 core tabs only (was 8: 5 sisters + 群聊 + 通讯录 + 更多, too
-       crowded on narrow phones): 成员 opens the picker sheet below. -->
-  <button class="tab-btn" id="tab-members" title="成员单聊" aria-haspopup="true" aria-expanded="false">
+  <!-- 4 core tabs: 成员 = 会话列表页（每人一行点进单聊）, 群聊/通讯录/更多 -->
+  <button class="tab-btn" id="tab-members" title="成员会话列表">
     <span class="tab-av-wrap" id="tab-members-av"><span class="tab-more-icon">🌸</span></span>
     <span class="tab-label">成员</span>
   </button>

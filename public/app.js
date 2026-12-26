@@ -656,6 +656,68 @@ function renderMembersSheet() {
     b.onclick = () => { closeOverlays(); selectView(b.dataset.member); });
 }
 
+// 成员 = 微信式会话列表页 （老公 2026-12-26 纠正）: 五位成员每人一行
+// （头像/名字/最后一条摘要/时间/未读），点一行进她的单聊。不是
+// 选择器弹窗，也不直接跳上次成员；换人就在这页点行。通讯录是
+// 联系人列表（资料/朋友圈），与这里分工清楚。
+function memberChatSummary(s) {
+  const hist = currentSession[s.id]
+    ? chatCache.getHistory(s.id, currentSession[s.id]) : null;
+  const last = hist && hist.length ? hist[hist.length - 1] : null;
+  if (last) {
+    const media = (last.media || [])[0];
+    const text = (last.text || '').replace(/\s+/g, ' ').trim();
+    const summary = text || (media
+      ? (media.kind === 'audio' ? '[语音]' : media.kind === 'image' ? '[图片]'
+        : media.kind === 'video' ? '[视频]' : '[文件]') : '');
+    if (summary) return { summary: (last.role === 'user' || last.who === 'me' ? '我：' : '') + summary,
+      ts: last.ts || null };
+  }
+  const sess = (sessionsCache[s.id] || [])
+    .find(x => x.id === currentSession[s.id]) || (sessionsCache[s.id] || [])[0];
+  return { summary: presenceFor(s.id).label, ts: sess?.updatedAt || null };
+}
+function chatListTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts), now = new Date();
+  const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  const day = x => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400e3);
+  if (diff === 0) return hm;
+  if (diff === 1) return '昨天';
+  if (d.getFullYear() === now.getFullYear())
+    return d.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+  return d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric' });
+}
+function openMembersPage() {
+  closeOverlays();
+  const rows = SISTERS.map(s => ({ s, ...memberChatSummary(s) }))
+    .sort((a, b) => (pinnedChats.has(b.s.id) - pinnedChats.has(a.s.id)) ||
+      ((b.ts || 0) - (a.ts || 0)));
+  openModal(`<div class="contacts-page members-page">
+    <div class="page-bar"><button class="page-back" id="members-back" aria-label="返回">‹</button>
+      <span class="page-title">成员</span></div>
+    <div class="contacts-list chat-list">
+      <button class="contact-row chat-row" id="members-my-moments" title="我的朋友圈提醒">
+        <span class="tab-more-icon">❀</span>
+        <span class="grow chat-row-main"><span class="chat-row-top"><b>我的朋友圈</b>
+        <span class="wx-dot more-dot hidden" id="members-moments-dot"></span></span>
+        <span class="meta chat-row-summary">点赞/评论提醒在这里看</span></span></button>
+      ${rows.map(({ s, summary, ts }) => `
+      <button class="contact-row chat-row" data-chat-member="${s.id}"
+        title="跟${escapeHtml(s.name)}单聊">${avatarHtml(s, chatBadge(s.id))}
+        <span class="grow chat-row-main">
+          <span class="chat-row-top"><b>${pinnedChats.has(s.id) ? '📌 ' : ''}${escapeHtml(s.name)}</b>
+          <span class="meta chat-row-time">${chatListTime(ts)}</span></span>
+          <span class="meta chat-row-summary">${mutedChats.has(s.id) ? '🔕 ' : ''}${escapeHtml(summary)}</span>
+        </span></button>`).join('')}</div></div>`);
+  $('members-back').onclick = () => closeModal();
+  $('members-my-moments').onclick = () => openMomentsNotify();
+  paintMomentsDots();
+  document.querySelectorAll('[data-chat-member]').forEach(b =>
+    b.onclick = () => { closeModal(); selectView(b.dataset.chatMember); });
+}
+
 // Mobile bottom tab bar mirrors the rail: 成员 / 群聊 / 通讯录 / 更多
 // (same badges / active state; 通讯录 + 更多 are static buttons).
 function renderTabbar() {
@@ -668,6 +730,7 @@ function renderTabbar() {
   }
   $('tab-group').classList.toggle('active', view === 'group');
   $('tab-group-badge').innerHTML = chatBadge('group');
+  try { paintMomentsDots(); } catch {} // 单聊顶部红点随当前姐妹变
 }
 const isMobile = () => window.matchMedia('(max-width:768px)').matches;
 let overlayHistoryPushed = false, suppressPopClose = false, pendingHistoryConsume = null;
@@ -1085,8 +1148,22 @@ async function loadHistory(id, seq, { quiet = false, attempt = 0 } = {}) {
     // advanced the cursor; a strict seq>cursor filter would never fetch
     // it. Merge dedupe makes refetching the tail harmless.
     const after = cursor.maxSeq != null ? `&after_seq=${cursor.maxSeq - 1000}` : '';
-    const { messages: incoming, degraded } = await api(
+    let { messages: incoming, degraded } = await api(
       `/api/accounts/${id}/history?session_id=${encodeURIComponent(sessionId)}${after}`);
+    // 溟月 M5 gap 检测: 窗口首条 seq 与本地游标不衔接（离线新增超
+    // 窗口/缓存不连续）时全量补拉，绝不静默缺口。
+    if (after && cursor.maxSeq != null && Array.isArray(incoming) && incoming.length) {
+      // 溟月 M5: 分页循环补拉（limit 递增）直到与本地游标衔接或到上限
+      for (const lim of [120, 300, 500]) {
+        const seqs = incoming.map(x => x.seq).filter(Number.isFinite);
+        if (!seqs.length || Math.min(...seqs) <= cursor.maxSeq + 1) break;
+        const full = await api(`/api/accounts/${id}/history?session_id=${
+          encodeURIComponent(sessionId)}&limit=${lim}`);
+        if (Array.isArray(full.messages) && full.messages.length > incoming.length)
+          incoming = full.messages;
+        else break; // 到达最早边界仍不衔接: merge 后由下轮同步继续，不静默丢弃本地
+      }
+    }
     if (epoch !== clearEpoch) return false;
     if (degraded) scheduleHistoryRetry(id, sessionId, attempt);
     const fresh = SistersCache.messagesAfter(incoming, after ? cursor : null);
@@ -1146,9 +1223,21 @@ function scheduleWarm() {
   }, delay);
   if (!window.__warmVis) {
     window.__warmVis = true;
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && !busy) warmUpAll();
-    });
+    // 溟月审查 M6: 统一 resume 入口——切后台回来所有路径
+    // (visibility/pageshow bfcache/focus/online) 走同一防抖串行锁，
+    // warmUpAll 自带 warming 锁，重复触发只增量对账不重放。
+    let resumeT = 0;
+    const resumeSync = () => {
+      if (document.visibilityState !== 'visible' || busy) return;
+      const now = Date.now();
+      if (now - resumeT < 3000) return;
+      resumeT = now;
+      warmUpAll();
+    };
+    document.addEventListener('visibilitychange', resumeSync);
+    window.addEventListener('pageshow', resumeSync);
+    window.addEventListener('focus', resumeSync);
+    window.addEventListener('online', resumeSync);
   }
 }
 async function warmUpAll() {
@@ -1520,13 +1609,23 @@ function addMsg(who, text, opts = {}) {
   const msgKey = SistersCache.messageKey(candidate);
   {
     const wraps = [...$('messages').querySelectorAll('.msg')];
-    let existing = wraps.find(w => {
+    let existing = wraps.find((w, wi) => {
       if (w.dataset.who !== who) return false;
       try { if (!w.dataset.identity) return false;
         const prev = JSON.parse(w.dataset.identity);
         return SistersCache.sameMessage(prev, candidate) ||
           SistersCache.isTextCopy(prev, candidate) ||
-          SistersCache.isPrefixCopy(prev, candidate); }
+          SistersCache.isPrefixCopy(prev, candidate) ||
+          // 切后台回来增量渲染: 长回复重放/同图短标题/语音条副本/
+          // 转写回声都必须更新原气泡，绝不新弹一条（老公 12-26）。
+          SistersCache.isReplayCopy(prev, candidate, []) ||
+          SistersCache.isMediaReplayCopy(prev, candidate,
+            wraps.slice(wi + 1).map(x => { try { return JSON.parse(x.dataset.identity || '{}'); } catch { return {}; } })) ||
+          SistersCache.isDuplicateVoiceBar(prev, candidate) ||
+          (SistersCache.isVoiceTranscriptEcho(candidate) &&
+            (prev.role === 'user' || prev.who === 'me') &&
+            (prev.media || []).some(x => x.kind === 'audio' || /^audio\//.test(x.mime || '')) &&
+            (!prev.ts || !candidate.ts || Math.abs(prev.ts - candidate.ts) <= 30 * 60e3)); }
       catch { return false; }
     });
     if (!existing && msgKey) existing = wraps.find(w => w.dataset.msgKey === msgKey);
@@ -2609,8 +2708,8 @@ function toggleMembersSheet() {
   $('drawer-btn')?.setAttribute('aria-expanded', 'false');
   if (open) { renderMembersSheet(); noteOverlayOpened(); } else closeAllOverlays();
 }
-$('tab-members').onclick = toggleMembersSheet;
-$('rail-members')?.addEventListener('click', toggleMembersSheet);
+$('tab-members').onclick = openMembersPage; // 会话列表页，不是选择器
+$('rail-members')?.addEventListener('click', openMembersPage);
 $('tab-more').onclick = () => {
   const open = document.body.classList.toggle('more-open');
   document.body.classList.remove('drawer-open', 'members-open');
@@ -3284,7 +3383,8 @@ async function openMoments(personId = '') {
 }
 // ---- 朋友圈提醒照微信：自己发的不提醒自己；别人发新动态 -> 入口红点；
 // 提醒列表只放点赞/评论/回复。两个水位：看过动态 / 看过提醒，互不误清。
-let momentsNotifyCount = 0;    // 入口红点（新动态+赞评未读）
+let momentsNotifyCount = 0;    // 老公自己的入口红点（新动态+赞评未读，只挂他的入口）
+let momentsNewPostBy = {};     // 每位姐妹新动态数（单聊顶部只小红点不带数字）
 let momentsInteractCount = 0;  // 铃铛红点（只赞/评/回复未读）
 const momentsSeenTs = () => Number(safeStore.get('sakura-moments-seen') || 0);
 // 提醒水位首次落地时固定一次，之后与动态水位互不跟随
@@ -3304,11 +3404,22 @@ const notifyKey = n => n.type === 'like' ? `like:${n.postId}:${n.author}`
   : n.commentId ? `comment:${n.commentId}` : `${n.type}:${n.postId}`;
 // post 抑制键与 notifyKey 对齐：'post:' + postId
 function paintMomentsDots() {
-  for (const id of ['rail-moments-dot', 'head-moments-dot']) {
-    const el = $(id); if (!el) continue;
-    el.classList.toggle('hidden', !momentsNotifyCount);
-    el.textContent = momentsNotifyCount > 9 ? '9+' : String(momentsNotifyCount || '');
+  // 老公 2026-12-26: 他的朋友圈未读通知不能挂在姐妹单聊顶部像她的。
+  // 数字红点只在老公自己的入口（rail/更多/成员页提醒行）；单聊顶部
+  // 花图标只进她的朋友圈，她有新动态时小红点不带数字。
+  const rail = $('rail-moments-dot');
+  if (rail) { rail.classList.toggle('hidden', !momentsNotifyCount);
+    rail.textContent = momentsNotifyCount > 9 ? '9+' : String(momentsNotifyCount || ''); }
+  const head = $('head-moments-dot');
+  if (head) {
+    const hers = view !== 'group' && momentsNewPostBy[view] > 0;
+    head.classList.toggle('hidden', !hers);
+    head.textContent = ''; // 不带数字：不是她的未读数
+    head.title = hers ? '她发了新动态' : '';
   }
+  const mine = $('members-moments-dot');
+  if (mine) { mine.classList.toggle('hidden', !momentsNotifyCount);
+    mine.textContent = momentsNotifyCount ? String(Math.min(momentsNotifyCount, 99)) : ''; }
   const bell = $('moment-notify-dot');
   if (bell) { bell.classList.toggle('hidden', !momentsInteractCount);
     bell.textContent = momentsInteractCount > 9 ? '9+' : String(momentsInteractCount || ''); }
@@ -3327,8 +3438,12 @@ async function refreshMomentsNotify() {
     const suppress = momentsSuppress();
     const list = (await fetchMomentsNotify(since))
       .filter(n => n.author !== 'me' && !suppress.has(notifyKey(n)));
-    const newPosts = list.filter(n =>
-      n.type === 'post' && n.ts > momentsSeenTs()).length;
+    const newPostList = list.filter(n =>
+      n.type === 'post' && n.ts > momentsSeenTs());
+    const newPosts = newPostList.length;
+    momentsNewPostBy = {};
+    for (const n of newPostList)
+      momentsNewPostBy[n.author] = (momentsNewPostBy[n.author] || 0) + 1;
     momentsInteractCount = list.filter(n =>
       n.type !== 'post' && n.ts > momentsNotifySeenTs()).length;
     momentsNotifyCount = newPosts + momentsInteractCount;
@@ -3834,10 +3949,33 @@ function renderMedia(m, sisterId) {
       if (audio.paused) { document.querySelectorAll('audio').forEach(a => { if (a !== audio) a.pause(); }); audio.play(); btn.textContent = '⏸'; }
       else { audio.pause(); btn.textContent = '▶'; }
     };
-    const toText = document.createElement('button');
-    toText.className = 'mini-btn voice-to-text'; toText.textContent = '转文字';
-    toText.onclick = () => openVoiceToText(url);
-    wrap.querySelector('.voice-player').appendChild(toText);
+    // 老公 2026-12-26: 转文字按钮在旁边撞元素。微信式：双击/长按
+    // 语音条才出菜单，旁边不常驻按钮。
+    const player = wrap.querySelector('.voice-player');
+    player.title = '双击或长按：转文字';
+    const openVoiceMenu = () => {
+      openModal(`<h2>🎙 语音</h2><div class="menu-list">
+        <button class="btn menu-item" id="voice-menu-text">转文字</button>
+        <button class="btn menu-item" id="voice-menu-play">${audio.paused ? '播放' : '暂停'}</button>
+        </div><div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button></div>`);
+      $('voice-menu-text').onclick = () => { closeModal(); openVoiceToText(url); };
+      $('voice-menu-play').onclick = () => { closeModal(); btn.click(); };
+    };
+    player.addEventListener('dblclick', e => { e.preventDefault(); openVoiceMenu(); });
+    player.addEventListener('contextmenu', e => { e.preventDefault(); openVoiceMenu(); });
+    let pressTimer = null, pressX = 0, pressY = 0;
+    player.addEventListener('pointerdown', e => {
+      pressX = e.clientX; pressY = e.clientY;
+      clearTimeout(pressTimer);
+      pressTimer = setTimeout(openVoiceMenu, 550); // 长按出菜单
+    });
+    const cancelPress = () => clearTimeout(pressTimer);
+    player.addEventListener('pointerup', cancelPress);
+    player.addEventListener('pointercancel', cancelPress);
+    player.addEventListener('pointermove', e => {
+      if (Math.abs(e.clientX - pressX) > 10 || Math.abs(e.clientY - pressY) > 10) cancelPress();
+    });
   } else {
     wrap.innerHTML = fileCardHtml(m, url);
   }
@@ -4734,7 +4872,9 @@ function openAnniversaries() {
 // ---- 节日皮肤 ----
 function currentSkinKey() {
   if (wxData.skin && wxData.skin !== 'auto') return wxData.skin;
-  return SakuraChat.festivalFor(new Date())?.key || 'sakura';
+  // 无节日时不叠节日强调色：A 默认微信极简白的 accent 是 #576b95，
+  // 以前兜底 'sakura' 把全站 accent 染成粉（原型对齐审计 2026-12-26）
+  return SakuraChat.festivalFor(new Date())?.key || '';
 }
 function applySkin() {
   const key = currentSkinKey();
@@ -4778,14 +4918,41 @@ function openSkinPicker() {
   });
 }
 
-// ---- voice recording ----
-let recorder = null, recordChunks = [], recordTimer = null, recordStart = 0, recordCancelled = false;
+// ---- voice recording: hold to talk, release sends the voice bar ----
+// 老公 2026-12-26: 发语音直接显示发出去，不要语音附件这种东西。
+// No attachment tray / preview / extra 发送 tap: the voice bubble
+// renders the moment he lets go, upload + send run behind it.
+// A quick tap toggles recording on (desktop), 完成/再点麦克风 sends.
+let recorder = null, recordChunks = [], recordTimer = null, recordStart = 0,
+  recordCancelled = false, recordPressAt = 0, recordStarting = false, recordReleasePending = null;
 $('emoji-btn').onclick = () => openEmojiPanel();
-$('mic-btn').onclick = async () => {
-  if (recorder) return;
+async function sendVoiceFile(file) {
+  const att = { localId: crypto.randomUUID(), id: null, name: file.name,
+    mime: file.type || 'audio/webm', size: file.size, kind: 'audio',
+    url: URL.createObjectURL(file), progress: 0, error: null, file, xhr: null };
+  const clientMsgId = crypto.randomUUID();
+  const sentView = view, sentSession = currentSession[view];
+  // Bubble first （直接显示发出去）; send() reuses it via clientMsgId.
+  addMsg('me', '', { clientMsgId,
+    media: [{ kind: 'audio', mime: att.mime, name: att.name, source: { type: 'local', url: att.url } }] });
+  scrollBottom();
+  uploadFile(file, att);
+  try { await att._done; }
+  catch {
+    toast('语音发送失败，网络恢复后再录一次');
+    document.querySelector(`.msg[data-client-msg-id="${clientMsgId}"]`)?.remove();
+    return;
+  }
+  while (busy) await new Promise(r => setTimeout(r, 300)); // queue behind her reply
+  await send({ overrideText: '', consumeDraft: false, _atts: [att],
+    _clientMsgId: clientMsgId, targetView: sentView, targetSession: sentSession });
+}
+async function startRecording() {
+  if (recorder || recordStarting) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
     toast('这个浏览器不支持录音'); return;
   }
+  recordStarting = true;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg']
@@ -4797,15 +4964,24 @@ $('mic-btn').onclick = async () => {
       stream.getTracks().forEach(t => t.stop());
       clearInterval(recordTimer); $('record-bar').classList.add('hidden');
       const type = recorder.mimeType || 'audio/webm';
+      const heldMs = Date.now() - recordStart;
       recorder = null;
-      if (recordCancelled || !recordChunks.length) return;
+      if (recordCancelled) return;
+      if (!recordChunks.length || heldMs < 500) { toast('录音太短啦，按住多说一会儿'); return; }
       const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
       const file = new File([new Blob(recordChunks, { type })], `语音-${Date.now()}.${ext}`, { type });
-      addFiles([file]);
-      toast('语音已加入附件，点发送即可');
+      sendVoiceFile(file); // 松手直接发，不进附件
     };
     recorder.start();
     recordStart = Date.now();
+    // 松手发生在授权期间（溟月审查）: 启动完成立刻按松手意图停，
+    // 不能授权完继续录到 5 分钟自动发。
+    if (recordReleasePending) {
+      const sendIt = recordReleasePending === 'send';
+      recordReleasePending = null;
+      stopRecording(sendIt);
+      return;
+    }
     $('record-bar').classList.remove('hidden');
     $('record-time').textContent = '0:00';
     recordTimer = setInterval(() => {
@@ -4814,9 +4990,40 @@ $('mic-btn').onclick = async () => {
       if (sec >= 300) $('record-stop').click();
     }, 500);
   } catch { toast('麦克风权限被拒绝，无法录音'); }
-};
-$('record-stop').onclick = () => { if (recorder) recorder.stop(); };
-$('record-cancel').onclick = () => { recordCancelled = true; if (recorder) recorder.stop(); };
+  finally { recordStarting = false; }
+}
+function stopRecording(sendIt) {
+  if (!recorder) return;
+  recordCancelled = !sendIt;
+  recorder.stop();
+}
+const micBtn = $('mic-btn');
+micBtn.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  recordPressAt = Date.now();
+  if (recorder) stopRecording(true); // toggle mode: tap again sends
+  else startRecording();
+});
+micBtn.addEventListener('pointerup', () => {
+  // Held to talk -> release sends. Quick tap -> stay recording until
+  // 完成 (desktop click flow), still no attachment step. Release
+  // during the permission prompt is remembered, not lost.
+  if (Date.now() - recordPressAt < 600) return;
+  if (recorder) stopRecording(true);
+  else if (recordStarting) recordReleasePending = 'send';
+});
+micBtn.addEventListener('pointercancel', () => {
+  if (Date.now() - recordPressAt < 600) return;
+  if (recorder) stopRecording(false);
+  else if (recordStarting) recordReleasePending = 'cancel';
+});
+micBtn.addEventListener('click', e => {
+  if (e.detail === 0) { // keyboard activation only; pointer handled above
+    if (recorder) stopRecording(true); else startRecording();
+  }
+});
+$('record-stop').onclick = () => stopRecording(true);
+$('record-cancel').onclick = () => stopRecording(false);
 
 // ---- approvals ----
 let approvalCards = {}; // sisterId -> [approval]

@@ -143,7 +143,7 @@ for (const needle of [
   '@keyframes fluent-bounce', '@keyframes sticker-pop',
   '.sticker-fluent{width:96px;height:96px}',
   '.bubble.sticker-bubble{background:none!important',
-  '@media(max-width:380px)',
+  '@media(max-width:360px)',
 ]) assert(css.includes(needle), 'proto css: ' + needle);
 // 窄屏 320 数学：位置卡/九宫格/表情大图不溢出
 assert(220 <= 320 - 32, 'loc card fits 320');

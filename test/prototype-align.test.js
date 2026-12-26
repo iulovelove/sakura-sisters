@@ -37,7 +37,7 @@ for (const needle of [
   'body[data-uiskin="c"] .splash{background:radial-gradient(circle at 50% 30%,#3b0764,#101014 70%)}',
   '.splash-brand{font-size:52px;font-weight:900;letter-spacing:.12em',
   '.splash-sister img{width:58px;height:82px',
-  '@media(max-width:380px)',
+  '@media(max-width:360px)',
 ]) assert(css.includes(needle), 'prototype css: ' + needle);
 // 窄屏数学：320 下九宫格/红包/底栏不溢出
 assert(44 + 11 + 64 * 3 + 4 * 2 + 32 <= 320, 'moments grid fits 320');
@@ -64,6 +64,25 @@ assert(app.includes("querySelector('.chat-card, .chat-card-money')"),
   'money card click binding (mingyue review)');
 assert(css.includes('.emoji-grid{display:grid;grid-template-columns:repeat(6,1fr)'),
   'emoji grid css');
+
+
+// ---- 2026-12-26 逐页审计修复回归（375 实测对照原型）----
+for (const needle of [
+  'body[data-uiskin="a"] .msg.me .bubble,body[data-uiskin="c"] .msg.me .bubble,',
+  '.bubble .chat-card,.bubble .chat-card-money{white-space:normal',
+  '.bubble:has(.loc),.bubble:has(.chat-card-vote)',
+  '#more-sheet{display:grid;grid-template-columns:repeat(4,1fr);gap:14px 6px;',
+  '.login-card{width:auto;max-width:560px;margin:90px 22px 0;padding:34px 26px;border-radius:24px;',
+  '.login-card h1{font-size:40px;font-weight:900;letter-spacing:.12em',
+  'body:has(#login:not(.hidden)) #tabbar',
+  '.emoji-tabs.seg{flex-wrap:nowrap;overflow-x:auto;margin:0 0 10px;padding:5px}',
+  '.profile-msg-row{margin:0;width:100%;padding:17px;border-radius:0;min-height:59px;',
+  '.approval-card{padding:16px;border-radius:0;background:var(--card);',
+  '.btn-ghost{background:rgba(127,127,127,.14);color:var(--text);padding:14px 16px;font-size:16px}',
+]) assert(css.includes(needle), 'audit css: ' + needle);
+assert(!css.includes('@media(max-width:380px)'), '375 prototype width must not eat narrow rules');
+assert(app.includes("festivalFor(new Date())?.key || ''"),
+  'no festival -> no pink accent override on A skin');
 
 // ---- ASR lib（mock fetch，不打真服务）----
 assert.strictEqual(asr.cleanTranscript('<|speaker:0|> 你好 [高兴] 世界 '), '你好 世界');
