@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-label="京都街景">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b1b3d"/>
+      <stop offset="0.45" stop-color="#8c3f5c"/>
+      <stop offset="0.75" stop-color="#ff8a6b"/>
+      <stop offset="1" stop-color="#ffd7b0"/>
+    </linearGradient>
+    <linearGradient id="road" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5d4358"/>
+      <stop offset="1" stop-color="#241a29"/>
+    </linearGradient>
+    <linearGradient id="roof" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3a2c40"/>
+      <stop offset="1" stop-color="#1b1322"/>
+    </linearGradient>
+    <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2e3d0"/>
+      <stop offset="1" stop-color="#c7a98f"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffd28a" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#ff9a62" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="640" height="400" fill="url(#sky)"/>
+  <circle cx="500" cy="84" r="46" fill="#ffe6c7" opacity="0.9"/>
+  <circle cx="500" cy="84" r="74" fill="#ffcf9e" opacity="0.22"/>
+  <path d="M0 262L90 208L140 236L214 186L288 232L352 206L430 244L520 196L640 252V400H0Z" fill="#3b2743" opacity="0.72"/>
+  <!-- 五重塔剪影 -->
+  <g fill="#2a1b32">
+    <rect x="452" y="150" width="46" height="16" rx="3"/>
+    <path d="M436 158h78l-10-16h-58z"/>
+    <rect x="462" y="126" width="26" height="26"/>
+    <path d="M444 130h62l-9-14h-44z"/>
+    <rect x="468" y="102" width="14" height="20"/>
+    <path d="M455 104h40l-8-12h-24z"/>
+    <rect x="471" y="72" width="8" height="24"/>
+    <path d="M455 74h40l-20-16z"/>
+  </g>
+  <!-- 街道 -->
+  <path d="M0 400V272Q320 236 640 272V400Z" fill="url(#road)"/>
+  <path d="M256 400L300 272H340L384 400Z" fill="#7a5c70" opacity="0.55"/>
+  <path d="M300 272L286 400M340 272L354 400" stroke="#c7a58e" stroke-width="3" opacity="0.4"/>
+  <!-- 左侧町屋 -->
+  <g>
+    <rect x="0" y="214" width="150" height="122" fill="url(#wall)"/>
+    <path d="M-14 224L158 214l-18-28H-4Z" fill="url(#roof)"/>
+    <rect x="0" y="286" width="150" height="12" fill="#3a2c3e"/>
+    <g fill="#2c1e30">
+      <rect x="18" y="240" width="28" height="34" rx="2"/>
+      <rect x="60" y="240" width="28" height="34" rx="2"/>
+      <rect x="102" y="240" width="28" height="34" rx="2"/>
+    </g>
+    <g fill="#ffca7a">
+      <rect x="22" y="244" width="20" height="26" rx="1"/>
+      <rect x="64" y="244" width="20" height="26" rx="1"/>
+      <rect x="106" y="244" width="20" height="26" rx="1"/>
+    </g>
+    <rect x="40" y="304" width="66" height="32" fill="#4a3340"/>
+    <path d="M40 304h66" stroke="#ffd6a0" stroke-width="2" opacity="0.5"/>
+  </g>
+  <!-- 右侧町屋 -->
+  <g>
+    <rect x="490" y="226" width="150" height="112" fill="url(#wall)"/>
+    <path d="M482 236L654 224l-18-30H494Z" fill="url(#roof)"/>
+    <rect x="490" y="290" width="150" height="12" fill="#3a2c3e"/>
+    <g fill="#2c1e30">
+      <rect x="506" y="250" width="28" height="32" rx="2"/>
+      <rect x="548" y="250" width="28" height="32" rx="2"/>
+      <rect x="590" y="250" width="28" height="32" rx="2"/>
+    </g>
+    <g fill="#ffca7a">
+      <rect x="510" y="254" width="20" height="24" rx="1"/>
+      <rect x="552" y="254" width="20" height="24" rx="1"/>
+      <rect x="594" y="254" width="20" height="24" rx="1"/>
+    </g>
+    <rect x="532" y="306" width="64" height="32" fill="#4a3340"/>
+  </g>
+  <!-- 鸟居 -->
+  <g fill="#e2475d">
+    <rect x="238" y="182" width="16" height="150" rx="3"/>
+    <rect x="386" y="182" width="16" height="150" rx="3"/>
+    <rect x="204" y="168" width="232" height="18" rx="6"/>
+    <rect x="216" y="198" width="208" height="12" rx="4"/>
+    <rect x="308" y="150" width="24" height="26" rx="3"/>
+  </g>
+  <rect x="204" y="168" width="232" height="6" rx="3" fill="#ff7d8d" opacity="0.7"/>
+  <!-- 灯笼 -->
+  <g>
+    <circle cx="170" cy="232" r="34" fill="url(#glow)"/>
+    <rect x="164" y="220" width="12" height="22" rx="5" fill="#ffd28a"/>
+    <circle cx="470" cy="240" r="34" fill="url(#glow)"/>
+    <rect x="464" y="228" width="12" height="22" rx="5" fill="#ffd28a"/>
+    <circle cx="320" cy="252" r="40" fill="url(#glow)"/>
+    <rect x="313" y="238" width="14" height="26" rx="6" fill="#ffe0a8"/>
+  </g>
+  <!-- 樱花花瓣 -->
+  <g fill="#ffb7d2" opacity="0.9">
+    <ellipse cx="82" cy="118" rx="7" ry="4" transform="rotate(-24 82 118)"/>
+    <ellipse cx="128" cy="88" rx="6" ry="3.5" transform="rotate(18 128 88)"/>
+    <ellipse cx="300" cy="96" rx="7" ry="4" transform="rotate(-14 300 96)"/>
+    <ellipse cx="356" cy="142" rx="6" ry="3.5" transform="rotate(26 356 142)"/>
+    <ellipse cx="572" cy="150" rx="7" ry="4" transform="rotate(-20 572 150)"/>
+    <ellipse cx="222" cy="60" rx="5" ry="3" transform="rotate(12 222 60)"/>
+    <ellipse cx="420" cy="54" rx="6" ry="3.5" transform="rotate(-30 420 54)"/>
+  </g>
+</svg>
