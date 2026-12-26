@@ -118,6 +118,12 @@
   `codex exec --sandbox workspace-write` 运行；她改代码、跑
   `npm test`、本地提交（提交信息末尾写「凌霜」）。服务端复跑
   `npm test` 全绿后，用白名单脚本 `scripts/deploy-from-dev.sh`
+> ⚠️ 部署红线（2026-12-26 凌霜掉线事故）：生产 `docker-compose.yml`、`.env`、
+> `codex-home/`（凌霜登录态）、`public/avatars`、`public/stickers` 真图
+> 绝不许被任何同步/部署覆盖。手动部署只同步代码文件，禁止整目录 rsync
+> 覆盖生产根目录；优先用 `scripts/deploy-from-dev.sh`（带配置校验、
+> 不变断言与登录态验收回滚）。
+
   自部署：备份 `data/` → 同步代码 → docker compose 重建 →
   验站点 200 → 失败自动回滚备份；部署日志回气泡。
   禁改 `data/`、`.env`、凭据（服务端拦截还原），不给任意 shell

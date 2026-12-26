@@ -64,6 +64,18 @@ NEW="$(docker inspect -f '{{.Id}}' sisters-web)"
 [ "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$NEW")" = "$PWD/data" ]
 echo "$APP  public/app.js" | sha256sum -c -
 docker exec "$NEW" sha256sum /app/public/app.js | grep -q "^$APP "
+stage=providers
+# 凌霜/溟月登录态验收：挂载、env、auth 文件、codex login status
+# 任一不对就回滚，不把掉线版本留在生产。只查存在性，不打印密钥。
+docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$NEW" |
+  grep -q '/home/node/.codex' || { echo "codex-home 挂载丢失"; exit 1; }
+docker exec "$NEW" sh -c 'test -r "$CODEX_HOME/auth.json"' ||
+  { echo "凌霜 auth.json 不可读"; exit 1; }
+docker exec "$NEW" codex login status 2>&1 | grep -qi 'logged in' ||
+  { echo "凌霜 Codex 未登录"; exit 1; }
+docker exec "$NEW" sh -c 'test -n "$DEEPSEEK_API_KEY"' ||
+  { echo "溟月 DEEPSEEK_API_KEY 未注入"; exit 1; }
+echo "providers ok: lingshuang logged in, mingyue key present"
 stage=site
 i=0
 while [ "$i" -lt 20 ]; do

@@ -118,8 +118,12 @@ case "$*" in
   compose*) cat >> activations; if [ "$BODY" = denied ]; then exit 7; fi; exit 0 ;;
   inspect*Running*) echo true ;;
   inspect*Id*) if [ "$BODY" = broken ]; then echo old; else echo new; fi ;;
+  inspect*Mounts*Destination*data*) echo "$PWD/data" ;;
+  inspect*Mounts*Destination*) echo "/data /home/node/.codex" ;;
   inspect*Mounts*) echo "$PWD/data" ;;
   inspect*) echo new ;;
+  exec*"codex login"*) echo "Logged in using ChatGPT" ;;
+  exec*"sh -c"*) exit 0 ;;
   exec*) sha256sum public/app.js ;;
   *) exit 1 ;;
 esac`);

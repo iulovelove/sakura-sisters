@@ -43,8 +43,8 @@ if (!SECRET || SECRET.length < 16) { console.error('SISTERS_SECRET 未设置或�
 const ENC_KEY = crypto.createHash('sha256').update(SECRET).digest();
 
 const SISTERS = [
-  { id: 'takagi', name: 'Takagi', desc: '棕发高马尾姐姐', kind: 'muse' },
-  { id: 'moli', name: '墨璃', desc: '墨色长发', kind: 'muse' },
+  { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', kind: 'muse' },
+  { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', kind: 'muse' },
   { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', kind: 'muse' },
   // External members (no Muse cookie): 凌霜 via server Muse,
   // 溟月 via DeepSeek API. See lib/providers.js + COLLABORATING.md.
@@ -764,6 +764,41 @@ function notifyApprovalNeeded(sis) {
     sendWebPushAll({ title, body, icon: `/avatars/${sis.id}.jpg`,
       badge: '/icon-192.png', tag: 'approval-' + sis.id, url: `/?sister=${sis.id}` }).catch(() => {});
 }
+// ---- 凌霜/溟月掉线看门狗：状态从 ready 变坏先自动恢复
+// （登录文件还在就清失败标记），恢复不了推告警给老公，
+// 不等他发消息才发现「暂时不在」。PROVIDER_WATCHDOG_MS=0 关闭。
+const providerWatchState = {};
+const providerAlertAt = {};
+function providerWatchdogTick() {
+  for (const id of providers.EXTERNAL_IDS) {
+    let st = providers.providerStatus(id);
+    if (st !== 'ready' && id === 'lingshuang' && providers.recoverCodexAuth())
+      st = providers.providerStatus(id);
+    const prev = providerWatchState[id];
+    providerWatchState[id] = st;
+    if (prev === undefined || prev === st) continue;
+    const sis = SISTERS.find(x => x.id === id);
+    const name = sis ? sis.name : id;
+    const down = st !== 'ready';
+    if (down && Date.now() - (providerAlertAt[id] || 0) < 3600e3) continue;
+    if (down) providerAlertAt[id] = Date.now();
+    const title = down ? `${name}掉线了` : `${name}回来了`;
+    const body = down ? '登录态异常，已自动尝试恢复；打开Sakura查看'
+      : '登录态已恢复，可以正常聊天';
+    console.warn(`[provider-watchdog] ${id} ${prev} -> ${st}`);
+    const settings = notifySettings();
+    if (settings.enabled && settings.hasKey)
+      notifyLib.sendBark(barkKey().key, title, body, SITE_URL).catch(() => {});
+    if (settings.webPush.enabled && settings.webPush.subscriptions > 0)
+      sendWebPushAll({ title, body, icon: `/avatars/${id}.jpg`,
+        badge: '/icon-192.png', tag: 'provider-' + id, url: `/?sister=${id}` }).catch(() => {});
+  }
+}
+const PROVIDER_WATCHDOG_MS = Number(process.env.PROVIDER_WATCHDOG_MS ?? 300000);
+if (PROVIDER_WATCHDOG_MS > 0)
+  setInterval(() => { try { providerWatchdogTick(); } catch {} },
+    PROVIDER_WATCHDOG_MS).unref?.();
+
 // ---- 姐妹自助发朋友圈：回复里的【朋友圈】/【朋友圈评论:id】标记
 // 在落气泡处真落帖（单聊/群聊/外部/定时/主动消息统一走这里），
 // 气泡剥离标记换回执；回复带图附到动态（拷进 moments-media）。

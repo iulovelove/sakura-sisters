@@ -13,6 +13,18 @@ if docker inspect sisters-deploy-helper >/dev/null 2>&1; then
   echo "上次部署尚未结束"
   exit 1
 fi
+# 凌霜掉线防复发（2026-12-26 事故：部署覆盖 compose/.env 丢
+# codex-home 挂载与 env，凌霜溟月一起掉线）。部署前校验生产
+# 配置齐全，缺任何一项直接中止，绝不带着坏配置重建容器。
+for pat in 'codex-home:/home/node/.codex' 'CODEX_HOME: /home/node/.codex' \
+           'env_file: .env' './data:/data' 'docker.sock'; do
+  grep -qF "$pat" docker-compose.yml ||
+    { echo "生产 compose 缺少: $pat，中止部署"; exit 2; }
+done
+[ -s .env ] || { echo "生产 .env 缺失或为空，中止部署"; exit 2; }
+[ -s codex-home/auth.json ] ||
+  { echo "codex-home/auth.json 缺失（凌霜登录态），中止部署"; exit 2; }
+GUARD_SUMS="$(sha256sum docker-compose.yml .env codex-home/auth.json)"
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP=".code-bak-$TS"
 OLD="$(docker inspect -f '{{.Id}}' sisters-web)"
@@ -24,6 +36,8 @@ echo "PENDING $TS" > .deploy-result
 trap 'echo "FAILED backup $TS" > .deploy-result' EXIT
 cp -a data "data.bak-$TS"
 mkdir "$BACKUP"
+cp -a docker-compose.yml "$BACKUP/"
+cp -a .env "$BACKUP/.env" && chmod 600 "$BACKUP/.env"
 for f in public lib scripts server.js package.json Dockerfile; do
   cp -a "$f" "$BACKUP/"
 done
@@ -53,6 +67,9 @@ if [ -d "$BACKUP/public/stickers" ]; then
   cp -a "$BACKUP/public/stickers/." public/stickers/
 fi
 chmod -R a+rX public lib scripts
+# 同步阶段绝不许动生产配置/登录态；变了就走 restore 回滚。
+[ "$(sha256sum docker-compose.yml .env codex-home/auth.json)" = "$GUARD_SUMS" ] ||
+  { echo "生产配置在同步中被改动，回滚"; exit 1; }
 if [ -f /.dockerenv ]; then
   # Compose 根据工作目录展开 ./data，必须与宿主机绝对路径一致。
   DATA_SOURCE="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' sisters-web)"
