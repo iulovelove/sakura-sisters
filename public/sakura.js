@@ -159,8 +159,17 @@
     if ((m = /^\[Sakura位置\]\s*([^\n（]+)(?:（(-?[\d.]+),\s*(-?[\d.]+)）)?/.exec(s)))
       return { kind: 'location', place: m[1].trim(), mention,
         lat: m[2] ? Number(m[2]) : null, lng: m[3] ? Number(m[3]) : null };
-    if ((m = /^\[Sakura表情包\]\s*(\S+)\s*(.*)$/.exec(s)))
-      return { kind: 'sticker', emoji: m[1], label: m[2].trim(), mention };
+    if ((m = /^\[Sakura表情包\]\s*(\S+)\s*(.*)$/.exec(s))) {
+      // 图片/GIF 表情：img:<uuid>；姐妹头像大表情：avatar:<sisterId>；
+      // 旧格式首词就是 emoji。姐妹读到标记+名字就知道发了什么表情。
+      const img = /^img:([0-9a-f-]{36})$/.exec(m[1]);
+      const av = /^avatar:([a-z]+)$/.exec(m[1]);
+      const pk = /^pack:([a-z]+-[1-8])$/.exec(m[1]);
+      const packOk = pk && PACK_SISTERS.includes(pk[1].split('-')[0]);
+      return { kind: 'sticker', emoji: img || av || packOk ? '' : m[1],
+        imageId: img ? img[1] : '', avatarId: av ? av[1] : '',
+        packId: packOk ? pk[1] : '', label: m[2].trim(), mention };
+    }
     if ((m = /^\[Sakura接龙\]\s*(.+)$/.exec(s)))
       return { kind: 'chain', title: m[1].trim(), mention };
     if ((m = /^\[Sakura投票\]\s*([^｜|]+)[｜|](.+)$/.exec(s)))
@@ -169,8 +178,47 @@
     return null;
   }
 
-  function stickerText({ emoji, label } = {}) {
-    return `[Sakura表情包] ${String(emoji || '🌸').trim().slice(0, 8)} ${String(label || '').trim().slice(0, 30)}`.trim();
+  // 五姐妹内置表情包：每人 8 张（早安收到抱抱委屈开心困了生气晚安），
+  // 静态图 public/stickers/<sister>/<1-8>.webp，标记 pack:<sister>-<n>。
+  const PACK_LABELS = ['早安', '收到', '抱抱', '委屈', '开心', '困了', '生气', '晚安'];
+  const PACK_SISTERS = ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue'];
+  function packUrl(packId) {
+    const m = /^([a-z]+)-([1-8])$/.exec(String(packId || ''));
+    if (!m || !PACK_SISTERS.includes(m[1])) return '';
+    return '/stickers/' + m[1] + '/' + m[2] + '.webp';
+  }
+  function stickerText({ emoji, label, imageId, avatarId, packId } = {}) {
+    const name = String(label || '').trim().slice(0, 30);
+    if (packUrl(packId))
+      return `[Sakura表情包] pack:${packId} ${name || '姐妹表情包'}`.trim();
+    if (/^[0-9a-f-]{36}$/.test(String(imageId || '')))
+      return `[Sakura表情包] img:${imageId} ${name || '图片表情'}`.trim();
+    if (/^[a-z]+$/.test(String(avatarId || '')))
+      return `[Sakura表情包] avatar:${avatarId} ${name || '姐妹表情'}`.trim();
+    return `[Sakura表情包] ${String(emoji || '🌸').trim().slice(0, 8)} ${name}`.trim();
+  }
+  // ---- Microsoft Fluent Emoji 3D (Teams 风格）----
+  // Fluent Emoji © Microsoft, MIT License. CDN 按码位拼 URL：
+  // 去掉 fe0f 变体选择符、码位连字符连接（👋 -> 1f44b_3d.webp）。
+  // 加载失败前端 onerror 回退原生 glyph，绝不裂图。
+  const FLUENT_CDN =
+    'https://cdn.jsdelivr.net/gh/withxat/fluentui-emoji-unicode@webp/assets/';
+  function fluentCodepoints(emoji) {
+    return [...String(emoji || '')]
+      .map(c => c.codePointAt(0))
+      .filter(cp => cp !== 0xfe0f)
+      .map(cp => cp.toString(16)).join('-');
+  }
+  function fluentUrl(emoji) {
+    const code = fluentCodepoints(emoji);
+    return code ? `${FLUENT_CDN}${code}_3d.webp` : '';
+  }
+  // 一个 grapheme 是不是 emoji（气泡内替换用）：Extended_Pictographic
+  // 含 ©®™ 这类纯符号要排除；国旗（区域指示符）/❤️/⭐/⌨️ 等算。
+  function isEmojiCluster(cluster) {
+    const s = String(cluster || '');
+    if (!s || /^[©®™]$/u.test(s)) return false;
+    return /\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}]|[❤⭐⌨⏰⚠✅❌⭕]/u.test(s);
   }
   function chainText({ title } = {}) {
     return `[Sakura接龙] ${String(title || '接龙').trim().slice(0, 80) || '接龙'}`;
@@ -266,9 +314,9 @@
     return (results || []).filter(r => r && r.sisterId === sisterId);
   }
 
-  // ---- voice-to-text: no server ASR channel exists today; say so ----
+  // ---- voice-to-text: server Fish ASR when configured, else dictation ----
   const VOICE_TRANSCRIPT_NOTICE =
-    '暂无语音转文字通道：Sakura还没有接语音识别服务，这条语音转不了文字。可以点播放听，或者用输入框旁的听写（浏览器支持时）把话说成文字再发。';
+    '语音转文字走服务器 Fish 通道；没配或失败时会提示，并可改用浏览器听写。';
 
   return { BRAND, friendlyError, isSafeMessage, isTransientError,
     STATUS_LABEL, presenceStatus, sortChats, badgeFor,
@@ -276,6 +324,7 @@
     pokeText, redPacketText, transferText, locationText, parseCard,
     DISPATCH_PROGRESS_RE, isDispatchProgress,
     searchByPerson, VOICE_TRANSCRIPT_NOTICE,
-    stickerText, chainText, voteText, daysUntilYearly, parseMonthDay,
+    stickerText, packUrl, PACK_LABELS, PACK_SISTERS, fluentUrl, fluentCodepoints, isEmojiCluster, FLUENT_CDN,
+    chainText, voteText, daysUntilYearly, parseMonthDay,
     countdownLabel, festivalFor, SKINS, momentsNotify, CHAT_BGS, PENDANTS };
 });

@@ -23,9 +23,12 @@ const { DispatchProgressStore } = require('./lib/dispatch-progress');
 const { ExtrasStore } = require('./lib/extras');
 const { MomentsStore } = require('./lib/moments');
 const { PrefsStore } = require('./lib/prefs');
+const { StickerStore } = require('./lib/stickers');
+const momentActions = require('./lib/moment-actions');
 const { createAutoMoments } = require('./lib/automoments');
 const searchLib = require('./lib/search');
 const providers = require('./lib/providers');
+const asrLib = require('./lib/asr');
 let docPreview = null;
 try { docPreview = require('./lib/docpreview'); } catch {}
 
@@ -632,7 +635,8 @@ function publicError(e) {
   return sakuraLib.friendlyError(e, '暂时没成功，稍后再试一次');
 }
 const moments = new MomentsStore(DATA_DIR);
-const prefsStore = new PrefsStore(DATA_DIR); // 跨设备同步资料（状态/挂件/生日/公告…）
+const prefsStore = new PrefsStore(DATA_DIR);
+const stickerStore = new StickerStore(DATA_DIR); // 跨设备同步资料（状态/挂件/生日/公告…）
 // Last good history payload per sister+session: served (marked
 // degraded) when upstream history fails, instead of a 502 toast.
 const lastGoodHistory = new Map();
@@ -760,6 +764,72 @@ function notifyApprovalNeeded(sis) {
     sendWebPushAll({ title, body, icon: `/avatars/${sis.id}.jpg`,
       badge: '/icon-192.png', tag: 'approval-' + sis.id, url: `/?sister=${sis.id}` }).catch(() => {});
 }
+// ---- 姐妹自助发朋友圈：回复里的【朋友圈】/【朋友圈评论:id】标记
+// 在落气泡处真落帖（单聊/群聊/外部/定时/主动消息统一走这里），
+// 气泡剥离标记换回执；回复带图附到动态（拷进 moments-media）。
+async function attachReplyMediaToMoment(author, replyMedia) {
+  const out = [];
+  for (const m of (replyMedia || []).filter(x => x?.kind === 'image').slice(0, 9)) {
+    try {
+      let bytes = null;
+      const src = m.source || {};
+      if (src.type === 'data' && /^data:image\//.test(src.url || '')) {
+        bytes = Buffer.from(String(src.url).split(',')[1] || '', 'base64');
+      } else if (src.type === 'daemon' && src.path && !isExternal(author)) {
+        const got = await withConn(author,
+          c => muse.fetchDaemonFile(c, src.path, 30 * 1024 * 1024), { retry: true });
+        bytes = got?.bytes;
+      } else if (src.type === 'http' && src.url) {
+        const got = await muse.fetchHttpMedia(getCookie(author), src.url,
+          30 * 1024 * 1024);
+        bytes = got?.bytes;
+      }
+      if (!bytes?.length && m.fallbackUrl) {
+        const got = await muse.fetchHttpMedia(getCookie(author),
+          m.fallbackUrl, 30 * 1024 * 1024);
+        bytes = got?.bytes;
+      }
+      const mime = bytes?.length ? sniffImageMime(bytes) : null;
+      if (!mime || bytes.length > 30 * 1024 * 1024) continue;
+      const mediaId = crypto.randomUUID();
+      fs.mkdirSync(moments.mediaDir, { recursive: true });
+      atomicWrite(path.join(moments.mediaDir, mediaId), bytes);
+      try { fs.chmodSync(path.join(moments.mediaDir, mediaId), 0o600); } catch {}
+      out.push({ id: mediaId, kind: 'image', mime,
+        name: String(m.name || '朋友圈图片').slice(0, 200) });
+    } catch { /* 图附不上不挡发帖，回执会少带图字样 */ }
+  }
+  return out;
+}
+async function applySisterMomentActions(author, text, replyMedia = []) {
+  if (!momentActions.hasMomentAction(text)) return text;
+  const { text: out, actions } = await momentActions.applyMomentActions(
+    author, text, {
+      createPost: (a, t, clientKey, media) => {
+        const r = moments.create({ author: a, text: t, media, clientKey });
+        for (const old of r.pruned || [])
+          for (const m of old.media || [])
+            fs.rmSync(path.join(moments.mediaDir, m.id), { force: true });
+        if (!r.duplicate) {
+          const sis = SISTERS.find(x => x.id === a);
+          const settings = notifySettings();
+          if (settings.webPush.enabled && settings.webPush.subscriptions > 0)
+            sendWebPushAll({ title: `${sis?.name || '姐姐'} 发了朋友圈`,
+              body: (r.post.text || '发了一张图片').slice(0, 80),
+              icon: `/avatars/${a}.jpg`, badge: '/icon-192.png',
+              tag: 'moment-' + r.post.id, url: '/?moments=1' }).catch(() => {});
+        }
+        return r;
+      },
+      addComment: (postId, a, t, clientKey) =>
+        moments.addComment(postId, { author: a, text: t, clientKey }),
+      attachMedia: a => attachReplyMediaToMoment(a, replyMedia),
+    });
+  if (actions.some(a => a.ok && !a.duplicate))
+    console.log('[moments] sister self-post', author,
+      actions.map(a => a.kind + (a.duplicate ? ':dup' : ':ok')).join(','));
+  return out;
+}
 const NOTIFY_STATE_FILE = path.join(DATA_DIR, 'notify-state.json');
 let notifyState = readDataJson(NOTIFY_STATE_FILE,
   { seen: {}, lastPushAt: {}, pushLog: [], initialized: {}, sessionUpdated: {} }, v => {
@@ -878,6 +948,9 @@ async function pollProactiveMessages() {
           if (msg.ts && Date.now() - msg.ts > 30 * 60e3 && !notifyDecider.isSeen(mkey)) {
             notifyDecider.markSeen(mkey); continue;
           }
+          if (!isOwnReply(msg.text) && momentActions.hasMomentAction(msg.text))
+            msg.text = await applySisterMomentActions(sis.id, msg.text,
+              msg.media || []).catch(() => msg.text);
           const prevLastPush = notifyState.lastPushAt[sis.id];
           const decision = notifyDecider.consider({ key: mkey, sisterId: sis.id,
             present: tabPresent(), ownReply: isOwnReply(msg.text) });
@@ -1040,9 +1113,18 @@ async function contextFor(sisterId, body) {
       '文案即老公点选发回的原话，1-4 个；不用选项就不写。[/小筑选项约定]\n\n';
     newlySentRaw.push(optKey);
   }
+  // 朋友圈自助发帖约定：每姐妹每会话注入一次（含凌霜/溟月外部成员，
+  // 群聊各模式都经 contextFor）。新 key 保证老会话也会补注入一次，
+  // 姐妹不会再说没有自助发帖通道。
+  const momentKey = 'moments-selfpost-v1:' + sessionKey;
+  let momentPrefix = '';
+  if (!sent.has(momentKey)) {
+    momentPrefix = momentActions.MOMENT_CONVENTION;
+    newlySentRaw.push(momentKey);
+  }
   for (const k of newlySentRaw) pendingInjected.add(sisterId + '|' + k);
   let settled = false;
-  return { prefix: optPrefix + mem.prefix + base.prefix,
+  return { prefix: optPrefix + momentPrefix + mem.prefix + base.prefix,
     // Sister-scoped keys go back to the client for its local mirror.
     newlySent: newlySentRaw.map(k => sisterId + '|' + k),
     // Ledger is written only once the message is actually dispatched;
@@ -1123,6 +1205,8 @@ function sniffImageMime(b) {
   if (b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]))) return 'image/png';
   if (b.length > 12 && b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP') return 'image/webp';
   if (b.length > 6 && b.subarray(0, 6).toString().startsWith('GIF8')) return 'image/gif';
+  if (b.length > 12 && b.subarray(4, 8).toString() === 'ftyp' &&
+      /^(avif|avis)$/.test(b.subarray(8, 12).toString())) return 'image/avif';
   return null;
 }
 let avatarRefreshInFlight = null;
@@ -1386,6 +1470,21 @@ const server = http.createServer(async (req, res) => {
           body: '能收到这条，说明Sakura自己的 App 通知通啦💕',
           icon: '/avatars/group.jpg', badge: '/icon-192.png', tag: 'test', url: '/' });
         return json(res, 200, { ok: true, ...r, webPush: webPushSettings() });
+      }
+      // ---- 语音转文字（Fish ASR；没配 key 时 503，前端退浏览器听写）----
+      if (p === '/api/asr/status' && req.method === 'GET')
+        return json(res, 200, { configured: asrLib.asrConfigured() });
+      if (p === '/api/asr' && req.method === 'POST') {
+        const mime = String(req.headers['content-type'] || '').split(';')[0].trim();
+        if (!/^audio\//.test(mime) && mime !== 'application/octet-stream')
+          return json(res, 400, { error: '请发语音文件', code: 'ASR_BAD_TYPE' });
+        const bytes = await readBody(req, 25 << 20, true);
+        try {
+          return json(res, 200, await asrLib.transcribeAudio(bytes, mime));
+        } catch (e) {
+          return json(res, e.status || 502,
+            { error: e.message, code: e.code || 'ASR_FAILED' });
+        }
       }
       // ---- uploads (raw body, XHR progress on client) ----
       if (p === '/api/uploads' && req.method === 'POST') {
@@ -1723,6 +1822,7 @@ const server = http.createServer(async (req, res) => {
             : await contextFor(id, { ...body, sessionId: body.sessionId });
           const { send, finish } = recordingSend(claim.record, sse0.send);
           let incomplete = false, replyOptions = [];
+          const replyMedia = [];
           let dispatched = false, finished = false;
           const ac = new AbortController();
           // Client disconnect cancels a still-queued send (never a
@@ -1739,7 +1839,7 @@ const server = http.createServer(async (req, res) => {
                 saveRounds();
               },
               onDelta: t => send('delta', { text: t }),
-              onMedia: mItem => send('media', { media: mItem }),
+              onMedia: mItem => { replyMedia.push(mItem); send('media', { media: mItem }); },
               onApproval: a => send('approval', { approval: a }),
               onMeta: m => { incomplete = !!m.incomplete; if (m.options?.length) replyOptions = m.options; },
             });
@@ -1749,7 +1849,9 @@ const server = http.createServer(async (req, res) => {
               incomplete = true; replaced = true;
             }
             ctx.commit(); // delivered: ledger commit after dispatch success
-            recordOwnReply(finalReply);
+            recordOwnReply(finalReply); // 原文版：主动轮询按历史原文比对
+            finalReply = await applySisterMomentActions(id, finalReply, replyMedia);
+            recordOwnReply(finalReply); // 回执版
             if (isExternal(id))
               appendExternalChat(id, 'assistant', finalReply, { options: replyOptions });
             recordUsage(id, finalReply.length);
@@ -1901,6 +2003,8 @@ const server = http.createServer(async (req, res) => {
               if (guarded.replaced) { finalReply = guarded.text; replaced = true; }
             }
             ctx.commit();
+            recordOwnReply(finalReply);
+            finalReply = await applySisterMomentActions(sis.id, finalReply, replyMedia);
             incompleteByKey[sis.id + ':' + stage] = incomplete;
             send('status', { id: sis.id, stage, state: incomplete ? 'incomplete' : 'replied', turnId });
             recordOwnReply(finalReply);
@@ -2022,9 +2126,10 @@ const server = http.createServer(async (req, res) => {
         } catch { turn = null; }
         const reply = turn?.text || '';
         if (turn && (reply || turn.media?.length) && !muse.isToolTitleText(reply)) {
-          recordOwnReply(reply);
+          const landed = await applySisterMomentActions(sis.id, reply, turn.media || []);
+          recordOwnReply(landed);
           return json(res, 200, { ok: true, found: true, id: sis.id, stage: body.stage || '',
-            text: reply, media: turn.media || [],
+            text: landed, media: turn.media || [],
             options: parseOptionsBlock(reply),
             incomplete: looksIncompleteReply(reply),
             turnId: body.turnId || null });
@@ -2165,6 +2270,35 @@ const server = http.createServer(async (req, res) => {
         const body = await readJson(req, 256 << 10);
         return json(res, 200, prefsStore.migrate(body.deviceId, body.prefs));
       }
+      // ---- 自定义表情包（微信式）：上传图片/GIF，data/stickers/ 持久化，
+      // 收藏引用走 prefs 跨设备同步。登录门禁同 /api/，类型按文件头校验。
+      if (p === '/api/stickers' && req.method === 'GET')
+        return json(res, 200, { stickers: stickerStore.list() });
+      if (p === '/api/stickers' && req.method === 'POST') {
+        const bytes = await readBody(req, 6 << 20, true);
+        try {
+          const sticker = stickerStore.add(bytes,
+            url.searchParams.get('label') || '');
+          return json(res, 200, { sticker });
+        } catch (e) {
+          return json(res, e.status || 400,
+            { error: e.message, code: e.code || 'STICKER_FAILED' });
+        }
+      }
+      const stickerM = /^\/api\/stickers\/([0-9a-f-]{36})$/.exec(p);
+      if (stickerM && req.method === 'GET') {
+        const st = stickerStore.get(stickerM[1]);
+        if (!st) return json(res, 404, { error: '这个表情不在啦' });
+        const bytes = fs.readFileSync(st.file);
+        res.writeHead(200, { 'content-type': st.mime,
+          'content-length': bytes.length,
+          'cache-control': 'private, max-age=86400',
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "sandbox; default-src 'none'" });
+        return res.end(bytes);
+      }
+      if (stickerM && req.method === 'DELETE')
+        return json(res, 200, { ok: stickerStore.remove(stickerM[1]) });
       // ---- 轻量任务卡 (login-gated like everything under /api/) ----
       if (p === '/api/tasks' && req.method === 'GET')
         return json(res, 200, { tasks: taskStore.list({
@@ -2254,7 +2388,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
         if (req.method === 'GET' || req.method === 'PUT')
-          return json(res, 200, { signature: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '',
+          return json(res, 200, { ok: true, id, signature: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '',
             version: fs.statSync(cover, { throwIfNoEntry: false })?.mtimeMs,
             avatarVersion: fs.statSync(avatar, { throwIfNoEntry: false })?.mtimeMs });
       }
@@ -2617,7 +2751,7 @@ async function runScheduled() {
           });
           ctx.commit();
           extras.markScheduledTarget(item.id, sis.id, 'sent');
-          recordOwnReply(reply);
+          recordOwnReply(await applySisterMomentActions(sis.id, reply));
           recordUsage(sis.id, reply.length);
           outcomes.push(sis.name + ' 已回复');
         } catch (e) {

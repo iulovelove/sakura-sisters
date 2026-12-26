@@ -64,9 +64,17 @@ const files = [
   ['avatars/mingyue.jpg', 512, [232, 244, 252], [70, 160, 210]],
   ['avatars/group.jpg', 512, cream, pink],
 ];
+// 五姐妹内置表情包占位（真图生产同步，gitignored 不提交二进制）
+for (const sis of ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue'])
+  for (let i = 1; i <= 8; i++)
+    files.push([`stickers/${sis}/${i}.webp`, 480, cream, pink]);
+// 1x1 粉色 WebP（真 WebP 编码，占位图浏览器能正常显示）
+const WEBP_1PX = Buffer.from(
+  'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64');
 for (const [rel, size, bg, fg] of files) {
   const out = path.join(pub, rel);
   fs.mkdirSync(path.dirname(out), { recursive: true });
-  if (!fs.existsSync(out)) fs.writeFileSync(out, png(size, bg, fg));
+  if (!fs.existsSync(out))
+    fs.writeFileSync(out, rel.endsWith('.webp') ? WEBP_1PX : png(size, bg, fg));
 }
 console.log('placeholder assets ready');

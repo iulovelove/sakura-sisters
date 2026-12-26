@@ -39,7 +39,8 @@ async function upstream(id, sid, prompt, opts) {
     claim: {}, AbortController, routerGuard: { decide: () => ({ allow: true }),
       registerPending: noop, noteAutoDispatch: noop },
     canReceive: () => true, contextFor: () => ({ prefix: '', newlySent: [], commit: noop, rollback: noop }),
-    sendChatQueued: upstream, recordOwnReply: noop, recordUsage: noop, publicError: e => e.message, extras: { recordUsage: noop },
+    sendChatQueued: upstream, recordOwnReply: noop,
+    applySisterMomentActions: async (id, t) => t, recordUsage: noop, publicError: e => e.message, extras: { recordUsage: noop },
     sanitizeInternalMarkers: t => t, send: (event, data) => events.push({ event, data }) };
   await vm.runInNewContext('(async()=>{' + part(server, 'const priorReplies = [];', "} catch (e) {\n          send('error'") +
     '} catch(e){throw e} })()', ctx);

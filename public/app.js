@@ -285,15 +285,15 @@ function openChatMenu() {
   const pinned = pinnedChats.has(view), muted = mutedChats.has(view);
   const st = isGroup ? null : presenceFor(view);
   // 右上角三点 = 聊天详情（照微信：查找/置顶/背景/清空；不做投诉）
-  openModal(`<h2>${escapeHtml(title)} · 聊天详情</h2>
+  openModal(`<div class="chat-detail"><h2 class="visually-hidden">${escapeHtml(title)} · 聊天详情</h2>
     <div class="menu-list">
       ${isGroup
         ? '<button class="btn menu-item" id="menu-group">👥 群公告 / 群昵称 / 群成员</button>'
         : `<button class="btn menu-item" id="menu-profile">👤 个人信息 / 她的朋友圈</button>`}
-      <button class="btn menu-item" id="menu-search">⌕ 查找聊天内容</button>
+      <button class="btn menu-item" id="menu-search">🔍 查找聊天内容</button>
       <button class="btn menu-item" id="menu-export">⬇ 导出当前对话</button>
       ${isGroup ? '<button class="btn menu-item" id="menu-distill">✦ 沉淀结论</button>' : ''}
-      <button class="btn menu-item" id="menu-pin">${pinned ? '📌 取消置顶' : '📌 置顶聊天'}</button>
+      <button class="btn menu-item" id="menu-pin">📌 置顶聊天<span class="menu-state">${pinned ? '开' : '关'}</span></button>
       <button class="btn menu-item" id="menu-mute">${muted ? '🔔 取消免打扰' : '🔕 免打扰（本机）'}</button>
       ${isGroup ? '' : `<div class="menu-row"><span>她的状态：${st.label}${st.manual ? '（手动）' : ''}</span>
         ${['', 'online', 'busy', 'sleep'].map(v =>
@@ -302,9 +302,9 @@ function openChatMenu() {
       <button class="btn menu-item" id="menu-redpacket">🧧 发红包</button>
       <button class="btn menu-item" id="menu-transfer">💸 转账</button>
       <button class="btn menu-item" id="menu-location">📍 分享位置卡</button>
-      <button class="btn menu-item" id="menu-bg">🖼 设置当前聊天背景</button>
-      <button class="btn menu-item" id="menu-clear">🗑 清空聊天记录</button>
-    </div>`);
+      <button class="btn menu-item" id="menu-bg">🖼 聊天背景</button>
+      <button class="btn menu-item menu-danger" id="menu-clear">🗑 清空聊天记录</button>
+    </div></div>`);
   if ($('menu-profile')) $('menu-profile').onclick = () => openProfile(view);
   if ($('menu-group')) $('menu-group').onclick = () => openGroupDetail();
   $('menu-bg').onclick = () => openChatBg();
@@ -581,7 +581,7 @@ async function boot() {
   accounts = Object.fromEntries(state.accounts.map(a => [a.id, a]));
   if (state.notify) notifyState = state.notify;
   showApp(); renderRail(); selectView(view);
-  applySkin(); refreshMomentsNotify();
+  applySkin(); refreshMomentsNotify(); refreshCustomAvatars();
   loadPrefs().finally(() => checkBirthdayReminders());
   if (preservedDraft) {
     const { view: dv, text } = preservedDraft; preservedDraft = null;
@@ -745,11 +745,32 @@ window.addEventListener('popstate', () => {
 });
 
 const APP_BUILD = '__BUILD__'; // stamped by server at serve time
+// 自定义头像（老公+五姐妹，服务端存）：版本表本机缓存，启动后向服务端校准。
+let customAvatars = (() => { try {
+  return JSON.parse(safeStore.get('sakura-custom-avatars') || '{}') || {};
+} catch { return {}; } })();
+const customAvatarSrc = id => customAvatars[id]
+  ? '/api/moments/profiles/' + id + '/avatar?v=' + customAvatars[id] : '';
+function noteCustomAvatar(id, version) {
+  if (version) customAvatars[id] = version; else delete customAvatars[id];
+  safeStore.set('sakura-custom-avatars', JSON.stringify(customAvatars));
+}
+async function refreshCustomAvatars() {
+  const ids = ['me', ...SISTERS.map(s => s.id)];
+  const got = await Promise.all(ids.map(id =>
+    api('/api/moments/profiles/' + id).then(r => [id, r.avatarVersion])
+      .catch(() => [id, customAvatars[id]])));
+  let changed = false;
+  for (const [id, v] of got)
+    if ((v || '') !== (customAvatars[id] || '')) { noteCustomAvatar(id, v); changed = true; }
+  if (changed) { renderRail(); renderSide(); }
+}
 function sister(id) { return SISTERS.find(s => s.id === id); }
 function avatarHtml(s, extra = '') {
   // Current Muse avatar via authenticated endpoint; static image as fallback.
   const v = accounts[s.id]?.avatarVersion;
-  const src = `/api/accounts/${s.id}/avatar${v ? '?v=' + v : ''}`;
+  const src = customAvatarSrc(s.id) ||
+    `/api/accounts/${s.id}/avatar${v ? '?v=' + v : ''}`;
   // Full-body avatar: zoom background to face/upper body in the circle.
   // The static /avatars/<id>.jpg rides underneath as a fallback layer
   // (external members may have no live avatar endpoint yet); if both
@@ -1194,10 +1215,60 @@ function fmtTime(ts) {
   return (today ? '' : (d.getMonth() + 1) + '/' + d.getDate() + ' ') +
     String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
 }
+// ---- Microsoft Fluent Emoji 3D（Teams 风格）----
+// Fluent Emoji © Microsoft, MIT License。img 加载失败回退原生 glyph，
+// 绝不裂图；alt/data-emoji 保留原 emoji，复制走 dataset.raw 原文不变。
+window.__fluentFallback = img => {
+  const span = document.createElement('span');
+  span.className = 'fluent-fallback';
+  span.textContent = img.dataset.emoji || img.alt || '';
+  img.replaceWith(span);
+};
+function fluentImgHtml(emoji, cls = '') {
+  const url = SakuraChat.fluentUrl(emoji);
+  if (!url) return escapeHtml(emoji);
+  return `<img class="fluent-emoji ${cls}" src="${url}" alt="${escapeHtml(emoji)}"
+    data-emoji="${escapeHtml(emoji)}" loading="lazy" draggable="false"
+    onerror="window.__fluentFallback(this)">`;
+}
+// 气泡内 emoji -> Fluent 图：只动文本节点，跳过代码/链接/选项按钮，
+// markdown 结构与 dataset.raw 原文都不变（复制/收藏/引用照旧）。
+function applyFluent(root) {
+  if (!root || typeof Intl.Segmenter !== 'function') return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: n => n.parentElement?.closest(
+      'code,pre,a,button,.option-card,.chat-card,.chat-card-money,script,style')
+      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  const seg = new Intl.Segmenter('zh', { granularity: 'grapheme' });
+  for (const node of nodes) {
+    const text = node.textContent;
+    if (!text || ![...seg.segment(text)].some(x =>
+      SakuraChat.isEmojiCluster(x.segment))) continue;
+    const frag = document.createDocumentFragment();
+    for (const { segment } of seg.segment(text)) {
+      const fluentSrc = SakuraChat.isEmojiCluster(segment)
+        ? SakuraChat.fluentUrl(segment) : '';
+      if (fluentSrc) {
+        const img = document.createElement('img');
+        img.className = 'fluent-emoji fluent-inline';
+        img.src = fluentSrc;
+        img.alt = segment; img.dataset.emoji = segment;
+        img.loading = 'lazy'; img.draggable = false;
+        img.onerror = () => window.__fluentFallback(img);
+        frag.appendChild(img);
+      } else frag.appendChild(document.createTextNode(segment));
+    }
+    node.replaceWith(frag);
+  }
+}
 function setBubble(bubble, text) {
   bubble.dataset.raw = text || '';
+  bubble.classList.remove('sticker-bubble', 'money-bubble');
   if (text && paintCard(bubble, text)) return;
   bubble.innerHTML = text ? SistersMarkdown.renderMarkdown(text) : '';
+  applyFluent(bubble);
   bubble.querySelectorAll('.copy-code').forEach(btn => btn.onclick = () => {
     navigator.clipboard?.writeText(btn.closest('.code-block').querySelector('code').textContent);
     toast('代码已复制');
@@ -1318,11 +1389,57 @@ function paintCard(bubble, text) {
     location: card.lat != null ? card.lat.toFixed(4) + ', ' + card.lng.toFixed(4) : '位置卡',
     sticker: '表情包，点开可收藏', chain: '点开参与接龙',
     vote: (card.options || []).join(' / ') + ' · 点开投票' };
-  bubble.innerHTML = `<button type="button" class="chat-card chat-card-${card.kind}">
-    <span class="chat-card-icon">${icons[card.kind]}</span>
+  if (card.kind === 'sticker') {
+    // 微信式大表情：无气泡底，Fluent 大图/自定义图片/GIF/姐妹头像，
+    // 入场弹跳动画；点开可收藏/管理。
+    bubble.classList.add('sticker-bubble');
+    const big = card.packId && SakuraChat.packUrl(card.packId)
+      ? `<img class="sticker-img" src="${SakuraChat.packUrl(card.packId)}"
+           alt="${escapeHtml(card.label || '表情包')}" loading="lazy"
+           onerror="this.outerHTML='<span class=sticker-gone>🌸</span>'">`
+      : card.imageId
+      ? `<img class="sticker-img" src="/api/stickers/${escapeHtml(card.imageId)}"
+           alt="${escapeHtml(card.label || '表情包')}" loading="lazy"
+           onerror="this.outerHTML='<span class=sticker-gone>🌸</span>'">`
+      : card.avatarId && sister(card.avatarId)
+        ? `<span class="sticker-avatar">${avatarHtml(sister(card.avatarId))}</span>`
+        : fluentImgHtml(card.emoji || '🌸', 'sticker-fluent');
+    bubble.innerHTML = `<button type="button" class="chat-card chat-card-sticker sticker-pop"
+      title="${escapeHtml(card.label || '表情包')}">${big}
+      ${card.label ? `<small>${escapeHtml(card.label)}</small>` : ''}</button>`;
+  } else if (card.kind === 'redpacket' || card.kind === 'transfer') {
+    bubble.classList.add('money-bubble');
+    const headEmoji = card.kind === 'redpacket' ? '🧧' : '💸';
+    const headLabel = card.kind === 'redpacket' ? '红包'
+      : '转账' + (card.target ? '给' + card.target : '');
+    bubble.innerHTML = `<button type="button" class="chat-card-money money-${card.kind}">
+      <span class="money-head">${fluentImgHtml(headEmoji, 'fluent-card')} ${escapeHtml(headLabel)}</span>
+      <span class="money-amt">¥${escapeHtml(card.amount)}</span>
+      <span class="money-note">${escapeHtml(subs[card.kind])}</span></button>`;
+  } else if (card.kind === 'location') {
+    bubble.innerHTML = `<button type="button" class="chat-card chat-card-location loc">
+      <span class="locmap">${fluentImgHtml('📍', 'fluent-loc')}</span>
+      <span class="chat-card-main loc-body"><b>${escapeHtml(card.place)}</b>
+      <small>${escapeHtml(subs.location)}</small></span></button>`;
+  } else if (card.kind === 'vote') {
+    const tallyRaw = (wxData.votes || {})[card.question + '|' + (card.options || []).join('|')];
+    const tally = { counts: (tallyRaw && typeof tallyRaw.counts === 'object' && tallyRaw.counts) || {} };
+    bubble.innerHTML = `<button type="button" class="chat-card chat-card-vote">
+      <span class="chat-card-icon">${fluentImgHtml('🗳', 'fluent-card')}</span>
+      <span class="chat-card-main"><b>${escapeHtml(titles.vote)}</b>
+      <span class="vote">${(card.options || []).map(o => {
+        const n = tally.counts[o] || 0;
+        const total = Math.max(1, Object.values(tally.counts).reduce((a, b) => a + b, 0));
+        return `<span class="vote-opt"><i style="width:${Math.round(n / total * 100)}%"></i><b>${escapeHtml(o)}${n ? ' · ' + n + '票' : ''}</b></span>`;
+      }).join('')}</span><small>点开投票</small></span></button>`;
+  } else {
+    bubble.innerHTML = `<button type="button" class="chat-card chat-card-${card.kind}">
+    <span class="chat-card-icon">${fluentImgHtml(icons[card.kind], 'fluent-card')}</span>
     <span class="chat-card-main"><b>${escapeHtml(titles[card.kind])}</b>
     <small>${escapeHtml(subs[card.kind])}</small></span></button>`;
-  bubble.querySelector('.chat-card').onclick = () => openCardModal(card);
+  }
+  bubble.querySelector('.chat-card, .chat-card-money').onclick =
+    () => openCardModal(card);
   return true;
 }
 function openCardModal(card) {
@@ -1341,14 +1458,35 @@ function openCardModal(card) {
       <p class="meta">${card.lat != null ? '坐标 ' + card.lat.toFixed(4) + ', ' + card.lng.toFixed(4) : '位置卡（未读取真实定位）'}</p>
       <button class="btn btn-primary" onclick="closeModal()">知道了</button>`);
   } else if (card.kind === 'sticker') {
-    openModal(`<div class="sticker-open"><div class="sticker-big">${escapeHtml(card.emoji)}</div>
+    const big = card.packId && SakuraChat.packUrl(card.packId)
+      ? `<img class="sticker-img sticker-img-big" src="${SakuraChat.packUrl(card.packId)}"
+           alt="${escapeHtml(card.label || '表情包')}"
+           onerror="this.outerHTML='<div class=sticker-big>🌸</div>'">`
+      : card.imageId
+      ? `<img class="sticker-img sticker-img-big" src="/api/stickers/${escapeHtml(card.imageId)}"
+           alt="${escapeHtml(card.label || '表情包')}"
+           onerror="this.outerHTML='<div class=sticker-big>🌸</div>'">`
+      : card.avatarId && sister(card.avatarId)
+        ? `<span class="sticker-avatar sticker-avatar-big">${avatarHtml(sister(card.avatarId))}</span>`
+        : `<div class="sticker-big">${fluentImgHtml(card.emoji || '🌸', 'sticker-fluent-big')}</div>`;
+    const mine = card.imageId && (wxData.stickers || [])
+      .some(x => x.imageId === card.imageId);
+    openModal(`<div class="sticker-open">${big}
       <h2>${escapeHtml(card.label || '表情包')}</h2>
       <div class="modal-actions wrap">
         <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+        ${mine ? '<button class="btn btn-danger" id="sticker-delete">删除这个表情</button>' : ''}
         <button class="btn btn-primary" id="sticker-collect">☆ 收藏这个表情</button>
       </div></div>`);
     $('sticker-collect').onclick = () => {
-      collectSticker(card.emoji, card.label); closeModal();
+      if (card.imageId) collectImageSticker(card.imageId, card.label);
+      else if (card.packId || card.avatarId) toast('姐妹表情包在表情面板「姐妹」里随时发 ☆');
+      else collectSticker(card.emoji, card.label);
+      closeModal();
+    };
+    const del = $('sticker-delete');
+    if (del) del.onclick = async () => {
+      await deleteCustomSticker(card.imageId); closeModal();
     };
   } else if (card.kind === 'chain') {
     openChainJoin(card);
@@ -2594,25 +2732,77 @@ function bindAvatarTap(el, id, name) {
     e.preventDefault(); clearTimeout(timer); pokeSister(id);
   });
 }
-// 老公自己的头像（朋友圈点头像可换，服务端存，跨设备）
+// 头像/背景上传全链路：选图（含 HEIC）→ 本机解码压缩成 JPEG（大图/HEIC
+// 都能过）→ PUT 带重试 → 回读校验版本 → 成功回执；失败给友好提示+原地重试。
 let myAvatarVersion = '';
-async function pickMyAvatar(after) {
+async function prepareImageBlob(file, maxSide = 1600) {
+  const okType = /^image\/(jpeg|png|webp|gif)$/.test(file.type || '');
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    if (scale === 1 && okType && file.size <= (3 << 20)) { bmp.close?.(); return file; }
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bmp.width * scale));
+    canvas.height = Math.max(1, Math.round(bmp.height * scale));
+    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    bmp.close?.();
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.88));
+    if (blob) return blob;
+  } catch { /* 解码失败走下面 */ }
+  if (okType && file.size <= (10 << 20)) return file;
+  throw new Error('这张图片读不出来（可能是 HEIC 在这个浏览器解不开），换一张 JPG/PNG 再试');
+}
+async function uploadProfileImage(id, kind, file) {
+  const blob = await prepareImageBlob(file, kind === 'avatar' ? 800 : 1920);
+  const endpoint = '/api/moments/profiles/' + id + '/' + kind;
+  const r = await api(endpoint, { method: 'PUT', body: blob, retries: 3,
+    timeoutMs: 60000, headers: { 'content-type': blob.type || 'image/jpeg' } });
+  const version = kind === 'avatar' ? r.avatarVersion : r.version;
+  if (!version) throw new Error('服务器没回版本，图片可能没存上');
+  // 回读校验：真能取到新图才算成功（防假成功）
+  const check = await fetch(endpoint + '?v=' + version, { cache: 'no-store' });
+  if (!check.ok) throw new Error('图片存了但读不回来（HTTP ' + check.status + '）');
+  await check.blob();
+  return { ...r, version };
+}
+function pickProfileImage(id, kind, after) {
+  const who = id === 'me' ? '老公' : (sister(id)?.name || id);
+  const label = kind === 'avatar' ? '头像' : '背景';
   const picker = document.createElement('input');
-  picker.type = 'file';
-  picker.accept = 'image/jpeg,image/png,image/webp,image/gif';
+  picker.type = 'file'; picker.accept = 'image/*'; picker.hidden = true;
+  document.body.appendChild(picker);
+  picker.addEventListener('cancel', () => picker.remove());
   picker.onchange = async () => {
-    const file = picker.files[0]; if (!file) return;
-    if (file.size > (10 << 20)) return toast('请选择 10 MB 以内的图片');
-    try {
-      const r = await api('/api/moments/profiles/me/avatar',
-        { method: 'PUT', body: file, headers: { 'content-type': file.type } });
-      myAvatarVersion = r.avatarVersion || Date.now();
-      toast('头像换好啦 🌸');
-      if (after) after();
-    } catch (e) { toast('头像没换成：' + friendlyError(e)); }
+    const file = picker.files[0]; picker.remove();
+    if (!file) return;
+    const attempt = async () => {
+      toast('正在换' + who + '的' + label + '…');
+      const r = await uploadProfileImage(id, kind, file);
+      if (kind === 'avatar') {
+        noteCustomAvatar(id, r.version);
+        if (id === 'me') myAvatarVersion = r.version;
+        renderRail(); renderSide();
+      }
+      toast('✅ ' + who + '的' + label + '换好啦，已经保存');
+      if (after) after(r);
+    };
+    try { await attempt(); } catch (e) {
+      openModal(`<h2>${label}没换成</h2>
+        <p>${escapeHtml(friendlyError(e))}</p>
+        <p class="meta">图片还在，不用重新选，点重试就行；一直失败就换一张小一点的 JPG/PNG。</p>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" onclick="closeModal()">先不换了</button>
+          <button class="btn btn-primary" id="img-retry">重试上传</button></div>`);
+      $('img-retry').onclick = async () => {
+        closeModal();
+        try { await attempt(); }
+        catch (e2) { toast(label + '还是没换成：' + friendlyError(e2) + '，稍后再试'); }
+      };
+    }
   };
   picker.click();
 }
+function pickMyAvatar(after) { pickProfileImage('me', 'avatar', after); }
 
 // ---- moments （朋友圈）: 樱花封面 + 姐妹动态卡片/点赞/评论/时间线 ----
 const MOMENT_AUTHORS = [
@@ -2642,6 +2832,7 @@ function momentTime(iso) {
   return `${dt.getMonth() + 1}月${dt.getDate()}日 ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
 }
 function momentPortrait(a) {
+  if (customAvatarSrc(a.id)) return customAvatarSrc(a.id);
   if (a.id === 'me')
     return '/api/moments/profiles/me/avatar' +
       (myAvatarVersion ? '?v=' + myAvatarVersion : '');
@@ -2693,6 +2884,7 @@ function momentCard(p) {
       </div>` : ''}
       <div class="wx-reply-hint hidden" data-reply-hint="${p.id}"></div>
       <div class="wx-comment-bar hidden" data-comment-bar="${p.id}">
+        <button class="wx-comment-emoji" data-comment-emoji="${p.id}" aria-label="表情">😀</button>
         <input class="wx-comment-input" placeholder="评论" maxlength="500" aria-label="写评论">
         <button class="wx-comment-send" data-comment="${p.id}">发送</button>
       </div>
@@ -2768,6 +2960,7 @@ function bindMomentCards() {
       const { post } = await api(`/api/moments/${b.dataset.like}/like`,
         { method: 'POST', retries: 3,
           body: JSON.stringify({ author: momentIdentity, liked }) });
+      if (liked) suppressMomentNotify(`like:${post.id}:${momentIdentity}`);
       const i = momentsPosts.findIndex(p => p.id === post.id);
       if (i >= 0) momentsPosts[i] = post;
       rerender(); refreshMomentsNotify();
@@ -2821,16 +3014,21 @@ function bindMomentCards() {
     if (!text) { toast('先写点评论内容'); return; }
     const reply = momentReply[b.dataset.comment];
     try {
-      await api(`/api/moments/${b.dataset.comment}/comments`,
+      const created = await api(`/api/moments/${b.dataset.comment}/comments`,
         { method: 'POST', retries: 3, body: JSON.stringify({
           author: momentIdentity, text,
           ...(reply ? { replyToId: reply.commentId } : {}),
           clientKey: b.dataset.commentKey || (b.dataset.commentKey = crypto.randomUUID()) }) });
+      if (created.comment?.id) suppressMomentNotify('comment:' + created.comment.id);
       delete b.dataset.commentKey;
       delete momentReply[b.dataset.comment];
       toast(reply ? `已回复${reply.authorName}` : '评论好啦');
       loadMoments(); refreshMomentsNotify();
     } catch (e) { toast('评论失败：' + friendlyError(e)); }
+  });
+  document.querySelectorAll('[data-comment-emoji]').forEach(b => b.onclick = () => {
+    const inp = b.closest('.wx-comment-bar')?.querySelector('.wx-comment-input');
+    openEmojiPanel({ insert: e => insertAtCursor(inp, e) });
   });
   document.querySelectorAll('.wx-comment-input').forEach(inp => {
     inp.onkeydown = e => {
@@ -2847,19 +3045,27 @@ function updateMomentCover() {
   const sign = document.querySelector('.wx-sign');
   const current = () => cover.isConnected && cover.dataset.url === url;
   cover.dataset.url = url;
+  let paintedVersion = -1;
   function paint(profile) {
     if (!current()) return;
+    // 旧 profile 响应晚到时不盖掉刚换好的新封面
+    const v = typeof profile.version === 'number' ? profile.version : 0;
+    if (v < paintedVersion) return;
+    paintedVersion = v;
     const image = cover.querySelector('.wx-portrait');
     image.src = profile.version ? url + '/cover?v=' + profile.version : momentPortrait(coverAuthor);
     image.classList.toggle('custom', !!profile.version);
     cover.style.background = 'linear-gradient(120deg,' + color + ',#fff 50%,' + color + ')';
-    sign.textContent = profile.signature || signature;
+    if ('signature' in profile) sign.textContent = profile.signature || signature;
+    if ('avatarVersion' in profile)
+      noteCustomAvatar(coverAuthor.id, profile.avatarVersion);
   }
   async function save(endpoint, body) {
     try {
-      paint(await api(endpoint, { method: 'PUT', body,
+      paint(await api(endpoint, { method: 'PUT', body, retries: 3,
         headers: { 'content-type': body.type || 'application/json' } }));
-    } catch (e) { toast(friendlyError(e)); }
+      toast('✅ 签名保存好啦');
+    } catch (e) { toast('签名没保存成：' + friendlyError(e) + '，再试一次'); }
   }
   paint({});
   const pending = api(url).then(paint).catch(e => toast(friendlyError(e)));
@@ -2870,18 +3076,10 @@ function updateMomentCover() {
     if (value !== null) await save(url, JSON.stringify({ signature: value }));
   };
   cover.onclick = e => {
-    if (e.target !== cover && !e.target.closest('.wx-change')) return;
-    const picker = document.createElement('input');
-    picker.type = 'file';
-    picker.accept = 'image/jpeg,image/png,image/webp,image/gif';
-    picker.onchange = async () => {
-      const file = picker.files[0];
-      if (!file) return;
-      if (file.size > (10 << 20)) return toast('请选择 10 MB 以内的图片');
-      await pending;
-      await save(url + '/cover', file);
-    };
-    picker.click();
+    // 封面图层铺满整块：点封面任意处（除头像/铃铛/相机/返回）都换背景
+    // 同步弹选择器保住用户手势；旧响应靠 paint 的版本守卫挡掉
+    if (e.target.closest('#moment-cover-av,#moment-notify,#moment-cam,#moment-back,.wx-cover-user')) return;
+    pickProfileImage(coverAuthor.id, 'cover', r => paint(r));
   };
   cover.querySelector('.wx-cover-name').textContent = coverAuthor.name;
   const avBtn = cover.querySelector('#moment-cover-av');
@@ -2899,6 +3097,8 @@ function refreshMoments() {
   return loadMoments();
 }
 async function openMoments(personId = '') {
+  // 只看主时间线才清新动态红点；看某人主页不误清其他姐妹的
+  if (!personId) safeStore.set('sakura-moments-seen', String(Date.now()));
   momentsFilter = personId || '';
   momentsHome = momentsFilter;
   momentIdentity = momentsFilter || 'me'; // 主页代发默认身份
@@ -2922,14 +3122,23 @@ async function openMoments(personId = '') {
     </div>
     <button class="wx-sign" aria-label="编辑签名"></button>
     <div class="wx-compose hidden" id="moments-compose">
-      <div class="wx-identity-row"><span>以谁的身份发：</span>
-        ${MOMENT_AUTHORS.map(a => `<button type="button" class="mini-btn wx-identity ${a.id === momentIdentity ? 'on' : ''}" data-identity="${a.id}">${a.name}</button>`).join('')}
+      <div class="seg wx-identity-seg" role="tablist" aria-label="以谁的身份发">
+        ${MOMENT_AUTHORS.map(a => `<button type="button" class="wx-identity ${a.id === momentIdentity ? 'on' : ''}" data-identity="${a.id}">${a.name}</button>`).join('')}
       </div>
-      <textarea id="moment-text" rows="3" maxlength="2000" placeholder="分享这一刻，好友可见…"></textarea>
-      <div class="wx-compose-row">
-        <label class="wx-pick">🖼 图片/语音
+      <textarea id="moment-text" class="ta" rows="3" maxlength="2000" placeholder="分享这一刻，好友可见…"></textarea>
+      <div class="grid9" id="moment-grid9">
+        <label class="add" title="添加图片/语音">＋
           <input type="file" id="moment-files" accept="image/*,audio/*" multiple hidden>
         </label>
+      </div>
+      <button type="button" class="wx-compose-rowitem" id="moment-loc">
+        <span>📍</span><span class="grow">所在位置</span>
+        <span class="meta" id="moment-loc-val">不显示 ›</span></button>
+      <button type="button" class="wx-compose-rowitem" id="moment-remind">
+        <span>👀</span><span class="grow">提醒谁看</span>
+        <span class="meta" id="moment-remind-val">不提醒 ›</span></button>
+      <div class="wx-compose-row">
+        <button type="button" class="wx-pick" id="moment-emoji">😀 表情</button>
         <span id="moment-file-names" class="meta"></span>
         <span class="grow"></span>
         <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
@@ -2962,16 +3171,43 @@ async function openMoments(personId = '') {
       x.classList.toggle('on', x === b));
     toast('将以' + momentIdentityName() + '的身份发动态/点赞/评论');
   });
+  let momentLoc = false, momentRemind = false;
+  $('moment-loc').onclick = () => {
+    momentLoc = !momentLoc;
+    $('moment-loc-val').textContent = momentLoc ? 'Sakura · 樱璃小筑 ›' : '不显示 ›';
+  };
+  $('moment-remind').onclick = () => {
+    momentRemind = !momentRemind;
+    $('moment-remind-val').textContent = momentRemind ? '五姐妹 ›' : '不提醒 ›';
+  };
   $('moment-files').onchange = e => {
-    const files = [...e.target.files].slice(0, 10);
+    const files = [...e.target.files].slice(0, 9);
     $('moment-file-names').textContent = files.length
       ? `已选 ${files.length} 个：${files.map(f => f.name).join('、').slice(0, 60)}` : '';
+    const grid = $('moment-grid9');
+    grid.querySelectorAll('img,.grid9-file').forEach(n => n.remove());
+    for (const f of files) {
+      if (f.type.startsWith('image/')) {
+        const img = document.createElement('img');
+        img.src = URL.createObjectURL(f); img.alt = f.name;
+        grid.insertBefore(img, grid.querySelector('.add'));
+      } else {
+        const d = document.createElement('div');
+        d.className = 'add grid9-file'; d.textContent = '♪';
+        grid.insertBefore(d, grid.querySelector('.add'));
+      }
+    }
   };
   $('moment-send').onclick = async e => {
     const author = momentIdentity;
     const authorName = momentIdentityName();
-    const text = $('moment-text').value.trim();
-    const files = [...$('moment-files').files].slice(0, 10);
+    let text = $('moment-text').value.trim();
+    if (momentLoc && !text.includes('Sakura · 樱璃小筑'))
+      text = (text ? text + '\n' : '') + '📍 Sakura · 樱璃小筑';
+    if (momentRemind)
+      text = (text ? text + '\n' : '') +
+        SISTERS.map(x => '@' + x.name).join(' ') + ' 来看看';
+    const files = [...$('moment-files').files].slice(0, 9);
     if (!text && !files.length) { toast('先写点内容或选图片'); return; }
     e.currentTarget.disabled = true;
     const idempotencyKey = crypto.randomUUID();
@@ -3003,6 +3239,9 @@ async function openMoments(personId = '') {
       $('moment-file-names').textContent = '';
       $('moments-compose').classList.add('hidden');
       momentsFilter = author;
+      // 自己发的（哪怕代姐妹身份）不提醒自己：只抑制这一条，
+      // 不动水位，免得顺手清掉别的姐妹的未读
+      suppressMomentNotify('post:' + post.id);
       momentsPosts = [post, ...momentsPosts.filter(p => p.id !== post.id && p.author === author)];
       paintMoments(); updateMomentCover();
       document.querySelector(`[data-post="${post.id}"]`)?.classList.add('wx-flash');
@@ -3013,18 +3252,41 @@ async function openMoments(personId = '') {
   };
   const focusCompose = () => { $('moments-compose')?.classList.remove('hidden'); $('moment-text')?.focus(); };
   $('moment-cam').onclick = focusCompose;
+  $('moment-emoji').onclick = () =>
+    openEmojiPanel({ insert: e => insertAtCursor($('moment-text'), e) });
   $('moment-notify').onclick = () => openMomentsNotify();
   refreshMoments(); refreshMomentsNotify();
 }
-// ---- 朋友圈提醒入口红点：新动态/点赞/评论/回复（微信式）----
-let momentsNotifyCount = 0;
+// ---- 朋友圈提醒照微信：自己发的不提醒自己；别人发新动态 -> 入口红点；
+// 提醒列表只放点赞/评论/回复。两个水位：看过动态 / 看过提醒，互不误清。
+let momentsNotifyCount = 0;    // 入口红点（新动态+赞评未读）
+let momentsInteractCount = 0;  // 铃铛红点（只赞/评/回复未读）
 const momentsSeenTs = () => Number(safeStore.get('sakura-moments-seen') || 0);
+// 提醒水位首次落地时固定一次，之后与动态水位互不跟随
+if (!safeStore.get('sakura-moments-notify-seen'))
+  safeStore.set('sakura-moments-notify-seen', String(momentsSeenTs()));
+const momentsNotifySeenTs = () =>
+  Number(safeStore.get('sakura-moments-notify-seen') || 0);
+// 代发（以姐妹身份发帖/点赞/评论）是老公自己操作，不提醒自己
+const momentsSuppress = () => { try {
+  return new Set(JSON.parse(safeStore.get('sakura-moments-suppress') || '[]'));
+} catch { return new Set(); } };
+function suppressMomentNotify(key) {
+  const s = momentsSuppress(); s.add(key);
+  safeStore.set('sakura-moments-suppress', JSON.stringify([...s].slice(-200)));
+}
+const notifyKey = n => n.type === 'like' ? `like:${n.postId}:${n.author}`
+  : n.commentId ? `comment:${n.commentId}` : `${n.type}:${n.postId}`;
+// post 抑制键与 notifyKey 对齐：'post:' + postId
 function paintMomentsDots() {
-  for (const id of ['moment-notify-dot', 'rail-moments-dot', 'head-moments-dot']) {
+  for (const id of ['rail-moments-dot', 'head-moments-dot']) {
     const el = $(id); if (!el) continue;
     el.classList.toggle('hidden', !momentsNotifyCount);
     el.textContent = momentsNotifyCount > 9 ? '9+' : String(momentsNotifyCount || '');
   }
+  const bell = $('moment-notify-dot');
+  if (bell) { bell.classList.toggle('hidden', !momentsInteractCount);
+    bell.textContent = momentsInteractCount > 9 ? '9+' : String(momentsInteractCount || ''); }
   const more = $('more-moments-dot');
   if (more) { more.classList.toggle('hidden', !momentsNotifyCount);
     more.textContent = momentsNotifyCount ? String(Math.min(momentsNotifyCount, 99)) : ''; }
@@ -3036,8 +3298,15 @@ async function fetchMomentsNotify(since) {
 }
 async function refreshMomentsNotify() {
   try {
-    const list = await fetchMomentsNotify(momentsSeenTs());
-    momentsNotifyCount = list.length;
+    const since = Math.min(momentsSeenTs(), momentsNotifySeenTs());
+    const suppress = momentsSuppress();
+    const list = (await fetchMomentsNotify(since))
+      .filter(n => n.author !== 'me' && !suppress.has(notifyKey(n)));
+    const newPosts = list.filter(n =>
+      n.type === 'post' && n.ts > momentsSeenTs()).length;
+    momentsInteractCount = list.filter(n =>
+      n.type !== 'post' && n.ts > momentsNotifySeenTs()).length;
+    momentsNotifyCount = newPosts + momentsInteractCount;
   } catch { /* 提醒拉不到不打扰：红点保持上次状态，原始报错不外抛 */ }
   paintMomentsDots();
 }
@@ -3045,9 +3314,12 @@ async function openMomentsNotify() {
   let list = [];
   try { list = await fetchMomentsNotify(0); }
   catch (e) { toast('提醒加载失败：' + friendlyError(e)); return; }
-  const seen = momentsSeenTs();
+  const seen = momentsNotifySeenTs();
+  const suppress = momentsSuppress();
+  list = list.filter(n => n.type !== 'post' && n.author !== 'me' &&
+    !suppress.has(notifyKey(n)));
   openModal(`<h2>🔔 朋友圈提醒</h2>
-    <div class="sub">点赞、评论、回复和姐妹的新动态都在这里；打开即算看过，红点会消失。</div>
+    <div class="sub">谁点赞、评论、回复了你都在这里；姐妹的新动态看朋友圈入口红点。</div>
     <div class="notify-list">${list.length ? list.map((n, i) => {
       const a = momentAuthor(n.author);
       const icon = { like: '♡', comment: '💬', reply: '↩', post: '❀' }[n.type] || '❀';
@@ -3055,14 +3327,16 @@ async function openMomentsNotify() {
         ${momentAvatar(a)}<span class="grow"><b>${escapeHtml(a.name)}</b> ${icon} ${escapeHtml(n.text)}
         <span class="meta">${momentTime(new Date(n.ts).toISOString())}</span></span>
         ${n.ts > seen ? '<span class="wx-dot"></span>' : ''}</button>`;
-    }).join('') : '<div class="session-empty">还没有提醒，姐妹发动态/点赞/评论会出现在这里</div>'}
+    }).join('') : '<div class="session-empty">还没有提醒，姐妹点赞/评论你会出现在这里</div>'}
     </div>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
-  safeStore.set('sakura-moments-seen', String(Date.now()));
-  momentsNotifyCount = 0; paintMomentsDots();
+  safeStore.set('sakura-moments-notify-seen', String(Date.now()));
+  momentsInteractCount = 0;
+  momentsNotifyCount = Math.max(0, momentsNotifyCount -
+    list.filter(n => n.ts > seen).length);
+  paintMomentsDots(); refreshMomentsNotify();
   document.querySelectorAll('[data-notify]').forEach(b => b.onclick = () => {
-    const n = list[Number(b.dataset.notify)];
-    openMoments(n.type === 'post' ? n.author : '');
+    openMoments('');
   });
 }
 setInterval(() => { if (appBooted) refreshMomentsNotify(); }, 60000);
@@ -3085,19 +3359,39 @@ if (new URLSearchParams(location.search).get('moments')) {
 }
 
 $('rail-broadcast').onclick = () => {
-  openModal(`<h2>一键群发</h2><div class="sub">当前群聊模式：${GROUP_MODE_LABEL[groupMode]}（在群聊右上角切换）。还没就绪的成员会明确说明差哪一步。</div><div class="bc-avatars">${SISTERS.map(s => avatarHtml(s)).join('')}</div>
-    <textarea id="bc-text" rows="4" placeholder="要群发的内容…"></textarea>
+  const picked = new Set(SISTERS.map(x => x.id));
+  openModal(`<h2>一键群发</h2><div class="sub">勾选要发的姐妹，一条发多人。当前群聊模式：${GROUP_MODE_LABEL[groupMode]}。还没就绪的成员会明确说明差哪一步。</div>
+    <div class="bc-list">${SISTERS.map(x => `
+      <button type="button" class="bc-row" data-bc="${x.id}">
+        ${avatarHtml(x)}<span class="grow"><b>${escapeHtml(x.name)}</b>
+        <span class="meta">${escapeHtml(presenceFor(x.id).label)}</span></span>
+        <span class="check on" data-bc-check="${x.id}">✓</span></button>`).join('')}
+    </div>
+    <textarea id="bc-text" class="ta" rows="4" placeholder="要群发的内容…"></textarea>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">取消</button>
-    <button class="btn btn-primary" id="bc-send">群发给她们</button></div>`);
+    <button class="btn btn-primary" id="bc-send">发给 ${picked.size} 位姐妹</button></div>`);
+  document.querySelectorAll('[data-bc]').forEach(b => b.onclick = () => {
+    const id = b.dataset.bc;
+    if (picked.has(id)) picked.delete(id); else picked.add(id);
+    b.querySelector('.check').classList.toggle('on', picked.has(id));
+    b.querySelector('.check').textContent = picked.has(id) ? '✓' : '';
+    $('bc-send').textContent = '发给 ' + picked.size + ' 位姐妹';
+  });
   $('bc-send').onclick = async e => {
-    const text = $('bc-text').value.trim();
-    if (!text) return;
+    const raw = $('bc-text').value.trim();
+    if (!raw) return;
+    if (!picked.size) { toast('先勾选至少一位姐妹'); return; }
     if (busy) { toast('上一条还在发送，群发文字已保留，等回完再点群发'); return; }
     e.target.disabled = true;
     await selectView('group');
+    // 全选 = 原广播（@ 不缩小范围）；子集 = @点名只发给选中的姐妹。
+    const all = picked.size === SISTERS.length;
+    const text = all ? raw
+      : SISTERS.filter(x => picked.has(x.id)).map(x => '@' + x.name).join(' ') + ' ' + raw;
     // Independent of the composer; targets forced null (an @ in the
     // broadcast text must not narrow a broadcast to one sister).
-    nextSendForceTargetsNull = true;
+    if (all) nextSendForceTargetsNull = true; // 全选广播不缩小范围
+    else nextSendForceTargetsNull = false; // 子集 @点名，不继承上次残留
     send({ overrideText: text, consumeDraft: false });
   };
 };
@@ -3214,7 +3508,8 @@ $('rail-settings').onclick = async () => {
       路线图（想做哪个跟 Takagi 说）：语音通话式连续对话、姐妹主动来信收件箱、对话分支/重答、
       多平台账号（ChatGPT/Gemini 等）、代理池、云端加密备份、创作画布。</div></div></div>
     <div class="account-row"><div class="grow"><div class="name">🌸 Sakura版本</div>
-      <div class="meta">当前版本 <b id="app-build">${APP_BUILD}</b>。界面糊住/没更新时点检查更新，会拉最新版并刷新。</div></div>
+      <div class="meta">当前版本 <b id="app-build">${APP_BUILD}</b>。界面糊住/没更新时点检查更新，会拉最新版并刷新。<br>
+      表情为 Microsoft Fluent Emoji 3D（© Microsoft，MIT License），加载失败自动回退系统表情。</div></div>
       <button class="btn btn-ghost" id="check-update">检查更新</button></div>
     </section></div></div>
     <div class="modal-actions"><button class="btn btn-ghost" id="logout-btn">退出登录</button>
@@ -3390,7 +3685,23 @@ function toast(msg) {
   }, 2600);
 }
 function openLightbox(src) { $('lightbox-img').src = src; $('lightbox').classList.remove('hidden'); noteOverlayOpened(); }
-$('lightbox').onclick = () => closeAllOverlays();
+$('lightbox').onclick = e => { if (e.target.id !== 'lightbox-collect') closeAllOverlays(); };
+// 聊天/朋友圈图片一键收藏为表情（微信式）：同源图取回存进自定义表情。
+$('lightbox-collect').onclick = async e => {
+  e.stopPropagation();
+  const src = $('lightbox-img').src;
+  if (!src) return;
+  e.currentTarget.disabled = true;
+  try {
+    const r = await fetch(src);
+    if (!r.ok) throw new Error('图片取不回来');
+    const blob = await r.blob();
+    const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+    const file = new File([blob], '收藏表情.' + ext, { type: blob.type });
+    if (await uploadCustomSticker(file, '收藏表情')) closeAllOverlays();
+  } catch (err) { toast('收藏为表情失败：' + friendlyError(err)); }
+  finally { const b = $('lightbox-collect'); if (b) b.disabled = false; }
+};
 // TTS: chunked queue, never truncated. Auto replies (group: several
 // sisters in a row) queue in order instead of cancelling each other;
 // manual 朗读 replaces the queue, tapping again / toggling off stops.
@@ -3500,7 +3811,7 @@ function renderMedia(m, sisterId) {
     };
     const toText = document.createElement('button');
     toText.className = 'mini-btn voice-to-text'; toText.textContent = '转文字';
-    toText.onclick = () => openVoiceToText();
+    toText.onclick = () => openVoiceToText(url);
     wrap.querySelector('.voice-player').appendChild(toText);
   } else {
     wrap.innerHTML = fileCardHtml(m, url);
@@ -3669,25 +3980,89 @@ function openLocationCard() {
     await send({ overrideText: text, consumeDraft: false });
   };
 }
-// 语音转文字： no server ASR channel — say so plainly. Browser dictation
-// (SpeechRecognition) is offered only where the browser provides it.
-function openVoiceToText() {
+// 语音转文字：优先服务器 Fish ASR 通道（语音条/音频文件），
+// 没配或失败时退回浏览器听写（SpeechRecognition），两条路都给回执。
+async function transcribeBlob(blob) {
+  const r = await api('/api/asr', { method: 'POST', body: blob, timeoutMs: 130000,
+    headers: { 'content-type': blob.type || 'audio/webm' } });
+  return r.text;
+}
+function showTranscript(text) {
+  openModal(`<h2>🎙 语音转文字</h2>
+    <p class="transcript-text">${escapeHtml(text)}</p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+      <button class="btn btn-primary" id="transcript-fill">填进输入框</button></div>`);
+  $('transcript-fill').onclick = () => {
+    const box = $('composer');
+    box.value = (box.value ? box.value + ' ' : '') + text;
+    autoGrow(); saveDraft(); updateSendState(); closeModal(); box.focus();
+    toast('✅ 文字填进输入框啦');
+  };
+}
+function startDictation() {
   const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  openModal(`<h2>🎙 语音转文字</h2><p>${SakuraChat.VOICE_TRANSCRIPT_NOTICE}</p>
-    ${Rec ? '<div class="modal-actions"><button class="btn btn-primary" id="dictate-go">开始听写到输入框</button></div>'
-          : '<p class="meta">这个浏览器也没有听写功能。</p>'}
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">知道了</button></div>`);
-  if (Rec) $('dictate-go').onclick = () => {
-    closeModal();
-    const rec = new Rec(); rec.lang = 'zh-CN'; rec.interimResults = false;
-    toast('听写中，说完会自动填进输入框…');
-    rec.onresult = e => {
-      const t = e.results?.[0]?.[0]?.transcript || '';
-      if (t) { const box = $('composer'); box.value = (box.value + t).trim();
-        autoGrow(); saveDraft(); updateSendState(); box.focus(); }
+  if (!Rec) return toast('这个浏览器没有听写功能，换 Safari/Chrome 试试');
+  const rec = new Rec();
+  rec.lang = 'zh-CN'; rec.interimResults = true; rec.continuous = false;
+  let finalText = '', failed = false;
+  toast('🎙 听写中，说完会自动填进输入框…');
+  rec.onresult = e => {
+    for (let i = e.resultIndex || 0; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) finalText += r[0].transcript;
+    }
+  };
+  rec.onend = () => {
+    if (failed) return;
+    if (!finalText.trim()) return toast('没听清，再点一次听写试试');
+    const box = $('composer');
+    box.value = (box.value ? box.value + ' ' : '') + finalText.trim();
+    autoGrow(); saveDraft(); updateSendState(); box.focus();
+    toast('✅ 听写好啦，文字在输入框里');
+  };
+  rec.onerror = e => { failed = true; toast(e.error === 'not-allowed'
+    ? '麦克风权限被拒绝，去浏览器设置里允许麦克风再试'
+    : '听写没成功，检查麦克风后再试'); };
+  try { rec.start(); } catch { toast('听写启动失败，稍后再试'); }
+}
+async function openVoiceToText(audioUrl) {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (audioUrl) {
+    toast('🎙 正在转文字…');
+    try {
+      const blob = await (await fetch(audioUrl)).blob();
+      showTranscript(await transcribeBlob(blob));
+      return;
+    } catch (e) {
+      // 服务器通道没配/失败：说清原因，给听写替代，不装成功
+      openModal(`<h2>🎙 语音转文字</h2><p>${escapeHtml(friendlyError(e))}</p>
+        ${Rec ? '<div class="modal-actions"><button class="btn btn-primary" id="dictate-go">改用浏览器听写</button></div>' : ''}
+        <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">知道了</button></div>`);
+      if (Rec) $('dictate-go').onclick = () => { closeModal(); startDictation(); };
+      return;
+    }
+  }
+  openModal(`<h2>🎙 语音转文字</h2>
+    <p class="meta">可以选一个语音文件转文字，或者直接听写到输入框。</p>
+    <div class="modal-actions wrap">
+      <button class="btn btn-primary" id="asr-pick">选语音文件转文字</button>
+      ${Rec ? '<button class="btn btn-ghost" id="dictate-go">浏览器听写</button>' : ''}
+      <button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+  if (Rec) $('dictate-go').onclick = () => { closeModal(); startDictation(); };
+  $('asr-pick').onclick = () => {
+    const picker = document.createElement('input');
+    picker.type = 'file'; picker.accept = 'audio/*'; picker.hidden = true;
+    document.body.appendChild(picker);
+    picker.addEventListener('cancel', () => picker.remove());
+    picker.onchange = async () => {
+      const file = picker.files[0]; picker.remove();
+      if (!file) return;
+      closeModal(); toast('🎙 正在转文字…');
+      try { showTranscript(await transcribeBlob(file)); }
+      catch (e) { toast('转文字没成功：' + friendlyError(e)); }
     };
-    rec.onerror = () => toast('听写没成功，检查麦克风权限后再试');
-    try { rec.start(); } catch { toast('听写启动失败，稍后再试'); }
+    picker.click();
   };
 }
 // Composer "+" menu (own modal, same on phone + web)
@@ -3701,24 +4076,24 @@ function pickFiles({ accept, capture } = {}) {
   document.body.appendChild(input); input.click();
 }
 function openPlusMenu() {
-  openModal(`<h2>更多</h2><div class="plus-grid">
-    <button class="plus-cell" id="plus-photo"><span>🖼</span>照片</button>
-    <button class="plus-cell" id="plus-camera"><span>📷</span>拍摄</button>
-    <button class="plus-cell" id="plus-location"><span>📍</span>位置</button>
-    <button class="plus-cell" id="plus-file"><span>📁</span>文件</button>
-    <button class="plus-cell" id="plus-sticker"><span>😀</span>表情包</button>
-    <button class="plus-cell" id="plus-poke"><span>👉</span>拍一拍</button>
-    <button class="plus-cell" id="plus-redpacket"><span>🧧</span>红包</button>
-    <button class="plus-cell" id="plus-transfer"><span>💸</span>转账</button>
-    <button class="plus-cell" id="plus-chain"><span>🔗</span>接龙</button>
-    <button class="plus-cell" id="plus-vote"><span>🗳</span>投票</button>
-    <button class="plus-cell" id="plus-voice-text"><span>🎙</span>语音转文字</button>
+  openModal(`<h2>更多</h2><div class="plus-grid moregrid">
+    <button class="plus-cell" id="plus-photo"><span>${fluentImgHtml('🖼', 'fluent-plus')}</span>照片</button>
+    <button class="plus-cell" id="plus-camera"><span>${fluentImgHtml('📷', 'fluent-plus')}</span>拍摄</button>
+    <button class="plus-cell" id="plus-location"><span>${fluentImgHtml('📍', 'fluent-plus')}</span>位置</button>
+    <button class="plus-cell" id="plus-file"><span>${fluentImgHtml('📁', 'fluent-plus')}</span>文件</button>
+    <button class="plus-cell" id="plus-sticker"><span>${fluentImgHtml('😀', 'fluent-plus')}</span>表情包</button>
+    <button class="plus-cell" id="plus-poke"><span>${fluentImgHtml('👉', 'fluent-plus')}</span>拍一拍</button>
+    <button class="plus-cell" id="plus-redpacket"><span>${fluentImgHtml('🧧', 'fluent-plus')}</span>红包</button>
+    <button class="plus-cell" id="plus-transfer"><span>${fluentImgHtml('💸', 'fluent-plus')}</span>转账</button>
+    <button class="plus-cell" id="plus-chain"><span>${fluentImgHtml('🔗', 'fluent-plus')}</span>接龙</button>
+    <button class="plus-cell" id="plus-vote"><span>${fluentImgHtml('🗳', 'fluent-plus')}</span>投票</button>
+    <button class="plus-cell" id="plus-voice-text"><span>${fluentImgHtml('🎙', 'fluent-plus')}</span>语音转文字</button>
   </div><div class="sub"></div>`);
   $('plus-photo').onclick = () => { closeModal(); pickFiles({ accept: 'image/*,video/*' }); };
   $('plus-camera').onclick = () => { closeModal(); pickFiles({ accept: 'image/*', capture: 'environment' }); };
   $('plus-file').onclick = () => { closeModal(); $('file-input').click(); };
   $('plus-location').onclick = () => openLocationCard();
-  $('plus-sticker').onclick = () => openStickers();
+  $('plus-sticker').onclick = () => { closeModal(); openStickers(); };
   $('plus-poke').onclick = () => pokeSister();
   $('plus-redpacket').onclick = () => openMoneyCard('redpacket');
   $('plus-transfer').onclick = () => openMoneyCard('transfer');
@@ -3755,46 +4130,236 @@ function allStickers() {
   const seen = new Set();
   return [...DEFAULT_STICKERS.map(([emoji, label]) => ({ emoji, label })),
     ...(wxData.stickers || [])]
-    .filter(s => s?.emoji && !seen.has(s.emoji + s.label) &&
-      seen.add(s.emoji + s.label));
+    .filter(st => (st?.emoji || st?.imageId) &&
+      !seen.has((st.imageId ? 'img:' + st.imageId : st.emoji) + st.label) &&
+      seen.add((st.imageId ? 'img:' + st.imageId : st.emoji) + st.label));
 }
 function collectSticker(emoji, label) {
   if (!emoji) return;
   wxData.stickers = wxData.stickers || [];
-  if (allStickers().some(s => s.emoji === emoji && s.label === (label || '')))
+  if (allStickers().some(st => st.emoji === emoji && st.label === (label || '')))
     return toast('这个表情已经收藏啦 ☆');
   wxData.stickers.push({ emoji, label: label || '' }); wxSave();
   toast('表情收藏好啦，在＋号「表情包」里发送 ☆');
+}
+function collectImageSticker(imageId, label) {
+  if (!imageId) return;
+  wxData.stickers = wxData.stickers || [];
+  if (wxData.stickers.some(st => st.imageId === imageId))
+    return toast('这个表情已经收藏啦 ☆');
+  wxData.stickers.push({ imageId, label: label || '图片表情' }); wxSave();
+  toast('表情收藏好啦，在表情面板「收藏」里发送 ☆');
+}
+// 上传图片/GIF 做自定义表情：服务端 data/stickers/ 持久化，
+// 收藏引用进 prefs 跨设备同步。失败只报友好提示。
+let stickerUploading = false;
+async function uploadCustomSticker(file, label) {
+  if (!file || stickerUploading) return null;
+  stickerUploading = true;
+  if (file.size > 5 * 1024 * 1024) { stickerUploading = false; toast('表情图片太大了，换个 5MB 以内的'); return null; }
+  try {
+    const r = await fetch('/api/stickers?label=' +
+      encodeURIComponent(label || file.name.replace(/\.[^.]+$/, '').slice(0, 30)),
+      { method: 'POST', body: file });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 401) { handleUnauthorized(); return null; }
+    if (!r.ok) throw Object.assign(
+      new Error(SakuraChat.friendlyError({ message: d.error, status: r.status })),
+      { status: r.status });
+    collectImageSticker(d.sticker.id, d.sticker.label);
+    return d.sticker;
+  } catch (e) { toast('上传表情失败：' + friendlyError(e)); return null; }
+  finally { stickerUploading = false; }
+}
+async function deleteCustomSticker(imageId) {
+  wxData.stickers = (wxData.stickers || []).filter(st => st.imageId !== imageId);
+  wxSave();
+  try { await api('/api/stickers/' + imageId, { method: 'DELETE' }); }
+  catch (e) { toast('删除没同步上：' + friendlyError(e)); return false; }
+  toast('这个表情删掉啦');
+  return true;
+}
+function removeCollectedSticker(st) {
+  wxData.stickers = (wxData.stickers || []).filter(x =>
+    st.imageId ? x.imageId !== st.imageId
+      : !(x.emoji === st.emoji && (x.label || '') === (st.label || '')));
+  wxSave();
 }
 async function sendCardText(text) {
   closeModal();
   await send({ overrideText: text, consumeDraft: false });
 }
-function openStickers() {
-  const list = allStickers();
-  openModal(`<h2>😀 表情包</h2>
-    <div class="sub">点一下就发到当前聊天；☆ 是你收藏的。收到姐妹的表情卡，点开也能收藏。</div>
-    <div class="sticker-grid">${list.map((s, i) =>
-      `<button class="sticker-cell" data-sticker="${i}"><span>${escapeHtml(s.emoji)}</span>
-       <small>${escapeHtml(s.label || '')}${(wxData.stickers || []).some(x => x.emoji === s.emoji && x.label === s.label) ? ' ☆' : ''}</small></button>`).join('')}
-    </div>
-    <div class="notify-key-row">
-      <input id="sticker-emoji" class="modal-input sticker-emoji-in" maxlength="8" placeholder="表情，如 🍓">
-      <input id="sticker-label" class="modal-input" maxlength="30" placeholder="名字，如 草莓">
-      <button class="btn btn-primary" id="sticker-add">收藏</button>
-    </div>
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
-  document.querySelectorAll('[data-sticker]').forEach(b => b.onclick = () => {
-    const s = list[Number(b.dataset.sticker)];
-    sendCardText(SakuraChat.stickerText(s));
-  });
-  $('sticker-add').onclick = () => {
-    const emoji = $('sticker-emoji').value.trim();
-    if (!emoji) return toast('先填一个表情');
-    collectSticker(emoji, $('sticker-label').value.trim());
-    openStickers();
-  };
+// ---- 表情面板：最近 / 姐妹表情包 / 收藏 / 系统 emoji 分类 ----
+// 聊天：系统 emoji 插入输入框，姐妹/收藏表情发大表情卡；
+// 朋友圈/评论：都插入文字。最近使用本机记 24 个。
+const EMOJI_CATS = [
+  ['笑脸', '😀😁😂🤣😊😍🥰😘😎🤔😴🥺😭😱🥳😇🙃😉😌🤗🤭🫣😏🙄😬🤤😪🤧🥴😵'],
+  ['爱心手势', '💗💖💕💘💝❤️🧡💛💚💙💜🖤🤍👍👎👏🙏💪👌✌️🤞🫶👋🤝🫂💋'],
+  ['食物', '🍰🧁🍪🍩🍓🍒🍑🍉🍇🍊🍋🍎🥭🍍🥥🧋☕🍵🍺🍷🍜🍲🍣🍔🍟🍕'],
+  ['动物自然', '🐰🐱🐶🐼🐨🦊🐻🐷🐸🐵🦋🐝🌸🌺🌻🌹🌷🌿🍀🌙⭐☀️🌈❄️🔥'],
+  ['活动物品', '🎀🎁🎈🎉🎊🧧🎄🎂📷🎵🎧📚✏️💌🔑🏠🚗✈️⚽🏀🎮🎬💎👑'],
+];
+const SISTER_STICKERS = {
+  takagi: [['🌸','樱花姐姐'],['🎀','蝴蝶结'],['🍰','草莓蛋糕'],['💗','贴贴'],['🌙','晚安'],['🥰','喜欢你']],
+  moli: [['📚','看书'],['🍵','热红茶'],['🌙','月亮'],['🖤','墨色'],['🥺','乖巧'],['💕','想你']],
+  xiaolin: [['🍪','曲奇'],['🧋','奶茶'],['🍓','草莓'],['🤣','笑死'],['😋','好吃'],['⭐','闪亮']],
+  lingshuang: [['❄️','雪'],['💻','代码'],['🖤','高冷'],['👍','通过'],['🔍','审查'],['✨','完成']],
+  mingyue: [['🐳','鲸鱼'],['🌊','海浪'],['🍚','白米饭'],['💙','深蓝'],['😴','睡了'],['🫧','泡泡']],
+};
+const emojiRecent = () => { try {
+  return (JSON.parse(safeStore.get('sakura-emoji-recent') || '[]') || [])
+    .map(e => typeof e === 'string' ? { emoji: e, label: '', kind: 'emoji' } : e)
+    .filter(e => e?.emoji || e?.imageId || e?.avatarId || e?.packId)
+    .map(e => ({ ...e, kind: e.kind || (e.imageId || e.avatarId || e.packId ? 'sticker' : 'emoji') }));
+} catch { return []; } };
+function noteEmojiRecent(entry, label = '', kind = 'emoji') {
+  const item = typeof entry === 'string'
+    ? { emoji: entry, label, kind } : { ...entry, kind };
+  const key = x => (x.packId ? 'pack:' + x.packId : x.imageId ? 'img:' + x.imageId
+    : x.avatarId ? 'av:' + x.avatarId : x.emoji) + '|' + x.kind;
+  const list = [item,
+    ...emojiRecent().filter(e => key(e) !== key(item))].slice(0, 24);
+  safeStore.set('sakura-emoji-recent', JSON.stringify(list));
 }
+function insertAtCursor(el, text) {
+  if (!el) return;
+  const s = el.selectionStart ?? el.value.length;
+  const e = el.selectionEnd ?? s;
+  el.value = el.value.slice(0, s) + text + el.value.slice(e);
+  el.focus();
+  const pos = s + text.length;
+  try { el.setSelectionRange(pos, pos); } catch {}
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  if (el.id === 'composer') { autoGrow(); saveDraft(); updateSendState(); }
+}
+function openEmojiPanel({ insert, sendSticker, back } = {}) {
+  const doInsert = insert || (e => insertAtCursor($('composer'), e));
+  const doSticker = sendSticker || (st => sendCardText(SakuraChat.stickerText(st)));
+  const tabs = ['最近', '姐妹', '收藏', ...EMOJI_CATS.map(c => c[0])];
+  let tab = emojiRecent().length ? '最近' : '姐妹';
+  let managing = false;
+  // 格子：Fluent 3D 图（失败回退 glyph）/ 自定义图片 / 姐妹头像，
+  // hover/点按 Teams 式弹跳（CSS .emoji-cell:hover）。
+  const cell = (st, kind) => {
+    const label = st.label || '';
+    const inner = st.packId && SakuraChat.packUrl(st.packId)
+      ? `<img class="emoji-cell-img" src="${SakuraChat.packUrl(st.packId)}"
+           alt="${escapeHtml(label || '表情包')}" loading="lazy"
+           onerror="this.outerHTML='<span>🌸</span>'">`
+      : st.imageId
+      ? `<img class="emoji-cell-img" src="/api/stickers/${escapeHtml(st.imageId)}"
+           alt="${escapeHtml(label || '表情包')}" loading="lazy"
+           onerror="this.outerHTML='<span>🌸</span>'">`
+      : st.avatarId && sister(st.avatarId)
+        ? `<span class="emoji-cell-avatar">${avatarHtml(sister(st.avatarId))}</span>`
+        : fluentImgHtml(st.emoji, 'fluent-cell');
+    return `<span class="emoji-cell-wrap">
+      <button class="emoji-cell" data-emoji="${escapeHtml(st.emoji || '')}"
+       data-image-id="${escapeHtml(st.imageId || '')}"
+       data-avatar-id="${escapeHtml(st.avatarId || '')}"
+       data-pack-id="${escapeHtml(st.packId || '')}"
+       data-label="${escapeHtml(label)}" data-kind="${escapeHtml(kind)}"
+       title="${escapeHtml(label || st.emoji || '表情包')}">${inner}
+       ${label ? `<small>${escapeHtml(label)}</small>` : ''}</button>
+      ${managing && kind === 'sticker' ? `<button class="emoji-del"
+        data-del-emoji="${escapeHtml(st.emoji || '')}"
+        data-del-image="${escapeHtml(st.imageId || '')}"
+        data-del-label="${escapeHtml(label)}" title="删除/取消收藏">✕</button>` : ''}
+      </span>`;
+  };
+  function body() {
+    if (tab === '最近') {
+      const r = emojiRecent();
+      return r.length ? `<div class="emoji-grid sticker">${r.map(e => cell(e, e.kind)).join('')}</div>`
+        : '<div class="session-empty">还没有最近使用的表情，先去挑一个吧</div>';
+    }
+    if (tab === '姐妹') return SISTERS.map(sis =>
+      `<div class="emoji-group">${escapeHtml(sis.name)}的表情包</div>
+       <div class="emoji-grid sticker">${SakuraChat.PACK_LABELS.map((l, i) =>
+         cell({ packId: sis.id + '-' + (i + 1), label: sis.name + l }, 'sticker')).join('')}
+         ${cell({ avatarId: sis.id, label: sis.name + '贴贴' }, 'sticker')}
+         ${(SISTER_STICKERS[sis.id] || [])
+           .map(([e, l]) => cell({ emoji: e, label: l }, 'sticker')).join('')}</div>`).join('');
+    if (tab === '收藏') {
+      const list = allStickers();
+      const custom = list.filter(st => st.imageId).length;
+      return `<div class="emoji-grid sticker">${list.map(st => cell(st, 'sticker')).join('')}</div>
+        <div class="sticker-tools">
+          <label class="btn btn-primary sticker-upload">＋ 上传图片/GIF 表情
+            <input type="file" id="sticker-file" accept="image/*" hidden></label>
+          <button class="btn btn-ghost" id="sticker-manage">${managing ? '完成' : '管理'}</button>
+          <span class="meta">我的收藏 ${list.length} 个${custom ? ' · 自定义 ' + custom + ' 个' : ''}，跨设备同步</span>
+        </div>
+        <div class="notify-key-row">
+          <input id="sticker-emoji" class="modal-input sticker-emoji-in" maxlength="8" placeholder="表情，如 🍓">
+          <input id="sticker-label" class="modal-input" maxlength="30" placeholder="名字，如 草莓">
+          <button class="btn btn-primary" id="sticker-add">收藏</button></div>
+        <div class="meta sticker-credit">大表情为 Microsoft Fluent Emoji 3D（© Microsoft，MIT）；自定义表情存在 Sakura 服务器，手机网页都能发。</div>`;
+    }
+    const cat = EMOJI_CATS.find(c => c[0] === tab);
+    const glyphs = typeof Intl.Segmenter === 'function'
+      ? [...new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(cat[1])].map(x => x.segment)
+      : [...cat[1]];
+    return `<div class="emoji-grid">${glyphs.map(e => cell({ emoji: e }, 'emoji')).join('')}</div>`;
+  }
+  // 独立浮层：盖在聊天/朋友圈/评论之上，关掉不丢底层页面与草稿
+  let overlay = document.getElementById('emoji-overlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'emoji-overlay'; overlay.className = 'emoji-overlay hidden';
+    document.body.appendChild(overlay);
+    overlay.onclick = e => { if (e.target === overlay) closePanel(); };
+  }
+  const closePanel = () => overlay.classList.add('hidden');
+  function paint() {
+    overlay.classList.remove('hidden');
+    overlay.innerHTML = `<div class="emoji-sheet sheet"><h2>${fluentImgHtml('😀', 'fluent-title')} 表情</h2>
+      <div class="emoji-tabs seg">${tabs.map(x =>
+        `<button class="mini-btn ${x === tab ? 'on' : ''}" data-emoji-tab="${x}">${x}</button>`).join('')}</div>
+      <div class="emoji-body">${body()}</div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="emoji-close">关闭</button></div></div>`;
+    overlay.querySelectorAll('[data-emoji-tab]').forEach(b =>
+      b.onclick = () => { tab = b.dataset.emojiTab; managing = false; paint(); });
+    overlay.querySelectorAll('.emoji-cell').forEach(b => b.onclick = () => {
+      if (managing) return;
+      const st = { emoji: b.dataset.emoji, label: b.dataset.label,
+        imageId: b.dataset.imageId, avatarId: b.dataset.avatarId,
+        packId: b.dataset.packId };
+      noteEmojiRecent(st, st.label, b.dataset.kind);
+      closePanel();
+      if (b.dataset.kind === 'sticker' && !insert) doSticker(st);
+      else doInsert(st.emoji || (st.label ? '[' + st.label + ']' : '🌸'));
+    });
+    overlay.querySelectorAll('[data-del-emoji],[data-del-image]').forEach(b =>
+      b.onclick = async () => {
+        const st = { emoji: b.dataset.delEmoji, imageId: b.dataset.delImage,
+          label: b.dataset.delLabel };
+        if (st.imageId) await deleteCustomSticker(st.imageId);
+        else { removeCollectedSticker(st); toast('已取消收藏'); }
+        paint();
+      });
+    const add = $('sticker-add');
+    if (add) add.onclick = () => {
+      const emoji = $('sticker-emoji').value.trim();
+      if (!emoji) return toast('先填一个表情');
+      collectSticker(emoji, $('sticker-label').value.trim());
+      paint();
+    };
+    const file = $('sticker-file');
+    if (file) file.onchange = async () => {
+      const f = file.files?.[0]; file.value = '';
+      if (!f) return;
+      const label = $('sticker-label')?.value.trim() || '';
+      if (await uploadCustomSticker(f, label)) paint();
+    };
+    const manage = $('sticker-manage');
+    if (manage) manage.onclick = () => { managing = !managing; paint(); };
+    $('emoji-close').onclick = closePanel;
+  }
+  paint();
+}
+function openStickers() { openEmojiPanel(); }
 // ---- 接龙 / 投票 ----
 function openChainCreate() {
   openModal(`<h2>🔗 发起接龙</h2>
@@ -3898,6 +4463,9 @@ async function openProfile(id) {
     <button class="profile-moments-row" id="profile-moments">
       <span>朋友圈</span><span class="profile-thumbs" id="profile-thumbs">
       <span class="meta">加载中…</span></span><span class="meta">›</span></button>
+    <button class="profile-poke-row" id="profile-change-avatar">
+      <span>换头像</span><span class="meta grow">给${escapeHtml(a.name)}换一张新头像</span>
+      <span class="meta">›</span></button>
     ${id !== 'me' ? `<button class="profile-poke-row" id="profile-poke-edit">
       <span>拍一拍</span>
       <span class="meta grow">老公拍了拍${escapeHtml(a.name)}${escapeHtml(pokeSuffix)}</span>
@@ -3917,6 +4485,8 @@ async function openProfile(id) {
     openProfile(id);
   };
   $('profile-moments').onclick = () => openMoments(id);
+  $('profile-change-avatar').onclick = () =>
+    pickProfileImage(id, 'avatar', () => openProfile(id));
   // 朋友圈预览 + 服务端签名（失败保留本地/默认，不抛原始报错）
   try {
     const [{ posts }, prof] = await Promise.all([
@@ -3933,6 +4503,7 @@ async function openProfile(id) {
     if (prof?.signature && !p.signature) {
       const el = $('profile-sign'); if (el) el.textContent = prof.signature;
     }
+    if (prof && 'avatarVersion' in prof) noteCustomAvatar(id, prof.avatarVersion);
     if (id === 'me' && prof?.avatarVersion) myAvatarVersion = prof.avatarVersion;
   } catch (e) {
     const thumbs = $('profile-thumbs');
@@ -3997,24 +4568,40 @@ function checkBirthdayReminders() {
 }
 function openContacts() {
   const soon = birthdaySoon();
-  openModal(`<h2>👥 通讯录</h2>
-    ${soon.length ? `<div class="sub">🎂 ${soon.map(x =>
+  openModal(`<div class="contacts-page">
+    <div class="page-bar"><button class="page-back" id="contacts-back" aria-label="返回">‹</button>
+      <span class="page-title">通讯录</span></div>
+    <div class="page-search"><span aria-hidden="true">🔍</span>
+      <input id="contacts-search" type="search" placeholder="搜索" aria-label="搜索通讯录"></div>
+    ${soon.length ? `<div class="sub contacts-soon">🎂 ${soon.map(x =>
       `${x.s.name}生日${SakuraChat.countdownLabel(x.days)}`).join('；')}</div>` : ''}
     <div class="contacts-list">${SISTERS.map(s => {
       const p = wxProfile(s.id);
-      return `<button class="contact-row" data-contact="${s.id}">${avatarHtml(s)}
+      const meta = presenceFor(s.id).label + ' · ' +
+        (p.signature || profileSignatureDefault(s.id));
+      return `<button class="contact-row" data-contact="${s.id}"
+        data-search="${escapeHtml((s.name + ' ' + meta).toLowerCase())}">${avatarHtml(s)}
         <span class="grow"><b>${escapeHtml(s.name)}</b>
-        <span class="meta">${presenceFor(s.id).label}${p.status ? ' · ' + escapeHtml(p.status) : ''}</span>
-        <span class="meta contact-sign">${escapeHtml(p.signature || profileSignatureDefault(s.id))}</span></span>
-        <span class="meta">›</span></button>`;
+        <span class="meta contact-sign">${escapeHtml(meta)}</span></span>
+        <span class="chev" aria-hidden="true">›</span></button>`;
     }).join('')}</div>
-    <div class="menu-list">
+    <div class="contacts-empty hidden" id="contacts-empty">没有找到这位姐妹</div>
+    <div class="menu-list contacts-menu">
       <button class="btn menu-item" id="contacts-album">🖼 共同相册</button>
       <button class="btn menu-item" id="contacts-anniv">💗 纪念日倒数</button>
       <button class="btn menu-item" id="contacts-skin">🎨 节日皮肤</button>
       <button class="btn menu-item" id="contacts-moments">❀ 朋友圈${momentsNotifyCount ? `（${momentsNotifyCount} 条新提醒）` : ''}</button>
-    </div>
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
+    </div></div>`);
+  $('contacts-back').onclick = () => closeModal();
+  $('contacts-search').oninput = e => {
+    const q = e.target.value.trim().toLowerCase();
+    let shown = 0;
+    document.querySelectorAll('[data-contact]').forEach(b => {
+      const hit = !q || b.dataset.search.includes(q);
+      b.classList.toggle('hidden', !hit); if (hit) shown++;
+    });
+    $('contacts-empty').classList.toggle('hidden', !!shown);
+  };
   document.querySelectorAll('[data-contact]').forEach(b =>
     b.onclick = () => openProfile(b.dataset.contact));
   $('contacts-album').onclick = () => openAlbum('');
@@ -4063,9 +4650,9 @@ function openGroupDetail() {
 // ---- 共同相册（朋友圈图片汇总）----
 async function openAlbum(authorId = '') {
   openModal(`<h2>🖼 ${authorId ? escapeHtml(momentAuthor(authorId).name) + '的相册' : '共同相册'}</h2>
-    <div class="chip-row">${[['', '全部'], ...MOMENT_AUTHORS.map(a => [a.id, a.name])]
+    <div class="chip-row chips">${[['', '全部'], ...MOMENT_AUTHORS.map(a => [a.id, a.name])]
       .map(([id, name]) => `<button class="mini-btn ${id === authorId ? 'on' : ''}" data-album="${id}">${name}</button>`).join('')}</div>
-    <div id="album-grid" class="album-grid"><div class="session-empty">加载相册…</div></div>
+    <div id="album-grid" class="album-grid album"><div class="session-empty">加载相册…</div></div>
     <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
   document.querySelectorAll('[data-album]').forEach(b =>
     b.onclick = () => openAlbum(b.dataset.album));
@@ -4095,7 +4682,8 @@ function openAnniversaries() {
   openModal(`<h2>💗 纪念日倒数</h2>
     <div class="anniv-list">${list.length ? list.map(a =>
       `<div class="anniv-row"><span class="grow"><b>${escapeHtml(a.title)}</b>
-       <span class="meta">${escapeHtml(a.date)} · ${SakuraChat.countdownLabel(a.days)}</span></span>
+       <span class="meta">${escapeHtml(a.date)}</span></span>
+       <span class="tag">${SakuraChat.countdownLabel(a.days)}</span>
        <button class="mini-btn" data-anniv-del="${a.id}">删除</button></div>`).join('')
       : '<div class="session-empty">还没有纪念日，加一个吧</div>'}</div>
     <div class="notify-key-row">
@@ -4135,8 +4723,8 @@ function applySkin() {
 }
 function openSkinPicker() {
   const fest = SakuraChat.festivalFor(new Date());
-  openModal(`<h2>🎨 皮肤</h2>
-    <div class="sub">默认 A 微信极简白，B 樱花粉毛玻璃、C 深色高级感可换，全站生效。</div>
+  openModal(`<div class="skin-sheet"><h2>🎨 皮肤</h2>
+    <div class="sub">默认 A 微信极简白，B 樱花粉毛玻璃、C 深色高级感可换，选中实时预览、全站生效。</div>
     <div class="chip-row">
       <button class="mini-btn ${wxData.uiSkin === 'a' ? 'on' : ''}" data-uiskin="a">A 微信极简白</button>
       <button class="mini-btn ${wxData.uiSkin === 'b' ? 'on' : ''}" data-uiskin="b">B 樱花粉毛玻璃</button>
@@ -4149,7 +4737,7 @@ function openSkinPicker() {
       ${SakuraChat.SKINS.map(s =>
         `<button class="mini-btn ${wxData.skin === s.key ? 'on' : ''}" data-skin="${s.key}">${s.emoji} ${s.label}</button>`).join('')}
     </div>
-    <div class="modal-actions"><button class="btn btn-ghost" id="skin-close">关闭</button></div>`);
+    <button class="btn skin-close" id="skin-close">关闭</button></div>`);
   $('skin-close').onclick = () => closeModal();
   document.querySelectorAll('button[data-uiskin]').forEach(b => b.onclick = () => {
     wxData.uiSkin = b.dataset.uiskin; wxSave(); applySkin();
@@ -4167,6 +4755,7 @@ function openSkinPicker() {
 
 // ---- voice recording ----
 let recorder = null, recordChunks = [], recordTimer = null, recordStart = 0, recordCancelled = false;
+$('emoji-btn').onclick = () => openEmojiPanel();
 $('mic-btn').onclick = async () => {
   if (recorder) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -4352,7 +4941,7 @@ function openSharedPanel(tab) {
   openModal(`<h2>共享知识库与技能</h2>
     <div class="sub">她们各自的原生记忆在自己账号里，无法直接合并。这里是共享层：笔记可附带为发送上下文，
     或一键同步让她们各自记住；技能按账号开关，开启后会在每个新对话首次发送时注入指令。</div>
-    <div class="tabs">
+    <div class="tabs seg">
       <button class="tab" data-tab="memory">记忆同步</button>
       <button class="tab" data-tab="tasks">任务卡</button>
       <button class="tab ${tab === 'notes' ? 'active' : ''}" data-tab="notes">共享笔记</button>
@@ -4542,7 +5131,7 @@ async function openTasksPanel() {
   openModal(`<h2>📋 任务卡</h2>
     <div class="sub">一张卡说清谁做、交什么、怎么验收。状态：待派 / 进行 / 等老公 / 完成 / 阻塞；
     检查点和每次变更都记进事件时间线。不是看板，就是派活不靠吼。</div>
-    <div class="tabs">
+    <div class="tabs seg">
       <button class="tab" data-tab="memory">记忆同步</button>
       <button class="tab active" data-tab="tasks">任务卡</button>
       <button class="tab" data-tab="notes">共享笔记</button>
@@ -4652,7 +5241,19 @@ function updateGroupModeUi() {
   modeSel.value = groupMode;
   leadSel.value = groupLead;
   leadSel.classList.toggle('hidden', !(groupMode === 'review' || groupMode === 'commander'));
+  const seg = $('group-mode-seg');
+  if (seg) {
+    seg.classList.toggle('hidden', view !== 'group');
+    seg.querySelectorAll('[data-group-mode]').forEach(b =>
+      b.classList.toggle('on', b.dataset.groupMode === groupMode));
+  }
 }
+document.querySelectorAll('[data-group-mode]').forEach(b => b.onclick = () => {
+  if (b.dataset.groupMode === groupMode) return;
+  const sel = $('group-mode');
+  sel.value = b.dataset.groupMode;
+  sel.dispatchEvent(new Event('change', { bubbles: true }));
+});
 $('group-mode').onchange = e => {
   groupMode = e.target.value;
   relayOn = groupMode === 'relay';
@@ -4733,8 +5334,8 @@ const TYPE_FILTERS = [['all', '全部'], ['image', '图片'], ['audio', '语音'
   ['file', '文件'], ['text', '纯文本']];
 const TYPE_LABEL = { image: '图片', audio: '语音', file: '文件', text: '纯文本' };
 function filterChipsHtml(kind, options, current) {
-  return `<div class="filter-row" data-filter-row="${kind}">` + options.map(([value, label]) =>
-    `<button class="mini-btn ${current === value ? 'on' : ''}" data-filter-${kind}="${value}">${escapeHtml(label)}</button>`).join('') + '</div>';
+  return `<div class="filter-row chips" data-filter-row="${kind}">` + options.map(([value, label]) =>
+    `<button class="mini-btn chip ${current === value ? 'on' : ''}" data-filter-${kind}="${value}">${escapeHtml(label)}</button>`).join('') + '</div>';
 }
 function openSearch(presetSister = 'all') {
   let searchSister = SISTERS.some(s => s.id === presetSister) ? presetSister : 'all';
@@ -4742,7 +5343,7 @@ function openSearch(presetSister = 'all') {
   openModal(`<h2>⌕ 全文搜索</h2>
     <div class="sub">搜姐妹们最近的对话（每人最近 60 个对话，含主聊天、旁聊与已归档）。点结果直接跳到那段对话并高亮。</div>
     <div class="notify-key-row">
-      <input id="search-q" class="modal-input" placeholder="输入关键词，如：水饺 / Sakura / 老公">
+      <input id="search-q" class="modal-input search" placeholder="🔍 输入关键词，如：水饺 / Sakura / 老公">
       <button class="btn btn-primary" id="search-go">搜索</button>
     </div>
     ${filterChipsHtml('sister', [['all', '全部姐姐'], ...SISTERS.map(s => [s.id, s.name])], searchSister)}
@@ -4990,7 +5591,7 @@ async function openMemoryPanel() {
     这里把记忆做成卡片：一键「同步给姐妹」= 发消息请她们各自记进长期记忆；
     勾了「新对话自动带上」的卡片，还会在每个新对话开头自动附上，双保险。
     聊天里钉选的决定/事实也在这里，改版不覆盖旧版，旧版可查。</div>
-    <div class="tabs">
+    <div class="tabs seg">
       <button class="tab active" data-tab="memory">记忆同步</button>
       <button class="tab" data-tab="tasks">任务卡</button>
       <button class="tab" data-tab="notes">共享笔记</button>
@@ -5383,7 +5984,7 @@ async function openScheduled() {
         <div class="meta">${targetName(it.target)} · ${it.enabled ? '下次 ' : ''}${new Date(it.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' })}（${escapeHtml(Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区')}）
           · ${it.repeat === 'daily' ? '每天' : it.repeat === 'weekly' ? '每周' : '一次'}
           ${it.enabled ? '' : '· 已停用'}${it.attempts ? ` · 已尝试 ${it.attempts} 次` : ''}${it.nextRetryAt ? `<br>下次重试：${new Date(it.nextRetryAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}${it.lastResult ? '<br>上次：' + escapeHtml(it.lastResult) : ''}</div></div>
-        <button class="btn btn-ghost" data-sched-toggle="${it.id}">${it.enabled ? '停用' : '启用'}</button>
+        <button class="switch-btn" data-sched-toggle="${it.id}" title="${it.enabled ? '停用' : '启用'}" aria-label="${it.enabled ? '停用' : '启用'}定时消息"><span class="switch ${it.enabled ? '' : 'off'}"></span></button>
         <button class="btn btn-danger" data-sched-del="${it.id}">删</button></div>`).join('')
       : '<div class="session-empty">还没有定时消息</div>'}</div>
     <textarea id="sched-text" rows="3" placeholder="到点要发的内容…"></textarea>
@@ -5454,7 +6055,7 @@ async function openStatusBoard() {
           <div class="meta">${b.quota ? escapeHtml(b.quota.planLabel + ' ' + b.quota.value + ' · ' + (b.quota.subtext || '')) : '额度暂无'}
             ${b.sessionCount != null ? ` · ${b.sessionCount} 个对话` : ''}
             ${b.recent ? `<br>最近：${escapeHtml(b.recent.title || '')}` : ''}</div>
-          ${b.quota?.usedPercent != null ? `<div class="quota-bar"><div style="width:${100 - b.quota.usedPercent}%"></div></div>` : ''}
+          ${b.quota?.usedPercent != null ? `<div class="quota-bar bar2"><i style="width:${100 - b.quota.usedPercent}%"></i></div>` : ''}
         </div>
         <button class="btn btn-ghost" data-board-go="${b.id}">去聊天</button></div>`).join('')}</div>
       <div class="side-section">近 14 天Sakura发送量（姐妹回复条数）</div>

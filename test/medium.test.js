@@ -120,7 +120,7 @@ const muse = require('../lib/muse');
 
   // bottom gap audit: mobile composer hugs tab bar, safe-area counted once;
   // desktop unchanged padding; dvh + visualViewport keyboard handling.
-  assert(css.includes('--tabbar-h:calc(62px + env(safe-area-inset-bottom,0px))'));
+  assert(css.includes('--tabbar-h:calc(76px + env(safe-area-inset-bottom,0px))'));
   assert(css.includes('.app{position:fixed;left:0;right:0;top:var(--app-top,0px);height:var(--app-h,100dvh);gap:0;padding:0 0 var(--tabbar-h)}'));
   assert(css.includes('.composer-wrap{padding:6px 10px 10px;flex:none}'),
     'mobile composer 10px above tab bar, no double safe-area');

@@ -122,7 +122,8 @@
       s = removeBlocks(s, ['[共享技能：'], '[/共享技能]');
       s = removeBlocks(s, ['[共享知识：'], '[/共享知识]');
       s = removeBlocks(s, ['[小筑选项约定'], '[/小筑选项约定]');
-      s = s.replace(/\[\/(?:共享记忆|共享技能|共享知识|小筑选项约定)\]\s*/g, '');
+      s = removeBlocks(s, ['[小筑朋友圈约定'], '[/小筑朋友圈约定]');
+      s = s.replace(/\[\/(?:共享记忆|共享技能|共享知识|小筑选项约定|小筑朋友圈约定)\]\s*/g, '');
     }
     const trimmed = s.trim();
     if (/^老公让我把下面这些共享记忆同步给你/.test(trimmed))
@@ -151,6 +152,12 @@
       const labels = parseOptionLabels(body);
       return labels.length ? '选项：\n' + labels.map(l => '- ' + l).join('\n') : whole;
     });
+    // 朋友圈自助发帖标记：服务端落帖后气泡已换回执；历史里残留的
+    // 原始标记显示成可读摘要，绝不把标记原文抛给老公。
+    s = s.replace(/【朋友圈评论[:：][^】]*】([\s\S]*?)(?:【\/朋友圈评论】|【\/朋友圈】)/g,
+      (w, body) => '🌸 评论朋友圈：「' + body.replace(/\s+/g, ' ').trim().slice(0, 40) + '」');
+    s = s.replace(/【朋友圈】([\s\S]*?)【\/朋友圈】/g,
+      (w, body) => '🌸 朋友圈：「' + body.replace(/\s+/g, ' ').trim().slice(0, 40) + '」');
     s = s.replace(MARKER_RE, replacement ?? WIDGET_PLACEHOLDER);
     s = s.replace(CREDENTIAL_RE, '「已隐藏的凭证」');
     // Streaming may deliver a marker before its closing brackets arrive;

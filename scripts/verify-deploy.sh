@@ -68,8 +68,12 @@ stage=site
 i=0
 while [ "$i" -lt 20 ]; do
   code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$SITE" || true)"
-  if [ "$code" = 200 ] &&
-     curl -fsS --max-time 10 "${SITE%/}/app.js?v=$APP" | sha256sum | grep -q "^$APP "; then
+  # Served app.js has __BUILD__ stamped with the 12-hex build id;
+  # unstamp it before comparing with the raw file hash.
+  curl -fsS --max-time 10 "${SITE%/}/app.js?v=$APP" > "$BACKUP/served-app.js" || true
+  build_id="$(sed -n "s/.*APP_BUILD = '\([0-9a-f]\{12\}\)'.*/\1/p" "$BACKUP/served-app.js" | head -1)"
+  if [ "$code" = 200 ] && [ -n "$build_id" ] &&
+     sed "s/$build_id/__BUILD__/g" "$BACKUP/served-app.js" | sha256sum | grep -q "^$APP "; then
     echo "OK $TS $NEW HTTP 200 $APP" > .deploy-result
     trap - EXIT INT TERM
     rm -rf "$BACKUP"

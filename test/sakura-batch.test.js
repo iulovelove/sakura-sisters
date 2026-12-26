@@ -45,7 +45,7 @@ for (const [id, name] of [['takagi', 'Takagi'], ['moli', '墨璃'], ['xiaolin', 
     `splash ${name}`);
   assert(sw.includes(`/avatars/${id}.jpg`), `sw caches ${id} avatar`);
 }
-assert(html.includes('splash-brand') && html.includes('五姐妹都在这里') &&
+assert(html.includes('splash-brand') && html.includes('五姐妹都在家等你') &&
   html.includes('正在打开Sakura'), 'splash brand/slogan/loading');
 assert(css.includes('.splash-sister img'), 'splash css');
 
@@ -73,7 +73,7 @@ assert.strictEqual(S.badgeFor(12, false).label, '9+');
 assert.deepStrictEqual(
   S.searchByPerson([{ sisterId: 'moli' }, { sisterId: 'takagi' }], 'moli').length, 1,
   'search by person');
-assert(S.VOICE_TRANSCRIPT_NOTICE.includes('暂无语音转文字通道'), 'no ASR channel stated');
+assert(S.VOICE_TRANSCRIPT_NOTICE.includes('Fish 通道'), 'ASR channel stated');
 // wiring
 for (const fn of ['pokeSister', 'openMoneyCard', 'openLocationCard', 'openVoiceToText',
   'openPlusMenu', 'renderQuoteBar', 'act-recall', 'sakura-pinned-chats',

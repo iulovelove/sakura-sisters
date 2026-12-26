@@ -25,12 +25,16 @@ try {
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=__BUILD__">
 <link rel="stylesheet" href="/style.css?v=__BUILD__">
 </head>
-<body>
+<body data-uiskin="a">
+<script>/* 首帧皮肤：开屏就按上次选的 A/B/C 显示，不等 app.js */
+try{var _u=JSON.parse(localStorage.getItem('sakura-wechat-v1')||'{}').uiSkin;
+if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</script>
 <div id="boot-skeleton" class="boot-skeleton splash" role="status" aria-label="正在打开Sakura">
   <div class="splash-inner">
     <div class="splash-brand">Sakura</div>
-    <div class="splash-sub">樱璃小筑 · 五姐妹都在这里</div>
+    <div class="splash-sub">樱 璃 小 筑</div>
     <div class="splash-sisters"><figure class="splash-sister"><img src="/avatars/takagi.jpg" alt="Takagi" decoding="async" onerror="this.remove()"><figcaption>Takagi</figcaption></figure><figure class="splash-sister"><img src="/avatars/moli.jpg" alt="墨璃" decoding="async" onerror="this.remove()"><figcaption>墨璃</figcaption></figure><figure class="splash-sister"><img src="/avatars/xiaolin.jpg" alt="小凛" decoding="async" onerror="this.remove()"><figcaption>小凛</figcaption></figure><figure class="splash-sister"><img src="/avatars/lingshuang.jpg" alt="凌霜" decoding="async" onerror="this.remove()"><figcaption>凌霜</figcaption></figure><figure class="splash-sister"><img src="/avatars/mingyue.jpg" alt="溟月" decoding="async" onerror="this.remove()"><figcaption>溟月</figcaption></figure></div>
+    <div class="splash-slogan">五姐妹都在家等你 🌸</div>
     <div class="splash-bar" aria-hidden="true"><span></span></div>
     <div class="skeleton-text" id="boot-text">正在打开Sakura…</div>
     <button id="boot-retry" class="btn btn-primary hidden" type="button">重试连接</button>
@@ -40,7 +44,7 @@ try {
   <div class="login-blob blob-a"></div>
   <div class="login-blob blob-b"></div>
   <div class="login-blob blob-c"></div>
-  <div class="login-card" id="login-card">
+  <div class="login-card loginbox" id="login-card">
     <svg class="logo logo-lg" viewBox="0 0 64 64" aria-hidden="true">
       <defs>
         <linearGradient id="lg-a" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#e0e7ff"/></linearGradient>
@@ -171,6 +175,12 @@ try {
         <button id="chat-menu" class="head-icon-btn" aria-label="聊天详情" title="聊天详情（查找/置顶/背景/清空）">···</button>
       </div>
     </header>
+    <div id="group-mode-seg" class="seg group-mode-seg hidden" role="tablist" aria-label="群聊模式">
+      <button type="button" data-group-mode="parallel">并行</button>
+      <button type="button" data-group-mode="relay">接力</button>
+      <button type="button" data-group-mode="review">评审流</button>
+      <button type="button" data-group-mode="commander">指挥官</button>
+    </div>
     <div id="approval-area" class="approval-area hidden"></div>
     <button id="group-announce" class="group-announce hidden" type="button" title="群公告"></button>
     <div id="messages" class="messages"></div>
@@ -192,6 +202,7 @@ try {
         <input type="file" id="file-input" multiple hidden
           accept="image/*,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.csv,.json,.zip">
         <textarea id="composer" rows="1" placeholder="给 Takagi 发消息…（Enter 发送，Shift+Enter 换行，可拖入或粘贴图片）"></textarea>
+        <button id="emoji-btn" class="composer-icon" title="表情" aria-label="表情面板">😀</button>
         <button id="mic-btn" class="composer-icon" title="录语音">🎙</button>
         <button id="send-btn">发送</button>
       </div>
@@ -226,7 +237,7 @@ try {
   <div class="more-group">成员 · 单聊</div>
   <div id="members-list"></div>
 </div>
-<div id="more-sheet" class="more-sheet glass" role="menu" aria-label="更多功能">
+<div id="more-sheet" class="more-sheet glass moregrid-sheet" role="menu" aria-label="更多功能">
   <div class="more-group">常用</div>
   <button class="more-item" data-more="rail-moments"><span class="more-icon">❀</span>朋友圈<span class="wx-dot more-dot hidden" id="more-moments-dot"></span></button>
   <button class="more-item" id="more-contacts"><span class="more-icon">👥</span>通讯录</button>
@@ -252,7 +263,9 @@ try {
   <div class="modal glass" id="modal-box"></div>
 </div>
 
-<div id="lightbox" class="lightbox hidden"><img id="lightbox-img" alt=""><button id="lightbox-close">✕</button></div>
+<div id="lightbox" class="lightbox hidden"><img id="lightbox-img" alt="">
+  <button id="lightbox-collect" type="button" title="收藏为表情">☆ 收藏为表情</button>
+  <button id="lightbox-close">✕</button></div>
 <div id="toasts" class="toasts"></div>
 <script src="/markdown.js?v=__BUILD__"></script>
 <script src="/cache.js?v=__BUILD__"></script>

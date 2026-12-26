@@ -107,8 +107,9 @@ function fakeSpawn(bin, args, opts) {
   fs.mkdirSync(path.join(fixture, 'public'));
   fs.mkdirSync(path.join(fixture, '.code-bak-test'));
   write('docker-compose.yml', '');
-  write('public/app.js', 'current');
-  const hash = require('node:crypto').createHash('sha256').update('current').digest('hex');
+  const appBody = "const APP_BUILD = '__BUILD__';\ncurrent";
+  write('public/app.js', appBody);
+  const hash = require('node:crypto').createHash('sha256').update(appBody).digest('hex');
   write('docker', `#!/bin/sh
 case "$*" in
   tag*) exit 0 ;;
@@ -122,7 +123,7 @@ case "$*" in
   exec*) sha256sum public/app.js ;;
   *) exit 1 ;;
 esac`);
-  write('curl', '#!/bin/sh\ncase "$*" in *app.js*) printf "%s" "$BODY";; *) echo 200;; esac');
+  write('curl', '#!/bin/sh\ncase "$*" in *app.js*) if [ "$BODY" = current ]; then printf "const APP_BUILD = \'abcdef012345\';\\ncurrent"; else printf "%s" "$BODY"; fi;; *) echo 200;; esac');
   write('sleep', '#!/bin/sh\nexit 0');
   for (const name of ['public', 'lib', 'scripts', 'server.js', 'package.json', 'Dockerfile']) {
     if (name === 'public') fs.cpSync(path.join(fixture, name), path.join(fixture, '.code-bak-test', name), { recursive: true });
