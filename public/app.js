@@ -779,6 +779,12 @@ function avatarHtml(s, extra = '') {
   const pendant = pendantOf(s.id);
   return `<span class="avatar ${s.av}">${s.initial}<span class="avatar-img avatar-face" role="img" aria-label="${s.name}" style="background-image:${bg}"></span>${pendant ? `<span class="avatar-pendant" aria-hidden="true">${escapeHtml(pendant)}</span>` : ''}${extra}</span>`;
 }
+function myAvatarHtml() {
+  // 老公自己的头像：自定义优先，默认 me.svg；聊天右侧气泡旁显示
+  const src = customAvatarSrc('me') || '/portraits/me.svg';
+  const pendant = pendantOf('me');
+  return `<span class="avatar av-group my-avatar">公<img class="avatar-img" src="${src}" alt="老公" onerror="this.remove()">${pendant ? `<span class="avatar-pendant" aria-hidden="true">${escapeHtml(pendant)}</span>` : ''}</span>`;
+}
 function groupAvatarHtml(extra = '') {
   return `<span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" loading="lazy" onerror="this.remove()">${extra}</span>`;
 }
@@ -1589,7 +1595,7 @@ function addMsg(who, text, opts = {}) {
   const suffix = STAGE_LABEL[opts.stage] || '';
   if (who === 'me') {
     wrap.className = 'msg me';
-    wrap.innerHTML = `<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
+    wrap.innerHTML = `${myAvatarHtml()}<div class="msg-body"><div class="msg-name">${name} <span class="msg-time">${fmtTime(opts.ts)}</span></div><div class="bubble"></div><div class="media-area"></div>
       <div class="msg-actions">${actBtn('act-pin', '钉选')}${actBtn('act-quote', '引用回复')}${actBtn('act-recall', '撤回')}</div></div>`;
   } else {
     const s = sender;
@@ -1657,6 +1663,10 @@ function addMsg(who, text, opts = {}) {
     wrap.replaceWith(sysNode('你撤回了一条消息'));
     toast('已撤回（本机隐藏）');
   });
+  if (who === 'me') {
+    const av = wrap.querySelector(':scope > .avatar');
+    if (av) { av.title = '我的资料'; av.onclick = () => openProfile('me'); }
+  }
   // 微信式：单击头像看资料，双击头像拍一拍
   if (who !== 'me') {
     const av = wrap.querySelector(':scope > .avatar');
@@ -2780,7 +2790,17 @@ function pickProfileImage(id, kind, after) {
       const r = await uploadProfileImage(id, kind, file);
       if (kind === 'avatar') {
         noteCustomAvatar(id, r.version);
-        if (id === 'me') myAvatarVersion = r.version;
+        if (id === 'me') {
+          myAvatarVersion = r.version;
+          // 聊天里已有自己气泡的头像同步换，不用刷新
+          document.querySelectorAll('.msg.me > .avatar.my-avatar').forEach(av => {
+            const t = document.createElement('template');
+            t.innerHTML = myAvatarHtml();
+            const fresh = t.content.firstElementChild;
+            fresh.title = '我的资料'; fresh.onclick = () => openProfile('me');
+            av.replaceWith(fresh);
+          });
+        }
         renderRail(); renderSide();
       }
       toast('✅ ' + who + '的' + label + '换好啦，已经保存');
@@ -2839,6 +2859,11 @@ function momentPortrait(a) {
   if (a.external) return a.img;
   const version = accounts[a.id]?.avatarVersion;
   return version ? '/api/accounts/' + a.id + '/avatar?v=' + version : '/portraits/' + a.id + '.svg';
+}
+function momentCoverDefault(a) {
+  // 背景默认图与头像分开：换头像不动背景。姐妹用各自单人图，
+  // 老公用默认图；只有显式换背景（profile.version）才覆盖。
+  return a.id === 'me' ? '/portraits/me.svg' : (a.img || '/portraits/' + a.id + '.svg');
 }
 function momentAvatar(a, cls = '') {
   return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${momentPortrait(a)}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
@@ -3053,7 +3078,7 @@ function updateMomentCover() {
     if (v < paintedVersion) return;
     paintedVersion = v;
     const image = cover.querySelector('.wx-portrait');
-    image.src = profile.version ? url + '/cover?v=' + profile.version : momentPortrait(coverAuthor);
+    image.src = profile.version ? url + '/cover?v=' + profile.version : momentCoverDefault(coverAuthor);
     image.classList.toggle('custom', !!profile.version);
     cover.style.background = 'linear-gradient(120deg,' + color + ',#fff 50%,' + color + ')';
     if ('signature' in profile) sign.textContent = profile.signature || signature;
@@ -3123,7 +3148,7 @@ async function openMoments(personId = '') {
     <button class="wx-sign" aria-label="编辑签名"></button>
     <div class="wx-compose hidden" id="moments-compose">
       <div class="seg wx-identity-seg" role="tablist" aria-label="以谁的身份发">
-        ${MOMENT_AUTHORS.map(a => `<button type="button" class="wx-identity ${a.id === momentIdentity ? 'on' : ''}" data-identity="${a.id}">${a.name}</button>`).join('')}
+        ${MOMENT_AUTHORS.map(a => `<button type="button" class="wx-identity ${a.id === momentIdentity ? 'on' : ''}" data-moment-identity="${a.id}">${a.name}</button>`).join('')}
       </div>
       <textarea id="moment-text" class="ta" rows="3" maxlength="2000" placeholder="分享这一刻，好友可见…"></textarea>
       <div class="grid9" id="moment-grid9">
@@ -3152,8 +3177,8 @@ async function openMoments(personId = '') {
     if (!b) return;
     momentsFilter = b.dataset.profile || '';
     momentIdentity = momentsFilter || 'me';
-    document.querySelectorAll('[data-identity]').forEach(x =>
-      x.classList.toggle('on', x.dataset.identity === momentIdentity));
+    document.querySelectorAll('.wx-identity[data-moment-identity]').forEach(x =>
+      x.classList.toggle('on', x.dataset.momentIdentity === momentIdentity));
     momentsPosts = [];
     refreshMoments();
     $('modal-box').scrollTop = 0;
@@ -3165,9 +3190,9 @@ async function openMoments(personId = '') {
     momentsPosts = [];
     refreshMoments();
   };
-  document.querySelectorAll('[data-identity]').forEach(b => b.onclick = () => {
-    momentIdentity = b.dataset.identity;
-    document.querySelectorAll('[data-identity]').forEach(x =>
+  document.querySelectorAll('.wx-identity[data-moment-identity]').forEach(b => b.onclick = () => {
+    momentIdentity = b.dataset.momentIdentity;
+    document.querySelectorAll('.wx-identity[data-moment-identity]').forEach(x =>
       x.classList.toggle('on', x === b));
     toast('将以' + momentIdentityName() + '的身份发动态/点赞/评论');
   });

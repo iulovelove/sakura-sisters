@@ -116,4 +116,4 @@ assert(app.includes('id="menu-clear">🗑 清空聊天记录'));
 assert(app.includes('id="settings-clear">清除聊天记录'));
 for (const id of ['menu-clear','settings-clear'])
   assert(app.includes("$('" + id + "').onclick = openClearChat"));
-assert(app.includes('momentPortrait(coverAuthor)') && css.includes('object-fit:contain;object-position:50% 0'));
+assert(app.includes('momentCoverDefault(coverAuthor)') && css.includes('object-fit:contain;object-position:50% 0'));
