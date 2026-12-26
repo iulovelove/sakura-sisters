@@ -619,6 +619,7 @@ async function boot() {
   if (state.notify) notifyState = state.notify;
   showApp(); renderRail(); selectView(view);
   applySkin(); refreshMomentsNotify(); refreshCustomAvatars();
+  setTimeout(warmMoments, 1500); // idle warm: moments opens instantly
   loadPrefs().finally(() => checkBirthdayReminders());
   if (preservedDraft) {
     const { view: dv, text } = preservedDraft; preservedDraft = null;
@@ -735,11 +736,11 @@ function openMembersPage() {
     <div class="page-bar"><button class="page-back" id="members-back" aria-label="返回">‹</button>
       <span class="page-title">成员</span></div>
     <div class="contacts-list chat-list">
-      <button class="contact-row chat-row" id="members-my-moments" title="我的朋友圈提醒">
+      <button class="contact-row chat-row" id="members-my-moments" title="我的朋友圈">
         <span class="tab-more-icon">❀</span>
         <span class="grow chat-row-main"><span class="chat-row-top"><b>我的朋友圈</b>
         <span class="wx-dot more-dot hidden" id="members-moments-dot"></span></span>
-        <span class="meta chat-row-summary">点赞/评论提醒在这里看</span></span></button>
+        <span class="meta chat-row-summary">姐妹的新动态、点赞评论都在这里看</span></span></button>
       ${rows.map(({ s, summary, ts }) => `
       <button class="contact-row chat-row" data-chat-member="${s.id}"
         title="跟${escapeHtml(s.name)}单聊">${avatarHtml(s, chatBadge(s.id))}
@@ -749,7 +750,7 @@ function openMembersPage() {
           <span class="meta chat-row-summary">${mutedChats.has(s.id) ? '🔕 ' : ''}${escapeHtml(summary)}</span>
         </span></button>`).join('')}</div></div>`);
   $('members-back').onclick = () => closeModal();
-  $('members-my-moments').onclick = () => openMomentsNotify();
+  $('members-my-moments').onclick = () => openMoments('');
   paintMomentsDots();
   document.querySelectorAll('[data-chat-member]').forEach(b =>
     b.onclick = () => { closeModal(); selectView(b.dataset.chatMember); });
@@ -981,13 +982,10 @@ function renderHistoryMessages(id, messages, { preserveScroll = false, increment
   // OLD message syncing back must slot into its chronological place,
   // not strand below the user's newest message. Reorder DOM to match
   // the merged list when it differs (existing bubbles just move).
-  if (appendOnly) {
-    const current = [...box.querySelectorAll('.msg')];
-    const desired = [...new Set(wrapsInOrder)];
-    if (current.length === desired.length &&
-        current.some((w, i) => w !== desired[i]))
-      for (const w of desired) box.appendChild(w);
-  }
+  if (appendOnly)
+    // 只移动错位节点，无长度条件：旧气泡单独移回原位，不整列重排、
+    // 不新弹额外气泡（见 SistersCache.reorderDomWraps）。
+    SistersCache.reorderDomWraps(box, wrapsInOrder);
   if (!appendOnly && !preserveScroll) scrollBottom({ force: true, notify: false });
   else if (wasFollowing) scrollBottom();
   else { box.scrollTop = prevTop; if (appendOnly) showNewMsgPill(); }
@@ -2212,6 +2210,9 @@ async function send(opts = {}) {
     return false;
   }
   busy = true; busyView = sentView; updateSendState(); renderMainStatus(); renderRail();
+  // 发送时刻只捕获一次：乐观气泡/缓存/重试全程复用 sentAt，
+  // 完成时绝不重打戳（晚 ts 会把问题排到回复后面）。
+  const sentAt = opts._sentAt || Date.now();
   if (quote) { pendingQuote = null; renderQuoteBar(); }
   opts.onAccepted?.();
   if (atts.length) {
@@ -2253,7 +2254,7 @@ async function send(opts = {}) {
   const clientMsgId = opts._clientMsgId || crypto.randomUUID(); // client_msg_id: idempotency key end-to-end
   const turnId = clientMsgId; // relay/group turn_id reuses it: retry reattaches, never resends
   const stillHere = viewGuard(sentView, sentSession);
-  if (stillHere()) addMsg('me', text, { media: localMedia, clientMsgId });
+  if (stillHere()) addMsg('me', text, { media: localMedia, clientMsgId, ts: sentAt });
   try {
     if (sentView === 'group') {
       const bubbles = {}; lastGroupReplies = {};
@@ -2262,9 +2263,9 @@ async function send(opts = {}) {
       const targets = forceTargets !== undefined ? forceTargets : mention.targets;
       if (targets && stillHere())
         addSys(`点名 ${mention.mentioned.join('、')}：这条只发给${targets.length > 1 ? '她们' : '她'}`);
-      chatCache.appendGroup([{ who: 'me', text, ts: Date.now(), clientMsgId, media: persistMedia }]);
+      chatCache.appendGroup([{ who: 'me', text, ts: sentAt, clientMsgId, media: persistMedia }]);
       enrichPersistMedia(atts, m => chatCache.appendGroup(
-        [{ who: 'me', text, ts: Date.now(), clientMsgId, media: [m] }]));
+        [{ who: 'me', text, ts: sentAt, clientMsgId, media: [m] }]));
       const bubbleFor = d => {
         const key = d.id + ':' + (d.stage || '');
         const cur = bubbles[key];
@@ -2424,14 +2425,14 @@ async function send(opts = {}) {
       } finally { clearInterval(timer); }
       if (replyText != null && sentSession)
         chatCache.appendHistory(sentView, sentSession, [
-          { role: 'user', text, ts: Date.now(), clientMsgId, media: persistMedia },
+          { role: 'user', text, ts: sentAt, clientMsgId, media: persistMedia },
           { role: 'assistant', who: sentView, text: replyText, ts: Date.now(), media: replyMedia, options: replyOptions, turnId: clientMsgId },
         ]);
       else if (timedOut && sentSession) {
         // Persist the placeholder so reopening still shows 等待中, and
         // the history merge swaps it for her real reply when it lands.
         chatCache.appendHistory(sentView, sentSession, [
-          { role: 'user', text, ts: Date.now(), clientMsgId, media: persistMedia },
+          { role: 'user', text, ts: sentAt, clientMsgId, media: persistMedia },
           { role: 'assistant', who: sentView, text: buffered, pendingReply: true,
             ts: Date.now(), turnId: clientMsgId },
         ]);
@@ -2442,7 +2443,7 @@ async function send(opts = {}) {
           }, delay);
       }
       if (sentSession) enrichPersistMedia(atts, m => chatCache.appendHistory(
-        sentView, sentSession, [{ role: 'user', text, ts: Date.now(), clientMsgId, media: [m] }]));
+        sentView, sentSession, [{ role: 'user', text, ts: sentAt, clientMsgId, media: [m] }]));
       loadSessions(sentView);
       if (sentSession && stillHere()) loadHistory(sentView); // reconcile with server copy
     }
@@ -2453,7 +2454,7 @@ async function send(opts = {}) {
       busy = false;
       toast('附件过期了，正在自动重新上传并重发…');
       for (const a of atts) if (a.file) { try { uploadFile(a.file, a); await a._done; } catch {} }
-      return send({ ...opts, _attRetry: true, _clientMsgId: clientMsgId,
+      return send({ ...opts, _attRetry: true, _clientMsgId: clientMsgId, _sentAt: sentAt,
         targetView: sentView, targetSession: sentSession,
         overrideText: text, consumeDraft: false,
         _atts: atts.filter(a => a.id && !a.error) });
@@ -3074,9 +3075,13 @@ function momentPortrait(a) {
   return version ? '/api/accounts/' + a.id + '/avatar?v=' + version : '/portraits/' + a.id + '.svg';
 }
 function momentCoverDefault(a) {
-  // 背景默认图与头像分开：换头像不动背景。姐妹用各自单人图，
-  // 老公用默认图；只有显式换背景（profile.version）才覆盖。
-  return a.id === 'me' ? '/portraits/me.svg' : (a.img || '/portraits/' + a.id + '.svg');
+  // 背景默认图与头像分开：换头像不动背景。姐妹用各自生成的单人图：
+  // Muse 姐妹走真头像接口（/avatars/*.jpg 只是占位蓝花，不能当背景），
+  // 凌霜/溟月用各自真图；只有显式换背景（profile.version）才覆盖。
+  if (a.id === 'me') return '/portraits/me.svg'; // 老公默认背景固定，换头像不动背景
+  if (a.external) return a.img;
+  const version = accounts[a.id]?.avatarVersion;
+  return '/api/accounts/' + a.id + '/avatar' + (version ? '?v=' + version : '');
 }
 function momentAvatar(a, cls = '') {
   return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${momentPortrait(a)}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
@@ -3129,57 +3134,111 @@ function momentCard(p) {
     </div>
   </article>`;
 }
-function momentsCacheKey() { return 'sakura-moments-' + (momentsFilter || 'all'); }
+function momentsCacheKey(filter = momentsFilter) {
+  return 'sakura-moments-' + (filter || 'all');
+}
+// momentsPosts 属于哪个 author（momentsFilter 值）：切人时先换成该
+// author 的缓存/骨架立即 paint，绝不串上一个人的帖子；异步回来再
+// 校验当前 author，晚到的旧 author 响应只进缓存、不上屏。
+let momentsPostsAuthor = null;
+let momentsPaintedFor = null; // author|postIds 已上屏标记，防同内容重画闪动
+const momentsPaintKey = () =>
+  momentsFilter + '|' + momentsPosts.map(p => p.id).join(',');
+function setMomentsPosts(posts, author = momentsFilter) {
+  momentsPosts = (posts || []).filter(p => !author || p.author === author);
+  momentsPostsAuthor = author;
+}
+function cachedMoments(filter = momentsFilter) {
+  try { const c = JSON.parse(safeStore.get(momentsCacheKey(filter)) || '[]');
+    return Array.isArray(c) ? c.filter(p => !filter || p.author === filter) : [];
+  } catch { return []; }
+}
+const momentsSkeleton = '<div class="wx-skeleton" aria-label="加载动态">' +
+  '<div class="wx-sk-row"><span class="wx-sk-av"></span><span class="wx-sk-lines">' +
+  '<i style="width:32%"></i><i style="width:88%"></i><i style="width:64%"></i></span></div>'.repeat(3) +
+  '</div>';
 function paintMoments() {
   const list = $('moments-list'); if (!list) return;
+  if (momentsPostsAuthor !== momentsFilter) {
+    // 手里还是上一个人的帖子：宁可骨架也不串帖
+    list.innerHTML = momentsSkeleton;
+    momentsPaintedFor = null;
+    return;
+  }
   list.innerHTML = momentsPosts.length
     ? momentsPosts.map(momentCard).join('')
     : '<div class="session-empty">还没有动态，发第一条吧 🌸</div>';
+  momentsPaintedFor = momentsPaintKey();
   bindMomentCards();
 }
 let momentsRetryTimer = null;
 async function loadMoments(attempt = 0) {
   const request = ++momentsRequest;
+  const requestedFilter = momentsFilter; // 异步回来校验当前 author
   // Cache first: reopening / deploy window never shows a blank or raw error.
-  if (!momentsPosts.length) {
-    try {
-      const cached = JSON.parse(safeStore.get(momentsCacheKey()) || '[]');
-      if (Array.isArray(cached) && cached.length) { momentsPosts = cached; paintMoments(); }
-    } catch {}
+  if (momentsPostsAuthor !== requestedFilter || !momentsPosts.length) {
+    const cached = cachedMoments(requestedFilter);
+    if (cached.length) { setMomentsPosts(cached, requestedFilter); paintMoments(); }
   }
-  const q = '?viewer=' + momentCommentAuthor + (momentsFilter ? '&author=' + momentsFilter : '');
+  // 接口合并：动态+提醒+封面签名一个请求，后台增量更新
+  const since = Math.min(momentsSeenTs(), momentsNotifySeenTs());
+  const q = '?viewer=' + momentCommentAuthor + '&bundle=1&since=' + since +
+    (requestedFilter ? '&author=' + requestedFilter : '');
   try {
-    const { posts } = await api('/api/moments' + q);
+    const data = await api('/api/moments' + q);
     if (request !== momentsRequest) return;
-    momentsPosts = posts || [];
-    safeStore.set(momentsCacheKey(), JSON.stringify(momentsPosts.slice(0, 50)));
-    paintMoments();
+    const posts = data.posts || [];
+    if (data.profiles) {
+      for (const [id, prof] of Object.entries(data.profiles))
+        momentProfileCache[id] = { ...momentProfileCache[id], ...prof, _ts: Date.now() };
+      safeStore.set('sakura-moment-profiles', JSON.stringify(momentProfileCache));
+      if ($('moments-list')) updateMomentCover();
+    }
+    // 水位只在主时间线 load 成功后推进（进页面时只清红点计数）：
+    // load 失败水位不动，红点还能回来，不会误清未读。
+    if (!requestedFilter && momentsSeenPending)
+      advanceMomentsSeen(Math.max(momentsSeenPending,
+        ...(data.notifications || []).map(n => n.ts || 0)));
+    if (Array.isArray(data.notifications)) applyMomentsNotify(data.notifications);
+    // 缓存按请求时的 author 存；已切走就不上屏、不覆盖当前人的帖子
+    safeStore.set(momentsCacheKey(requestedFilter),
+      JSON.stringify(posts.slice(0, 50)));
+    if (momentsFilter !== requestedFilter) return;
+    // 增量：内容没变且已上屏不重画（不闪、不丢滚动/点赞状态）
+    const changed = JSON.stringify(posts) !== JSON.stringify(momentsPosts) ||
+      momentsPostsAuthor !== requestedFilter;
+    setMomentsPosts(posts, requestedFilter);
+    if (changed || momentsPaintedFor !== momentsPaintKey()) paintMoments();
   } catch (e) {
-    if (request !== momentsRequest) return;
+    if (request !== momentsRequest || momentsFilter !== requestedFilter) return;
     // 502/deploy restart: keep cache, retry quietly with backoff.
     const delays = [3000, 8000, 20000, 45000];
     if (attempt < delays.length && $('moments-list')) {
       clearTimeout(momentsRetryTimer);
       momentsRetryTimer = setTimeout(() => {
-        if ($('moments-list')) loadMoments(attempt + 1);
+        if ($('moments-list') && momentsFilter === requestedFilter)
+          loadMoments(attempt + 1);
       }, delays[attempt]);
       if (momentsPosts.length) { paintMoments(); return; }
       const list = $('moments-list');
       if (list) list.innerHTML =
         '<div class="session-empty">动态加载中，服务可能正在更新，已自动重试…</div>';
+      momentsPaintedFor = null;
       return;
     }
+    if (momentsSeenPending) { momentsSeenPending = 0; refreshMomentsNotify(); }
     if (momentsPosts.length) { paintMoments(); toast('动态刷新没成功，先看缓存'); return; }
     const list = $('moments-list');
     if (list) {
       list.innerHTML = '<div class="session-empty">动态暂时加载不出来，稍后再试。' +
         '<br><button class="btn btn-ghost" id="moments-retry">重新加载</button></div>';
+      momentsPaintedFor = null;
       const b = $('moments-retry'); if (b) b.onclick = () => loadMoments();
     }
   }
 }
 function bindMomentCards() {
-  const rerender = () => { $('moments-list').innerHTML = momentsPosts.map(momentCard).join(''); bindMomentCards(); };
+  const rerender = () => { $('moments-list').innerHTML = momentsPosts.map(momentCard).join(''); momentsPaintedFor = momentsPaintKey(); bindMomentCards(); };
   document.querySelectorAll('[data-dots]').forEach(b => b.onclick = () => {
     const ops = document.querySelector(`[data-ops="${b.dataset.dots}"]`);
     document.querySelectorAll('.wx-ops').forEach(x => { if (x !== ops) x.classList.add('hidden'); });
@@ -3338,7 +3397,9 @@ function updateMomentCover() {
     } catch (e) { toast('签名没保存成：' + friendlyError(e) + '，再试一次'); }
   }
   paint(momentProfileCache[coverAuthor.id] || {}, false);
-  const pending = api(url).then(paint).catch(e => toast(friendlyError(e)));
+  const fresh = Date.now() - (momentProfileCache[coverAuthor.id]?._ts || 0) < 60000;
+  const pending = fresh ? Promise.resolve()
+    : api(url).then(paint).catch(e => toast(friendlyError(e)));
   sign.onclick = async () => {
     await pending;
     if (!current()) return;
@@ -3348,7 +3409,7 @@ function updateMomentCover() {
   cover.onclick = e => {
     // 封面图层铺满整块：点封面任意处（除头像/铃铛/相机/返回）都换背景
     // 同步弹选择器保住用户手势；旧响应靠 paint 的版本守卫挡掉
-    if (e.target.closest('#moment-cover-av,#moment-notify,#moment-cam,#moment-back,.wx-cover-user')) return;
+    if (e.target.closest('#moment-cover-av,#moment-cam,#moment-back,.wx-cover-user')) return;
     pickProfileImage(coverAuthor.id, 'cover', r => paint(r));
   };
   cover.querySelector('.wx-cover-name').textContent = coverAuthor.name;
@@ -3362,24 +3423,59 @@ function updateMomentCover() {
 }
 function refreshMoments() {
   updateMomentCover();
-  if (!momentsPosts.length) $('moments-list').innerHTML =
-    '<div class="session-empty">加载动态…</div>';
+  // 切 author 立即 paint：先用该 author 的缓存，没有就骨架，
+  // 上一个人的帖子一帧都不留；异步回来 loadMoments 再校验 author。
+  if (momentsPostsAuthor !== momentsFilter)
+    setMomentsPosts(cachedMoments(), momentsFilter);
+  if (momentsPaintedFor !== momentsPaintKey()) {
+    if (momentsPosts.length) paintMoments();
+    else {
+      const list = $('moments-list');
+      if (list) list.innerHTML = momentsSkeleton;
+      // 骨架不是真上屏：load 回来哪怕帖子为空也要 paint 成「还没有动态」
+      momentsPaintedFor = 'skeleton:' + momentsFilter;
+    }
+  }
   return loadMoments();
 }
+// 空闲预热：背景/头像/动态/首屏图先进缓存，点进朋友圈秒开
+let momentsWarmedAt = 0;
+function warmMoments() {
+  if (Date.now() - momentsWarmedAt < 120000) return;
+  momentsWarmedAt = Date.now();
+  preloadMomentAssets();
+  const since = Math.min(momentsSeenTs(), momentsNotifySeenTs());
+  api('/api/moments?viewer=me&bundle=1&since=' + since).then(data => {
+    if (Array.isArray(data.posts))
+      safeStore.set('sakura-moments-all', JSON.stringify(data.posts.slice(0, 50)));
+    if (data.profiles) {
+      for (const [id, prof] of Object.entries(data.profiles))
+        momentProfileCache[id] = { ...momentProfileCache[id], ...prof, _ts: Date.now() };
+      safeStore.set('sakura-moment-profiles', JSON.stringify(momentProfileCache));
+    }
+    if (Array.isArray(data.notifications)) applyMomentsNotify(data.notifications);
+    for (const post of (data.posts || []).slice(0, 6))
+      for (const m of (post.media || []).filter(x => x.kind === 'image').slice(0, 3)) {
+        const im = new Image(); im.decoding = 'async';
+        im.src = '/api/moments/media/' + m.id;
+      }
+  }).catch(() => {});
+}
 async function openMoments(personId = '') {
-  // 只看主时间线才清新动态红点；看某人主页不误清其他姐妹的
-  if (!personId) safeStore.set('sakura-moments-seen', String(Date.now()));
+  // 只看主时间线才清新动态红点；看某人主页不误清其他姐妹的。
+  // 进页面立即清计数并重画红点（不等网络），但水位等 load 成功
+  // 后再推进（advanceMomentsSeen）：load 失败不误清未读。
+  if (!personId) { momentsSeenPending = Date.now(); clearMomentsDots(); }
   momentsFilter = personId || '';
   momentsHome = momentsFilter;
   momentIdentity = momentsFilter || 'me'; // 主页代发默认身份
-  momentsPosts = [];
+  setMomentsPosts(cachedMoments(), momentsFilter);
   const coverAuthor = momentAuthor(momentsFilter || momentCommentAuthor);
   openModal(`<div class="moments wx-moments">
     <div class="wx-cover">
       <img class="wx-portrait" alt="" src="${momentCoverSrc(coverAuthor)}" fetchpriority="high" decoding="async">
       <div class="wx-cover-bar"><button class="wx-cover-back" aria-label="返回" id="moment-back">‹ 返回</button>
         <span class="wx-cover-actions">
-          <button class="wx-cover-cam wx-bell" id="moment-notify" aria-label="朋友圈提醒" title="提醒：点赞/评论/新动态">🔔<span class="wx-dot hidden" id="moment-notify-dot"></span></button>
           <button class="wx-cover-cam" id="moment-cam" aria-label="发动态" title="发动态">📷</button>
         </span></div>
       <button class="wx-change">换背景</button>
@@ -3414,14 +3510,15 @@ async function openMoments(personId = '') {
         <span id="moment-file-names" class="meta"></span>
       </div>
     </div>
-    <div id="moments-list" class="wx-list"><div class="session-empty">加载动态…</div></div>
+    <div id="moments-list" class="wx-list">${momentsPosts.length ? momentsPosts.map(momentCard).join('') : momentsSkeleton}</div>
   </div>`);
+  momentsPaintedFor = momentsPosts.length ? momentsPaintKey() : null;
   document.querySelector('.wx-moments').onclick = e => {
     const b = e.target.closest('[data-profile]');
     if (!b) return;
     momentsFilter = b.dataset.profile || '';
     momentIdentity = momentsFilter || 'me';
-    momentsPosts = [];
+    setMomentsPosts(cachedMoments(), momentsFilter);
     refreshMoments();
     $('modal-box').scrollTop = 0;
   };
@@ -3429,7 +3526,7 @@ async function openMoments(personId = '') {
     if (momentsFilter === momentsHome) return closeModal();
     momentsFilter = momentsHome;
     momentIdentity = momentsFilter || 'me';
-    momentsPosts = [];
+    setMomentsPosts(cachedMoments(), momentsFilter);
     refreshMoments();
   };
   let momentLoc = false, momentRemind = false;
@@ -3506,7 +3603,7 @@ async function openMoments(personId = '') {
       // 自己发的（哪怕代姐妹身份）不提醒自己：只抑制这一条，
       // 不动水位，免得顺手清掉别的姐妹的未读
       suppressMomentNotify('post:' + post.id);
-      momentsPosts = [post, ...momentsPosts.filter(p => p.id !== post.id && p.author === author)];
+      setMomentsPosts([post, ...momentsPosts.filter(p => p.id !== post.id && p.author === author)], author);
       paintMoments(); updateMomentCover();
       document.querySelector(`[data-post="${post.id}"]`)?.classList.add('wx-flash');
       toast(`已以${authorName}的身份发到朋友圈 🌸`);
@@ -3520,13 +3617,14 @@ async function openMoments(personId = '') {
   $('moment-cam').onclick = focusCompose;
   $('moment-emoji').onclick = () =>
     openEmojiPanel({ insert: e => insertAtCursor($('moment-text'), e) });
-  $('moment-notify').onclick = () => openMomentsNotify();
   preloadMomentAssets();
-  refreshMoments(); refreshMomentsNotify();
+  if (momentsPosts.length) bindMomentCards();
+  refreshMoments(); // bundle 已含提醒，不再单独拉
 }
 // ---- 朋友圈提醒照微信：自己发的不提醒自己；别人发新动态 -> 入口红点；
 // 提醒列表只放点赞/评论/回复。两个水位：看过动态 / 看过提醒，互不误清。
 let momentsNotifyCount = 0;    // 老公自己的入口红点（新动态+赞评未读，只挂他的入口）
+let momentsSeenPending = 0;    // 已进主时间线、load 未成功：红点已清，水位未推进
 let momentsNewPostBy = {};     // 每位姐妹新动态数（单聊顶部只小红点不带数字）
 let momentsInteractCount = 0;  // 铃铛红点（只赞/评/回复未读）
 const momentsSeenTs = () => Number(safeStore.get('sakura-moments-seen') || 0);
@@ -3535,6 +3633,16 @@ if (!safeStore.get('sakura-moments-notify-seen'))
   safeStore.set('sakura-moments-notify-seen', String(momentsSeenTs()));
 const momentsNotifySeenTs = () =>
   Number(safeStore.get('sakura-moments-notify-seen') || 0);
+function clearMomentsDots() {
+  momentsNotifyCount = 0; momentsInteractCount = 0; momentsNewPostBy = {};
+  paintMomentsDots();
+}
+function advanceMomentsSeen(upTo) {
+  const ts = Math.max(momentsSeenTs(), momentsNotifySeenTs(), upTo || 0);
+  safeStore.set('sakura-moments-seen', String(ts));
+  safeStore.set('sakura-moments-notify-seen', String(ts));
+  momentsSeenPending = 0;
+}
 // 代发（以姐妹身份发帖/点赞/评论）是老公自己操作，不提醒自己
 const momentsSuppress = () => { try {
   return new Set(JSON.parse(safeStore.get('sakura-moments-suppress') || '[]'));
@@ -3563,9 +3671,12 @@ function paintMomentsDots() {
   const mine = $('members-moments-dot');
   if (mine) { mine.classList.toggle('hidden', !momentsNotifyCount);
     mine.textContent = momentsNotifyCount ? String(Math.min(momentsNotifyCount, 99)) : ''; }
-  const bell = $('moment-notify-dot');
-  if (bell) { bell.classList.toggle('hidden', !momentsInteractCount);
-    bell.textContent = momentsInteractCount > 9 ? '9+' : String(momentsInteractCount || ''); }
+  // 微信式发现：底栏/侧栏「发现」右上角小红点（不带数字），
+  // 点开发现后朋友圈那行带数字红点，进朋友圈即清。
+  for (const id of ['tab-discover-dot', 'rail-discover-dot']) {
+    const d = $(id);
+    if (d) { d.classList.toggle('hidden', !momentsNotifyCount); d.textContent = ''; }
+  }
   const more = $('more-moments-dot');
   if (more) { more.classList.toggle('hidden', !momentsNotifyCount);
     more.textContent = momentsNotifyCount ? String(Math.min(momentsNotifyCount, 99)) : ''; }
@@ -3575,52 +3686,31 @@ async function fetchMomentsNotify(since) {
     '/api/moments/notifications?viewer=me&since=' + encodeURIComponent(since || 0));
   return notifications || [];
 }
-async function refreshMomentsNotify() {
-  try {
-    const since = Math.min(momentsSeenTs(), momentsNotifySeenTs());
+function applyMomentsNotify(raw) {
     const suppress = momentsSuppress();
-    const list = (await fetchMomentsNotify(since))
+    const list = (raw || [])
       .filter(n => n.author !== 'me' && !suppress.has(notifyKey(n)));
+    // pending 期间（已进主时间线、load 未成功）按进页面时刻算已读，
+    // 后台刷新不能把刚清掉的红点又画回来；load 失败清 pending 后
+    // 下一次刷新按旧水位重数，红点恢复。
+    const seenTs = Math.max(momentsSeenTs(), momentsSeenPending);
+    const notifySeenTs = Math.max(momentsNotifySeenTs(), momentsSeenPending);
     const newPostList = list.filter(n =>
-      n.type === 'post' && n.ts > momentsSeenTs());
+      n.type === 'post' && n.ts > seenTs);
     const newPosts = newPostList.length;
     momentsNewPostBy = {};
     for (const n of newPostList)
       momentsNewPostBy[n.author] = (momentsNewPostBy[n.author] || 0) + 1;
     momentsInteractCount = list.filter(n =>
-      n.type !== 'post' && n.ts > momentsNotifySeenTs()).length;
+      n.type !== 'post' && n.ts > notifySeenTs).length;
     momentsNotifyCount = newPosts + momentsInteractCount;
-  } catch { /* 提醒拉不到不打扰：红点保持上次状态，原始报错不外抛 */ }
   paintMomentsDots();
 }
-async function openMomentsNotify() {
-  let list = [];
-  try { list = await fetchMomentsNotify(0); }
-  catch (e) { toast('提醒加载失败：' + friendlyError(e)); return; }
-  const seen = momentsNotifySeenTs();
-  const suppress = momentsSuppress();
-  list = list.filter(n => n.type !== 'post' && n.author !== 'me' &&
-    !suppress.has(notifyKey(n)));
-  openModal(`<h2>🔔 朋友圈提醒</h2>
-    <div class="sub">谁点赞、评论、回复了你都在这里；姐妹的新动态看朋友圈入口红点。</div>
-    <div class="notify-list">${list.length ? list.map((n, i) => {
-      const a = momentAuthor(n.author);
-      const icon = { like: '♡', comment: '💬', reply: '↩', post: '❀' }[n.type] || '❀';
-      return `<button class="notify-row ${n.ts > seen ? 'unread' : ''}" data-notify="${i}">
-        ${momentAvatar(a)}<span class="grow"><b>${escapeHtml(a.name)}</b> ${icon} ${escapeHtml(n.text)}
-        <span class="meta">${momentTime(new Date(n.ts).toISOString())}</span></span>
-        ${n.ts > seen ? '<span class="wx-dot"></span>' : ''}</button>`;
-    }).join('') : '<div class="session-empty">还没有提醒，姐妹点赞/评论你会出现在这里</div>'}
-    </div>
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>`);
-  safeStore.set('sakura-moments-notify-seen', String(Date.now()));
-  momentsInteractCount = 0;
-  momentsNotifyCount = Math.max(0, momentsNotifyCount -
-    list.filter(n => n.ts > seen).length);
-  paintMomentsDots(); refreshMomentsNotify();
-  document.querySelectorAll('[data-notify]').forEach(b => b.onclick = () => {
-    openMoments('');
-  });
+async function refreshMomentsNotify() {
+  try {
+    const since = Math.min(momentsSeenTs(), momentsNotifySeenTs());
+    applyMomentsNotify(await fetchMomentsNotify(since));
+  } catch { /* 提醒拉不到不打扰：红点保持上次状态，原始报错不外抛 */ }
 }
 setInterval(() => { if (appBooted) refreshMomentsNotify(); }, 60000);
 $('rail-moments').onclick = () => openMoments('');
@@ -4042,7 +4132,8 @@ window.addEventListener('online', () => { toast('网络已恢复'); boot().catch
 function mediaUrl(m, sisterId) {
   if (!m?.source) return '';
   if (m.source.type === 'data' || m.source.type === 'local') return m.source.url;
-  if (m.source.type === 'upload') return ''; // own attachment: no serve endpoint, placeholder card
+  if (m.source.type === 'upload') return m.source.id
+    ? '/api/uploads/' + m.source.id + '/content' : ''; // own attachment: serve it back inline
   const q = new URLSearchParams({ name: m.name || 'file' });
   if (m.source.type === 'daemon') q.set('path', m.source.path);
   else q.set('url', m.source.url);
@@ -4063,15 +4154,32 @@ function renderMedia(m, sisterId) {
   wrap.dataset.kind = m.kind || 'file';
   wrap.dataset.name = m.name || '';
   const url = mediaUrl(m, sisterId);
-  if (m.kind === 'image') {
+  // 老公发的图片直接显示图片内容：kind 丢了也按 mime/扩展名认回图片，
+  // 不许降级成 image.jpg 点击下载文件卡。
+  const kind = (m.kind && m.kind !== 'file') ? m.kind
+    : /^image\//.test(m.mime || '') || /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/i.test(m.name || '') ? 'image'
+    : /^video\//.test(m.mime || '') ? 'video'
+    : /^audio\//.test(m.mime || '') ? 'audio' : (m.kind || 'file');
+  if (kind === 'image' && !url) wrap.innerHTML = fileCardHtml(m, url);
+  else if (kind === 'image') {
     wrap.innerHTML = `<img class="media-img" alt="${escapeHtml(m.name || '图片')}" loading="lazy">`;
     const img = wrap.querySelector('img');
     img.src = url; img.onclick = () => openLightbox(url); img.onload = () => scheduleFollow();
-    img.onerror = () => { wrap.innerHTML = fileCardHtml(m, url); };
-  } else if (m.kind === 'video') {
+    img.onerror = () => {
+      if (url && !img.dataset.retried) { img.dataset.retried = '1';
+        // 保留原 URL 全部查询串（name/path/url/token 剥掉必 404），
+        // 只追加 cache-bust 参数重试；blob:/data: 不拼参数。
+        img.src = /^(blob:|data:)/i.test(url) ? url
+          : url + (url.includes('?') ? '&' : '?') + '_retry=' + Date.now();
+        return; }
+      wrap.innerHTML = '<div class="media-img-missing">🖼 图片加载不出来，点一下重试</div>';
+      wrap.onclick = () => { const fresh = renderMedia(m, sisterId);
+        wrap.replaceWith(fresh); };
+    };
+  } else if (kind === 'video') {
     wrap.innerHTML = `<video class="media-video" controls preload="metadata" playsinline></video>`;
     const vid = wrap.querySelector('video'); vid.src = url; vid.onloadedmetadata = () => scheduleFollow();
-  } else if (m.kind === 'audio') {
+  } else if (kind === 'audio') {
     wrap.innerHTML = `<div class="voice-player">
       <button class="voice-play" title="播放语音">▶</button>
       <div class="voice-bars">${Array.from({ length: 28 }, (_, i) =>
@@ -5075,8 +5183,9 @@ async function sendVoiceFile(file) {
     url: URL.createObjectURL(file), progress: 0, error: null, file, xhr: null };
   const clientMsgId = crypto.randomUUID();
   const sentView = view, sentSession = currentSession[view];
+  const sentAt = Date.now(); // 松手即发送时刻，上传/排队不重打戳
   // Bubble first （直接显示发出去）; send() reuses it via clientMsgId.
-  addMsg('me', '', { clientMsgId,
+  addMsg('me', '', { clientMsgId, ts: sentAt,
     media: [{ kind: 'audio', mime: att.mime, name: att.name, source: { type: 'local', url: att.url } }] });
   scrollBottom();
   uploadFile(file, att);
@@ -5088,7 +5197,8 @@ async function sendVoiceFile(file) {
   }
   while (busy) await new Promise(r => setTimeout(r, 300)); // queue behind her reply
   await send({ overrideText: '', consumeDraft: false, _atts: [att],
-    _clientMsgId: clientMsgId, targetView: sentView, targetSession: sentSession });
+    _clientMsgId: clientMsgId, _sentAt: sentAt,
+    targetView: sentView, targetSession: sentSession });
 }
 async function startRecording() {
   if (recorder || recordStarting) return;

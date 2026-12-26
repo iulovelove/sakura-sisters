@@ -1319,6 +1319,10 @@ html.dark .splash{background:linear-gradient(160deg,#1e1b2e,#0d0f16 60%,#10202b)
 .head-dot-wrap .wx-dot{top:2px;right:2px}
 .wx-bell .wx-dot{top:-2px;right:-2px}
 .more-dot{margin-left:auto}
+.tab-av-wrap .wx-dot{position:absolute;top:-3px;right:-7px;min-width:9px;width:9px;height:9px;padding:0}
+.rail-icon-dot .wx-dot{min-width:9px;width:9px;height:9px;padding:0}
+.media-img-missing{padding:22px 16px;border-radius:12px;background:rgba(127,127,127,.12);
+  color:var(--muted);font-size:14px;cursor:pointer;text-align:center}
 .wx-cover-actions{display:flex;gap:8px;align-items:center}
 .wx-comment{cursor:pointer;border-radius:4px}
 .wx-comment:active{background:rgba(87,107,149,.08)}
@@ -2393,3 +2397,19 @@ body[data-uiskin="b"] #moment-send{border-radius:99px}
 .wx-portrait{object-fit:cover;object-position:50% 20%}
 .wx-cover{background:linear-gradient(150deg,#f9a8d4,#a78bfa,#60a5fa)}
 body[data-uiskin] .sticker-avatar .avatar,body[data-uiskin] .sticker-avatar .avatar-img{border-radius:50%}
+
+/* 朋友圈骨架屏：无缓存时先占位，不白屏转圈 */
+.wx-skeleton{padding:18px 16px;display:flex;flex-direction:column;gap:26px}
+.wx-sk-row{display:flex;gap:12px}
+.wx-sk-av{width:44px;height:44px;border-radius:8px;flex:none}
+.wx-sk-lines{flex:1;display:flex;flex-direction:column;gap:10px;padding-top:4px}
+.wx-sk-lines i{display:block;height:14px;border-radius:6px}
+.wx-sk-av,.wx-sk-lines i{background:linear-gradient(90deg,rgba(127,127,127,.14),rgba(127,127,127,.28),rgba(127,127,127,.14));
+  background-size:200% 100%;animation:wx-sk 1.2s infinite}
+@keyframes wx-sk{to{background-position:-200% 0}}
+
+/* 头像统一圆框（跟 Muse 一样）：覆盖各皮肤方形头像 */
+body[data-uiskin] .avatar,body[data-uiskin] .avatar-img,
+body[data-uiskin] .moment-av,body[data-uiskin] .moment-av .avatar-img,
+body[data-uiskin] .wx-sk-av{border-radius:50%}
+.avatar-img{object-position:center 8%}

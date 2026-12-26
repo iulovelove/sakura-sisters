@@ -1025,6 +1025,12 @@ const MAX_UPLOAD_TOTAL_BYTES = Number(process.env.MAX_UPLOAD_TOTAL_MB || 500) * 
 const uploadsTotalBytes = () => [...uploads.values()]
   .reduce((n, u) => n + (Number(u.size) || 0), 0);
 const UPLOAD_TTL_MS = 24 * 3600e3; // long compose / overnight draft still sends
+const SENT_MEDIA_TTL_MS = 30 * 24 * 3600e3; // sent image/video/audio stays displayable in chat
+// Retained sent media never fills the quota to the brim: cleanup evicts
+// oldest sent until this much headroom is free, so a fresh upload is
+// never blocked by already-sent media (one max file, capped at 1/4 total).
+const UPLOAD_HEADROOM_BYTES = Math.min(MAX_UPLOAD_BYTES,
+  Math.ceil(MAX_UPLOAD_TOTAL_BYTES / 4));
 const UPLOADS_FILE = path.join(DATA_DIR, 'uploads.json');
 const uploads = new Map(); // id -> {name,mime,size,file,createdAt}
 // Metadata persisted (0600) so a deploy restart no longer orphans a
@@ -1032,7 +1038,7 @@ const uploads = new Map(); // id -> {name,mime,size,file,createdAt}
 function saveUploads() {
   try {
     const obj = {};
-    for (const [id, u] of uploads) obj[id] = { name: u.name, mime: u.mime, size: u.size, createdAt: u.createdAt };
+    for (const [id, u] of uploads) obj[id] = { name: u.name, mime: u.mime, size: u.size, createdAt: u.createdAt, sentAt: u.sentAt || null };
     atomicWriteFile(UPLOADS_FILE, JSON.stringify(obj));
   } catch {}
 }
@@ -1040,21 +1046,43 @@ function saveUploads() {
   const saved = readDataJson(UPLOADS_FILE, {}, v => isPlainObject(v) ? v : null);
   for (const [id, u] of Object.entries(saved)) {
     const file = path.join(UPLOAD_DIR, id);
+    const ttl = u?.sentAt ? SENT_MEDIA_TTL_MS : UPLOAD_TTL_MS;
     if (/^[0-9a-f-]{36}$/.test(id) && isPlainObject(u) &&
-        Number.isFinite(u.createdAt) && Date.now() - u.createdAt < UPLOAD_TTL_MS &&
+        Number.isFinite(u.createdAt) && Date.now() - u.createdAt < ttl &&
         fs.existsSync(file))
       uploads.set(id, { name: String(u.name || 'file'), mime: String(u.mime || ''),
-        size: Number(u.size) || 0, file, createdAt: u.createdAt });
+        size: Number(u.size) || 0, file, createdAt: u.createdAt,
+        sentAt: Number.isFinite(u.sentAt) ? u.sentAt : null });
   }
 }
-function cleanupUploads() {
+// Evict oldest retained sent media until total <= targetTotal.
+// Pending (unsent) uploads are never evicted here. Returns changed.
+function evictSentUploads(targetTotal) {
+  let changed = false;
+  while (uploadsTotalBytes() > targetTotal) {
+    const oldest = [...uploads.entries()].filter(([, u]) => u.sentAt)
+      .sort((a, b) => (a[1].sentAt - b[1].sentAt) ||
+        (a[1].createdAt - b[1].createdAt))[0];
+    if (!oldest) break;
+    try { fs.rmSync(oldest[1].file, { force: true }); } catch {}
+    uploads.delete(oldest[0]); changed = true;
+  }
+  return changed;
+}
+function cleanupUploads(neededBytes = 0) {
   const cutoff = Date.now() - UPLOAD_TTL_MS;
   let changed = false;
   for (const [id, u] of [...uploads]) {
     try {
-      if (u.createdAt < cutoff) { fs.rmSync(u.file, { force: true }); uploads.delete(id); changed = true; }
+      const ttl = u.sentAt ? SENT_MEDIA_TTL_MS : UPLOAD_TTL_MS;
+      if (Date.now() - u.createdAt >= ttl) { fs.rmSync(u.file, { force: true }); uploads.delete(id); changed = true; }
     } catch {} // one racing delete must not abort the whole sweep
   }
+  // Leave headroom (or room for the incoming upload, whichever is
+  // larger): sent media yields, uploads are not blocked by it.
+  const reserve = Math.max(UPLOAD_HEADROOM_BYTES, Number(neededBytes) || 0);
+  if (evictSentUploads(Math.max(0, MAX_UPLOAD_TOTAL_BYTES - reserve)))
+    changed = true;
   try {
     for (const f of fs.readdirSync(UPLOAD_DIR)) {
       if (uploads.has(f)) continue;
@@ -1077,9 +1105,28 @@ function takeUploads(ids) {
   }
   return out;
 }
-function dropUploads(list) {
-  for (const u of list) { fs.rmSync(u.file, { force: true }); uploads.delete(u.id); }
-  if (list.length) saveUploads();
+// mode: 'sent' — actually delivered: image/video/audio retained (30d)
+//   so the bubble keeps showing the picture, other files deleted.
+// 'release' — failure / replay / not delivered: do NOT mark sentAt
+//   (no 30d retention eating quota); stays pending for retry, 24h TTL.
+// 'remove' — already copied elsewhere (moments media dir): delete the
+//   original, never retain a duplicate copy in uploads.
+function dropUploads(list, mode = 'release') {
+  const seen = new Set();
+  for (const u of list || []) {
+    if (!u?.id || seen.has(u.id)) continue; // duplicate ids: once only
+    seen.add(u.id);
+    const kept = uploads.get(u.id);
+    if (!kept) continue;
+    if (mode === 'release') continue;
+    if (mode === 'sent' && /^(image|video|audio)\//.test(kept.mime || '')) {
+      if (!kept.sentAt) kept.sentAt = Date.now();
+      continue;
+    }
+    try { fs.rmSync(kept.file, { force: true }); } catch {}
+    uploads.delete(u.id);
+  }
+  if (seen.size && mode !== 'release') saveUploads();
 }
 // Hidden-context injection ledger, persisted server-side: shared memory /
 // skills / attached notes go in ONCE per sister+session (first message),
@@ -1525,19 +1572,27 @@ const server = http.createServer(async (req, res) => {
       }
       // ---- uploads (raw body, XHR progress on client) ----
       if (p === '/api/uploads' && req.method === 'POST') {
-        cleanupUploads();
+        // Make room first: retained sent media yields to this upload.
+        cleanupUploads(Number(req.headers['content-length']) || 0);
         const name = String(url.searchParams.get('name') || 'file').slice(0, 200);
         const mime = String(url.searchParams.get('type') || mediaLib.inferMime(name) || 'application/octet-stream').slice(0, 120);
         fs.mkdirSync(UPLOAD_DIR, { recursive: true });
         const id = crypto.randomUUID();
         const file = path.join(UPLOAD_DIR, id);
-        const existingTotal = uploadsTotalBytes();
+        let existingTotal = uploadsTotalBytes();
         if (existingTotal >= MAX_UPLOAD_TOTAL_BYTES)
           return json(res, 413, { error: '附件总容量已满，请先发送或删除旧附件', code: 'UPLOAD_QUOTA' });
         const size = await new Promise((resolve, reject) => {
           let n = 0; const ws = fs.createWriteStream(file, { mode: 0o600 });
           let rejected = false;
           req.on('data', c => { if (rejected) return; n += c.length;
+            // Undeclared length: evict sent media mid-stream rather
+            // than 413 — only pending uploads may block an upload.
+            if (n <= MAX_UPLOAD_BYTES &&
+                existingTotal + n > MAX_UPLOAD_TOTAL_BYTES &&
+                evictSentUploads(MAX_UPLOAD_TOTAL_BYTES - n)) {
+              existingTotal = uploadsTotalBytes(); saveUploads();
+            }
             if (n > MAX_UPLOAD_BYTES || existingTotal + n > MAX_UPLOAD_TOTAL_BYTES) {
               rejected = true;
               ws.destroy(); fs.rmSync(file, { force: true });
@@ -1552,6 +1607,22 @@ const server = http.createServer(async (req, res) => {
         });
         uploads.set(id, { name, mime, size, file, createdAt: Date.now() }); saveUploads();
         return json(res, 200, { id, name, mime, size, kind: mediaLib.classifyMediaKind(name, mime, name) });
+      }
+      const upContent = /^\/api\/uploads\/([0-9a-f-]{36})\/content$/.exec(p);
+      if (upContent && req.method === 'GET') {
+        const u = uploads.get(upContent[1]);
+        if (!u || !fs.existsSync(u.file))
+          return json(res, 404, { error: '附件已过期', code: 'ATTACHMENT_EXPIRED' });
+        const mime = mediaLib.normalizeMime(u.mime) || 'application/octet-stream';
+        const inline = /^(image|video|audio)\//.test(mime);
+        res.writeHead(200, { 'content-type': mime,
+          'content-length': fs.statSync(u.file).size,
+          'content-disposition': (inline ? 'inline' : 'attachment') +
+            `; filename*=UTF-8''${encodeURIComponent(u.name || 'file')}`,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "sandbox; default-src 'none'",
+          'cache-control': 'private, max-age=86400' });
+        return fs.createReadStream(u.file).pipe(res);
       }
       const upDel = /^\/api\/uploads\/([0-9a-f-]{36})$/.exec(p);
       if (upDel && req.method === 'GET') { // pre-send liveness check
@@ -1651,13 +1722,19 @@ const server = http.createServer(async (req, res) => {
         }
         if (action === 'avatar' && req.method === 'GET') {
           // Dynamic current Muse avatar (cached); static crop as fallback.
+          let bytes = null;
+          try { bytes = fs.readFileSync(avatarFile(id)); } catch {}
           if (!isExternal(id) &&
               (!avatarVersion(id) || Date.now() - avatarVersion(id) * 1000 > AVATAR_TTL)) {
             const anyCookie = getCookie(id) || SISTERS.map(x => getCookie(x.id)).find(Boolean);
-            if (anyCookie) await refreshAvatars(anyCookie).catch(() => false);
+            // stale-while-revalidate: cached avatar/cover paints instantly,
+            // upstream refresh runs behind it (only block when nothing cached)
+            if (anyCookie) {
+              const refresh = refreshAvatars(anyCookie).catch(() => false);
+              if (!bytes?.length) { await refresh;
+                try { bytes = fs.readFileSync(avatarFile(id)); } catch {} }
+            }
           }
-          let bytes = null;
-          try { bytes = fs.readFileSync(avatarFile(id)); } catch {}
           if (!bytes?.length) {
             try { bytes = fs.readFileSync(path.join(__dirname, 'public', 'avatars', id + '.jpg')); } catch {}
           }
@@ -1840,7 +1917,7 @@ const server = http.createServer(async (req, res) => {
           const sse0 = startSse(res);
           const claim = claimRound(body.clientMsgId && `chat:${id}:${body.clientMsgId}`, contentHash);
           if (!claim.fresh) { // reattach: replay, never double-send
-            dropUploads(atts);
+            dropUploads(atts, 'release');
             try {
               if (claim.conflict)
                 sse0.send('error', { error: '这条消息 id 已用于另一条消息，请重新发送',
@@ -1862,7 +1939,7 @@ const server = http.createServer(async (req, res) => {
           const { send, finish } = recordingSend(claim.record, sse0.send);
           let incomplete = false, replyOptions = [];
           const replyMedia = [];
-          let dispatched = false, finished = false;
+          let dispatched = false, finished = false, delivered = false;
           const ac = new AbortController();
           // Client disconnect cancels a still-queued send (never a
           // dispatched one, which reattach/replay handles instead).
@@ -1887,6 +1964,7 @@ const server = http.createServer(async (req, res) => {
               finalReply = '（还在处理中，成果还没完整返回）';
               incomplete = true; replaced = true;
             }
+            delivered = true; // upstream accepted: retain sent media
             ctx.commit(); // delivered: ledger commit after dispatch success
             recordOwnReply(finalReply); // 原文版：主动轮询按历史原文比对
             finalReply = await applySisterMomentActions(id, finalReply, replyMedia);
@@ -1898,9 +1976,10 @@ const server = http.createServer(async (req, res) => {
             send('done', { text: finalReply, incomplete, replaced, options: replyOptions, clientMsgId: body.clientMsgId || null,
               sentSkillKeys: ctx.newlySent });
           } catch (e) {
+            delivered = !!e.sent;
             if (e.sent) ctx.commit(); else ctx.rollback(); // undelivered: re-inject next time
             send('error', { error: publicError(e), code: e.code });
-          } finally { finished = true; dropUploads(atts); finish(); sse0.stop(); }
+          } finally { finished = true; dropUploads(atts, (delivered || isExternal(id)) ? 'sent' : 'release'); finish(); sse0.stop(); }
           return res.end();
         }
       }
@@ -1911,14 +1990,14 @@ const server = http.createServer(async (req, res) => {
             (body.turnId != null && !validClaimId(body.turnId)))
           return json(res, 400, { error: '消息 id 不合法' });
         const atts = takeUploads(body.attachmentIds);
-        if (!text.trim() && !atts.length) { dropUploads(atts); return json(res, 400, { error: '消息为空' }); }
+        if (!text.trim() && !atts.length) { dropUploads(atts, 'release'); return json(res, 400, { error: '消息为空' }); }
         const contentHash = sha256hex(text.trim() + '|' +
           (Array.isArray(body.attachmentIds) ? body.attachmentIds.join(',') : '') +
           '|' + JSON.stringify(body.targets || null) + '|' + (body.mode || ''));
         const sse0 = startSse(res);
         const claim = claimRound(body.roundId && `group:${body.roundId}`, contentHash);
         if (!claim.fresh) {
-          dropUploads(atts);
+          dropUploads(atts, 'release');
           try {
             if (claim.conflict)
               sse0.send('error', { error: '这条消息 id 已用于另一条消息，请重新发送',
@@ -1956,6 +2035,7 @@ const server = http.createServer(async (req, res) => {
         const lead = groupModes.pickLead(targetSisters, body.leadId);
         const workers = targetSisters.filter(s => s.id !== lead?.id);
         const priorReplies = []; // {name, text} this round, relay only
+        let groupDelivered = false; // attachments actually dispatched to a sister
         const incompleteByKey = {};
         // stage: '' | 'plan' | 'work' | 'review' | 'summary' — frontend shows
         // each stage as its own bubble. Returns reply text or null.
@@ -2041,6 +2121,8 @@ const server = http.createServer(async (req, res) => {
                 guard.results || [], stage === 'review' ? 'review' : guard.kind === 'relay' ? 'relay' : 'summary');
               if (guarded.replaced) { finalReply = guarded.text; replaced = true; }
             }
+            if (atts.length && stage !== 'summary' && stage !== 'review')
+              groupDelivered = true;
             ctx.commit();
             recordOwnReply(finalReply);
             finalReply = await applySisterMomentActions(sis.id, finalReply, replyMedia);
@@ -2052,6 +2134,8 @@ const server = http.createServer(async (req, res) => {
               options: replyOptions, media: replyMedia, turnId });
             return sanitizeInternalMarkers(finalReply);
           } catch (e) {
+            if (e.sent && atts.length && stage !== 'summary' && stage !== 'review')
+              groupDelivered = true;
             if (e.sent) ctx.commit(); else ctx.rollback();
             if (e.code === 'ABORTED' && !e.sent) { // 排队中被取消，未送达
               send('status', { id: sis.id, stage, state: 'error', turnId });
@@ -2121,7 +2205,7 @@ const server = http.createServer(async (req, res) => {
           send('done', { sentSkillKeys, mode, turnId, targets: targetSisters.map(s => s.id) });
         } catch (e) {
           send('error', { error: publicError(e), code: e.code });
-        } finally { dropUploads(atts); finish(); sse0.stop(); }
+        } finally { dropUploads(atts, groupDelivered ? 'sent' : 'release'); finish(); sse0.stop(); }
         return res.end();
       }
 
@@ -2410,8 +2494,14 @@ const server = http.createServer(async (req, res) => {
           const target = profileRoute[2] === '/avatar' ? avatar : cover;
           if (!fs.existsSync(target)) return json(res, 404, { error: '未设置图片' });
           const bytes = fs.readFileSync(target);
+          const etag = '"' + Math.round(fs.statSync(target).mtimeMs) + '-' + bytes.length + '"';
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, { ETag: etag }); return res.end();
+          }
           res.writeHead(200, { 'Content-Type': sniffImageMime(bytes) || 'application/octet-stream',
-            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+            'Cache-Control': url.searchParams.get('v')
+              ? 'private, max-age=31536000, immutable' : 'private, max-age=3600',
+            ETag: etag, 'X-Content-Type-Options': 'nosniff' });
           return res.end(bytes);
         }
         if (req.method === 'PUT') {
@@ -2444,11 +2534,28 @@ const server = http.createServer(async (req, res) => {
       }
       // ---- moments （朋友圈）: 老公+三姐妹图文动态/点赞/评论 ----
       if (p === '/api/moments' && req.method === 'GET') {
-        return json(res, 200, { posts: moments.list({
-          viewer: url.searchParams.get('viewer') || 'me',
+        const viewer = url.searchParams.get('viewer') || 'me';
+        const out = { posts: moments.list({
+          viewer,
           author: url.searchParams.get('author') || null,
           before: url.searchParams.get('before') || null,
-          limit: url.searchParams.get('limit') || 30 }) });
+          limit: url.searchParams.get('limit') || 30 }) };
+        if (url.searchParams.get('bundle')) {
+          // One round-trip for the whole Moments page (posts + red-dot
+          // notifications + every cover/signature), like big apps do.
+          out.notifications = moments.notifications(viewer,
+            Number(url.searchParams.get('since')) || 0);
+          out.profiles = {};
+          for (const pid of ['me', ...SISTERS.map(s => s.id)]) {
+            const file = path.join(DATA_DIR, 'profiles', pid);
+            out.profiles[pid] = {
+              signature: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '',
+              version: fs.statSync(file + '.image', { throwIfNoEntry: false })?.mtimeMs,
+              avatarVersion: fs.statSync(file + '.avatar.image',
+                { throwIfNoEntry: false })?.mtimeMs };
+          }
+        }
+        return json(res, 200, out);
       }
       if (p === '/api/moments/notifications' && req.method === 'GET') {
         const since = Number(url.searchParams.get('since')) || 0;
@@ -2463,7 +2570,7 @@ const server = http.createServer(async (req, res) => {
           const existing = moments.findByClientKey(String(body.idempotencyKey).slice(0, 128));
           if (existing) return json(res, 200, { post: existing, duplicate: true });
         }
-        const uploadIds = (Array.isArray(body.uploadIds) ? body.uploadIds : []).slice(0, 10);
+        const uploadIds = [...new Set(Array.isArray(body.uploadIds) ? body.uploadIds : [])].slice(0, 10); // duplicate ids copy/retain once only
         const media = [];
         const copied = [];
         try {
@@ -2490,7 +2597,7 @@ const server = http.createServer(async (req, res) => {
           for (const old of pruned)
             for (const m of old.media)
               fs.rmSync(path.join(moments.mediaDir, m.id), { force: true });
-          dropUploads(uploadIds.map(id => ({ ...uploads.get(id), id })).filter(u => u.file));
+          dropUploads(uploadIds.map(id => ({ id })), 'remove'); // copied to moments dir: no duplicate retention
           // New sister post -> Sakura App 通知 (Web Push); own posts don't push.
           if (post.author !== 'me') {
             const sis = SISTERS.find(x => x.id === post.author);
@@ -2503,7 +2610,10 @@ const server = http.createServer(async (req, res) => {
           }
           return json(res, 200, { post });
         } catch (e) {
+          // Failure: copied files rolled back, uploads NOT retained as
+          // sent (no sentAt) — they stay pending so a retry can reuse.
           for (const f of copied) fs.rmSync(f, { force: true });
+          dropUploads(uploadIds.map(id => ({ id })), 'release');
           throw e;
         }
       }
@@ -2514,7 +2624,7 @@ const server = http.createServer(async (req, res) => {
         if (!meta || !fs.existsSync(file)) return json(res, 404, { error: '图片不存在' });
         const bytes = fs.readFileSync(file);
         res.writeHead(200, { 'content-type': meta.mime || 'application/octet-stream',
-          'content-length': bytes.length, 'cache-control': 'private, max-age=86400',
+          'content-length': bytes.length, 'cache-control': 'private, max-age=31536000, immutable',
           'x-content-type-options': 'nosniff',
           'content-security-policy': "sandbox; default-src 'none'",
           'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(meta.name || 'file')}` });

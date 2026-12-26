@@ -80,8 +80,8 @@ const S = require('../public/sakura');
     'pure momentsNotify mirror');
   // 接线：提醒入口+红点、楼中楼 UI、服务端路由
   assert(srv.includes("p === '/api/moments/notifications'"), 'notifications route');
-  for (const fn of ['openMomentsNotify', 'refreshMomentsNotify', 'paintMomentsDots',
-    'moment-notify-dot', 'rail-moments-dot', 'head-moments-dot', 'more-moments-dot',
+  for (const fn of ['refreshMomentsNotify', 'paintMomentsDots',
+    'tab-discover-dot', 'rail-discover-dot', 'rail-moments-dot', 'head-moments-dot', 'more-moments-dot',
     'sakura-moments-seen', 'data-reply', 'replyToId', 'wx-reply-hint', '回复'])
     assert(app.includes(fn), 'moments wiring ' + fn);
   assert(html.includes('id="rail-moments-dot"') && html.includes('id="head-moments-dot"'),
@@ -171,7 +171,7 @@ assert(!/(^|[^\w.])(confirm|alert|prompt)\s*\(/m.test(app), 'own modal only');
 assert(!app.includes('<select'), 'no native select dropdown');
 // 原始报错不外抛（新代码同样守规矩）
 assert(!/\+ (e|err)\.message/.test(app), 'no raw e.message');
-assert(app.includes("toast('提醒加载失败：' + friendlyError(e))"), 'notify friendly error');
+assert(!app.includes('提醒加载失败'), 'no notify page / no raw notify error');
 assert(app.includes('相册加载失败'), 'album friendly error');
 // CSS 齐全：新类都有定义，皮肤有 data-skin 规则
 for (const cls of ['wx-dot', 'wx-reply-hint', 'wx-reply-to', 'notify-row', 'plus-grid',

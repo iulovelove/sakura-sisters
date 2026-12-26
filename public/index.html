@@ -102,7 +102,7 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
     </button>
     <div class="rail-spacer"></div>
     <button class="rail-btn" id="rail-contacts" title="通讯录"><span class="rail-icon">👥</span><span class="rail-label">通讯录</span></button>
-    <button class="rail-btn" id="rail-more" title="更多功能" aria-haspopup="true" aria-expanded="false"><span class="rail-icon">···</span><span class="rail-label">更多</span></button>
+    <button class="rail-btn" id="rail-more" title="发现" aria-haspopup="true" aria-expanded="false"><span class="rail-icon rail-icon-dot">🧭<span class="wx-dot hidden" id="rail-discover-dot"></span></span><span class="rail-label">发现</span></button>
     <button class="rail-btn rail-hidden" id="rail-moments" aria-hidden="true" tabindex="-1" title="朋友圈"><span class="rail-icon rail-icon-dot">❀<span class="wx-dot hidden" id="rail-moments-dot"></span></span><span class="rail-label">朋友圈</span></button>
     <button class="rail-btn rail-hidden" id="rail-search" aria-hidden="true" tabindex="-1" title="全文搜索"><span class="rail-icon">⌕</span><span class="rail-label">搜索</span></button>
     <button class="rail-btn rail-hidden" id="rail-status" aria-hidden="true" tabindex="-1" title="姐妹状态与用量"><span class="rail-icon">❀</span><span class="rail-label">状态</span></button>
@@ -215,17 +215,17 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
     <span class="tab-av-wrap"><span class="tab-more-icon">👥</span></span>
     <span class="tab-label">通讯录</span>
   </button>
-  <button class="tab-btn" id="tab-more" title="更多" aria-haspopup="true" aria-expanded="false">
-    <span class="tab-av-wrap"><span class="tab-more-icon">···</span></span>
-    <span class="tab-label">更多</span>
+  <button class="tab-btn" id="tab-more" title="发现" aria-haspopup="true" aria-expanded="false">
+    <span class="tab-av-wrap"><span class="tab-more-icon">🧭</span><span class="wx-dot hidden" id="tab-discover-dot"></span></span>
+    <span class="tab-label">发现</span>
   </button>
 </nav>
 <div id="members-sheet" class="members-sheet glass" role="menu" aria-label="成员单聊">
   <div class="more-group">成员 · 单聊</div>
   <div id="members-list"></div>
 </div>
-<div id="more-sheet" class="more-sheet glass moregrid-sheet" role="menu" aria-label="更多功能">
-  <div class="more-group">常用</div>
+<div id="more-sheet" class="more-sheet glass moregrid-sheet" role="menu" aria-label="发现">
+  <div class="more-group">发现</div>
   <button class="more-item" data-more="rail-moments"><span class="more-icon">❀</span>朋友圈<span class="wx-dot more-dot hidden" id="more-moments-dot"></span></button>
   <button class="more-item" id="more-contacts"><span class="more-icon">👥</span>通讯录</button>
   <button class="more-item" id="more-album"><span class="more-icon">🖼</span>共同相册</button>

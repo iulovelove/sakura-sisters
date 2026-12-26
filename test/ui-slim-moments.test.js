@@ -25,7 +25,7 @@ for (const id of ['rail-moments', 'rail-search', 'rail-status', 'rail-favorites'
 assert(/\.rail-hidden\{display:none!important\}/.test(css), 'rail-hidden css');
 
 // grouped more sheet: 常用 / 小筑 / 偏好， every feature reachable
-for (const g of ['常用', 'Sakura', '偏好']) {
+for (const g of ['发现', 'Sakura', '偏好']) {
   assert(html.includes(`<div class="more-group">${g}</div>`), `more group ${g}`);
 }
 for (const m of ['rail-moments', 'rail-search', 'rail-broadcast', 'rail-status',

@@ -174,6 +174,8 @@
     if (Number.isFinite(m.seq))
       out.seq = Number.isFinite(prev.seq) ? Math.max(prev.seq, m.seq) : m.seq;
     if (!out.id && m.id) out.id = m.id;
+    // 原始时间取最早：乐观气泡的晚 ts 不能把语音条排到回复后面
+    out.ts = prev.ts && m.ts ? Math.min(prev.ts, m.ts) : (prev.ts || m.ts);
     return out; // text stays the voice bubble's (empty), never transcript
   }
   function cleanMessage(m) {
@@ -421,28 +423,87 @@
   }
   // Chronological order: ts is primary when both sides have it and it
   // clearly differs (old history refetched in the overlap window must
-  // slot back into its original place, not append below the newest
-  // message); seq breaks near-ties (server order within a session);
+  // slot back into its original place, not append below the user's
+  // newest message); seq breaks near-ties (server order within a session);
   // otherwise stable — existing rendered order never churns.
+  // 因果护栏（时间优先但不能翻因果）：同轮（turnId/clientMsgId 相同）
+  // user 问题永远在 assistant 回复前；群聊同轮 stage 按
+  // plan<work<review<summary 排。ts 可能是完成重打戳/时钟偏差，
+  // 这两类顺序由因果定，绝不被 ts 翻转。
+  const STAGE_RANK = { plan: 0, work: 1, review: 2, summary: 3 };
+  const TS_SEQ_OVERRIDE_MS = 30 * 60e3; // 分钟级时钟偏差 vs 小时级重放
+  const turnKeysOf = m => [m?.turnId, m?.clientMsgId].filter(Boolean).map(String);
+  const sameTurn = (a, b) => {
+    const ka = turnKeysOf(a);
+    return ka.length > 0 && turnKeysOf(b).some(k => ka.includes(k));
+  };
+  function causalOrder(a, b) {
+    if (!sameTurn(a, b)) return 0;
+    const aUser = isUserMsg(a), bUser = isUserMsg(b);
+    if (aUser !== bUser) return aUser ? -1 : 1; // 问题在回复前
+    const ra = STAGE_RANK[a.stage], rb = STAGE_RANK[b.stage];
+    if (ra !== undefined && rb !== undefined && ra !== rb) return ra - rb;
+    return 0;
+  }
   function compareOrder(a, b) {
-    // Server seq is the session's true order; client ts (optimistic
-    // bubble stamped at send, history ts from upstream) skews and
-    // made records 串行 after background return. Seq wins when both
-    // sides have it — except group stage bubbles from different
-    // sisters, whose seqs come from different sessions and are
-    // incomparable (plan900/work12/summary901 must stay ts-ordered).
+    const causal = causalOrder(a, b);
+    if (causal) return causal;
+    // 老公 2026-12-26 生气：旧消息串到最下面。原始时间是真相，
+    // 但 ts 覆盖 seq 的阈值要分清两种量级：时钟偏差是分钟级
+    // （乐观气泡客户端时钟 vs 服务端 ts 可差几分钟，此时 seq 才是
+    // 会话真序），重放旧消息是小时级（旧 ts + 新 seq）。阈值取
+    // 30 分钟：分钟级偏差 seq 优先不乱序，小时级重放 ts 优先
+    // 回原位不沉底。一边没 ts 用 seq；都没有保持稳定原序。
+    if (a.ts && b.ts && Math.abs(a.ts - b.ts) > TS_SEQ_OVERRIDE_MS)
+      return a.ts - b.ts;
     const crossSisterStage = (a.stage || b.stage) && !sameSpeaker(a, b) &&
       isAssistant(a) && isAssistant(b);
     if (!crossSisterStage && Number.isFinite(a.seq) && Number.isFinite(b.seq) && a.seq !== b.seq)
       return a.seq - b.seq;
-    if (a.ts && b.ts && Math.abs(a.ts - b.ts) > 2000) return a.ts - b.ts;
     if (a.ts && b.ts && a.ts !== b.ts) return a.ts - b.ts;
     return 0;
   }
+  // Effective ts for ordering only (never written back): no-ts messages
+  // anchor to the previous ts (or the next one at the head) so they stay
+  // near their original slot instead of sinking; same-turn assistant
+  // bubbles clamp to >= the user question's ts and stage bubbles clamp
+  // monotonic by rank, so a flipped ts cannot drag a reply/stage across
+  // neighbouring rounds either (pairwise causalOrder alone could cycle
+  // against a third message between the two timestamps).
+  function effectiveTsList(list) {
+    const items = (list || []).map((m, i) => ({ m, i, ts: m.ts || null }));
+    let anchor = null;
+    for (const it of items) { if (it.ts) anchor = it.ts; else it.ts = anchor; }
+    anchor = null;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].m.ts) anchor = items[i].m.ts;
+      else if (!items[i].ts) items[i].ts = anchor;
+    }
+    const byTurn = new Map();
+    for (const it of items) for (const k of turnKeysOf(it.m)) {
+      if (!byTurn.has(k)) byTurn.set(k, []);
+      byTurn.get(k).push(it);
+    }
+    for (const group of byTurn.values()) {
+      const userTs = group.filter(it => isUserMsg(it.m) && it.ts)
+        .reduce((acc, it) => acc == null ? it.ts : Math.min(acc, it.ts), null);
+      if (userTs != null)
+        for (const it of group)
+          if (!isUserMsg(it.m) && it.ts && it.ts < userTs) it.ts = userTs;
+      let floor = null;
+      for (const it of [...group]
+          .filter(x => STAGE_RANK[x.m.stage] !== undefined)
+          .sort((x, y) => STAGE_RANK[x.m.stage] - STAGE_RANK[y.m.stage])) {
+        if (floor != null && it.ts && it.ts < floor) it.ts = floor;
+        if (it.ts) floor = floor == null ? it.ts : Math.max(floor, it.ts);
+      }
+    }
+    return items;
+  }
   function sortMessages(list) {
-    return (list || []).map((m, i) => [m, i])
-      .sort((x, y) => compareOrder(x[0], y[0]) || x[1] - y[1])
-      .map(x => x[0]);
+    return effectiveTsList(list).sort((x, y) =>
+      compareOrder({ ...x.m, ts: x.ts }, { ...y.m, ts: y.ts }) || x.i - y.i)
+      .map(x => x.m);
   }
   // Incremental merge: keyed messages replace in place (adopting the
   // server id/seq onto the optimistic bubble), exact-text server copies
@@ -451,7 +512,10 @@
   // adopts it keeping the short text the user actually typed.
   function mergeMessages(existing, incoming) {
     const out = (existing || []).map(m => ({ ...m, media: dedupeMedia(m.media || []) }));
-    for (const raw of incoming || []) {
+    const incomingList = incoming || [];
+    const placed = new Map(); // incomingIdx -> out entry (neighbour anchor)
+    for (let incomingIdx = 0; incomingIdx < incomingList.length; incomingIdx++) {
+      const raw = incomingList[incomingIdx];
       const m = cleanMessage(raw); if (!m) continue;
       // Transcript echo entry folds into its voice bar even though her
       // reply sits between and id/seq differ — never a second bubble.
@@ -494,7 +558,7 @@
               m.text.includes(x.text)) { idx = i; break; }
         }
       }
-      if (idx >= 0) out[idx] = mergeTwo(out[idx], m);
+      if (idx >= 0) { out[idx] = mergeTwo(out[idx], m); placed.set(incomingIdx, out[idx]); }
       else {
         const prev = out[out.length - 1];
         if (prev && sameSpeaker(prev, m) && prev.text && prev.text === m.text &&
@@ -503,9 +567,46 @@
         // (overlap window / cache gap) belongs in its original slot,
         // not appended below the user's newest message.
         let pos = out.length;
-        if (m.ts || Number.isFinite(m.seq))
-          while (pos > 0 && compareOrder(out[pos - 1], m) > 0) pos--;
+        if (m.ts || Number.isFinite(m.seq)) {
+          // Compare against anchored effective ts: a no-ts old bubble
+          // already in `out` must not block insertion at its real slot
+          // (raw compareOrder saw ts=null and stopped the scan early).
+          const eff = effectiveTsList(out);
+          while (pos > 0 &&
+              compareOrder({ ...out[pos - 1], ts: eff[pos - 1].ts }, m) > 0) pos--;
+        } else {
+          // No ts, no seq: appending sinks it below the newest message
+          // (sortMessages then anchors it to the newest ts). Anchor to
+          // its incoming neighbours instead: the history payload is in
+          // chronological order, so sit right after the nearest earlier
+          // neighbour already in `out`, else right before the nearest
+          // later one. Only a neighbour-less orphan appends.
+          const neighbourAt = j => {
+            // Just-placed neighbour first: consecutive no-ts/no-seq
+            // messages chain in payload order instead of reversing.
+            if (placed.has(j)) {
+              const at = out.indexOf(placed.get(j));
+              if (at >= 0) return at;
+            }
+            const n = cleanMessage(incomingList[j]); if (!n) return -1;
+            // Media keys excluded: a shared image must not anchor here.
+            const keys = identityKeys(n).filter(k => !k.startsWith('m:'));
+            return out.findIndex(x => sameMessage(x, n) ||
+              (keys.length && identityKeys(x).some(k => keys.includes(k))));
+          };
+          pos = -1;
+          for (let j = incomingIdx - 1; j >= 0 && pos < 0; j--) {
+            const at = neighbourAt(j);
+            if (at >= 0) pos = at + 1;
+          }
+          for (let j = incomingIdx + 1; j < incomingList.length && pos < 0; j++) {
+            const at = neighbourAt(j);
+            if (at >= 0) pos = at;
+          }
+          if (pos < 0) pos = out.length;
+        }
         out.splice(pos, 0, m);
+        placed.set(incomingIdx, m);
       }
     }
     return dedupeMessages(out).slice(-MAX_MESSAGES);
@@ -756,12 +857,57 @@
     if (!Array.isArray(list)) return [];
     return dedupeMessages(list.map(cleanMessage).filter(Boolean)).slice(-MAX_MESSAGES);
   }
+  // Incremental-render DOM reorder: move ONLY misplaced bubble nodes,
+  // with no length condition (an old bubble syncing back below newer
+  // ones returns to its slot even when counts differ). Nodes already
+  // in correct relative order (longest increasing subsequence of their
+  // current positions) stay untouched — no whole-column re-append
+  // (flash / media restart / selection loss), no extra bubbles: nodes
+  // in the box but not in `desired` (e.g. a live typing bubble) are
+  // left exactly where they are. Returns the moved nodes.
+  function reorderDomWraps(box, desiredWraps) {
+    const desired = [...new Set(desiredWraps || [])];
+    const current = [...box.querySelectorAll('.msg')];
+    const posInCurrent = new Map(current.map((w, i) => [w, i]));
+    const seq = desired.map(w => posInCurrent.get(w) ?? -1);
+    const tails = [], prevIdx = new Array(seq.length).fill(-1);
+    for (let i = 0; i < seq.length; i++) {
+      if (seq[i] < 0) continue; // not in DOM yet: never kept
+      let lo = 0, hi = tails.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (seq[tails[mid]] < seq[i]) lo = mid + 1; else hi = mid;
+      }
+      if (lo > 0) prevIdx[i] = tails[lo - 1];
+      tails[lo] = i;
+    }
+    const kept = new Set();
+    for (let i = tails[tails.length - 1]; i !== undefined && i >= 0; i = prevIdx[i])
+      kept.add(desired[i]);
+    const moved = [];
+    let anchor = null; // next desired node, already in place
+    for (let i = desired.length - 1; i >= 0; i--) {
+      const w = desired[i];
+      if (!kept.has(w)) { box.insertBefore(w, anchor); moved.push(w); }
+      anchor = w;
+    }
+    return moved;
+  }
   function signature(messages) {
     // Cheap change detection: length + last messages' text lengths/tails.
     const list = messages || [];
     // All messages, not just last 3: an older half-sentence healed to
     // full版 must change the signature or the screen never re-renders.
-    const tail = list.map(m => (m.id || m.clientMsgId || m.turnId || m.seq || '') + ':' + (m.pendingReply ? 'P' : '') + (m.text || '').length + ':' + hashStr(m.text || '') + ':' + ((m.media || []).map(x => mediaKey(x) || x.kind).join(','))).join('|');
+    // Order is part of the signature: index + who/stage/ts/seq are in
+    // every entry, so a pure reorder (same set, new order — e.g. an old
+    // bubble healed back to its slot, or two same-text bubbles swapping
+    // speakers) changes the signature and triggers the re-render.
+    const tail = list.map((m, i) => i + ':' + (m.who || m.role || '') + ':' +
+      (m.stage || '') + ':' + (m.id || '') + ':' + (m.clientMsgId || '') + ':' +
+      (m.turnId || '') + ':' + (Number.isFinite(m.seq) ? m.seq : '') + ':' +
+      (m.ts || '') + ':' + (m.pendingReply ? 'P' : '') + (m.text || '').length +
+      ':' + hashStr(m.text || '') + ':' +
+      ((m.media || []).map(x => mediaKey(x) || x.kind).join(','))).join('|');
     return list.length + '#' + hashStr(tail);
   }
 
@@ -952,6 +1098,6 @@
     };
   }
 
-  return { createCache, cleanMessages, dedupeMessages, coalesceAssistantSegments, mergeMessages, sortMessages, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, isPrefixCopy, contentFingerprint, isReplayCopy, isMediaReplayCopy, isDuplicateVoiceBar, isVoiceTranscriptEcho, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
+  return { createCache, cleanMessages, dedupeMessages, coalesceAssistantSegments, mergeMessages, sortMessages, compareOrder, TS_SEQ_OVERRIDE_MS, reorderDomWraps, pendingSupersededBy, healGroupMediaMessages, historyCursor, messagesAfter, messageKey, identityKeys, sameMessage, isTextCopy, isPrefixCopy, contentFingerprint, isReplayCopy, isMediaReplayCopy, isDuplicateVoiceBar, isVoiceTranscriptEcho, mediaKey, mediaKeys, dedupeMedia, signature, displayUnread, countNewAssistant, KEY, VERSION,
     MAX_BYTES, MAX_HISTORIES, MAX_MESSAGES };
 });

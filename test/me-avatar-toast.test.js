@@ -10,7 +10,7 @@ assert(app.includes('wrap.dataset.identity = JSON.stringify'), 'msg identity kep
 // 2. 封面默认图不取自定义头像
 assert(app.includes('momentCoverDefault(coverAuthor)'), 'cover uses default, not avatar');
 assert(!app.includes('momentPortrait(coverAuthor)'), 'cover not from portrait/avatar');
-assert(app.includes("return a.id === 'me' ? '/portraits/me.svg'"), 'me cover default fixed');
+assert(app.includes("if (a.id === 'me') return '/portraits/me.svg'"), 'me cover default fixed');
 // 3. 自己气泡带头像
 assert(app.includes('function myAvatarHtml()'), 'my avatar helper');
 assert(app.includes('wrap.innerHTML = `${myAvatarHtml()}<div class="msg-body">'), 'me bubble has avatar');
