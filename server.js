@@ -45,11 +45,11 @@ const ENC_KEY = crypto.createHash('sha256').update(SECRET).digest();
 const SISTERS = [
   { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', kind: 'muse' },
   { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', kind: 'muse' },
-  { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', kind: 'muse' },
+  { id: 'xiaolin', name: '小凛', desc: '黑长发侧麻花辫', kind: 'muse' },
   // External members (no Muse cookie): 凌霜 via server Muse,
   // 溟月 via DeepSeek API. See lib/providers.js + COLLABORATING.md.
-  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 银蓝长发黑西装', kind: 'codex' },
-  { id: 'mingyue', name: '溟月', desc: 'DeepSeek 鲸鱼娘 · 蓝渐变长发', kind: 'deepseek' },
+  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 棕长发', kind: 'codex' },
+  { id: 'mingyue', name: '溟月', desc: 'DeepSeek · 短发波波头', kind: 'deepseek' },
 ];
 const isExternal = id => providers.isExternal(id);
 // A sister can receive messages when she has a Muse cookie OR is an

@@ -6,8 +6,8 @@ const SISTERS = [
   // External members: no muse.ai cookie. The backend accountState gives
   // provider + status (ok / not-configured / not-logged-in); they stay
   // clickable and sendable, and the backend states any degradation.
-  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 银蓝长发黑西装', av: 'av-lingshuang', initial: '凌', img: '/avatars/lingshuang.jpg', provider: 'codex', external: true },
-  { id: 'mingyue', name: '溟月', desc: 'DeepSeek 鲸鱼娘 · 蓝渐变长发', av: 'av-mingyue', initial: '溟', img: '/avatars/mingyue.jpg', provider: 'deepseek', external: true },
+  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 棕长发', av: 'av-lingshuang', initial: '凌', img: '/avatars/lingshuang.jpg', provider: 'codex', external: true },
+  { id: 'mingyue', name: '溟月', desc: 'DeepSeek · 短发波波头', av: 'av-mingyue', initial: '溟', img: '/avatars/mingyue.jpg', provider: 'deepseek', external: true },
 ];
 let accounts = {};
 const PROVIDER_LABEL = { muse: 'Muse', codex: 'Codex', deepseek: 'DeepSeek' };
@@ -3799,7 +3799,7 @@ $('rail-settings').onclick = async () => {
         ? '在服务器上用 Codex CLI 设备码登录后即可聊天，这里不用导入 Cookie。'
         : '在服务器环境里配置 DeepSeek API key 后即可聊天，这里不用导入 Cookie。';
       return `<div class="account-row">${avatarHtml(s)}
-        <div class="grow"><div class="name">${s.name} <span class="meta">${s.provider === 'codex' ? 'Codex 前辈' : 'DeepSeek 鲸鱼娘'}</span></div>
+        <div class="grow"><div class="name">${s.name} <span class="meta">${s.provider === 'codex' ? 'Codex 前辈' : 'DeepSeek 妹妹'}</span></div>
         <div class="meta">状态：${statusText(a, s.id)}${a.error ? '<br>' + escapeHtml(a.error) : ''}<br>${isReady(a) ? '已连接，可以直接聊天。' : how}</div></div>
         </div>`;
     }
