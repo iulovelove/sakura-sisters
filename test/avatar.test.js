@@ -19,10 +19,12 @@ const root = path.join(__dirname, '..');
 const srv = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
 assert.ok(srv.includes('hasAvatarOverride') && srv.includes('.override.jpg'), 'override logic');
 assert.ok(/if \(hasAvatarOverride\(sis\.id\)\) continue/.test(srv), 'refresh skips override');
-const ovFile = path.join(root, 'public/avatars/xiaolin.override.jpg');
-if (fs.existsSync(ovFile)) {
-  const ov = fs.readFileSync(ovFile);
-  const st = fs.readFileSync(path.join(root, 'public/avatars/xiaolin.jpg'));
-  assert.ok(ov.length > 10000 && ov[0] === 0xff && ov[1] === 0xd8, 'override jpeg');
-  assert.ok(ov.equals(st), 'static fallback matches override');
+for (const id of ['xiaolin', 'takagi', 'moli', 'lingshuang', 'mingyue']) {
+  const ovFile = path.join(root, 'public/avatars/' + id + '.override.jpg');
+  if (fs.existsSync(ovFile)) {
+    const ov = fs.readFileSync(ovFile);
+    const st = fs.readFileSync(path.join(root, 'public/avatars/' + id + '.jpg'));
+    assert.ok(ov.length > 10000 && ov[0] === 0xff && ov[1] === 0xd8, id + ' override jpeg');
+    assert.ok(ov.equals(st), id + ' static fallback matches override');
+  }
 }

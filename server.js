@@ -43,8 +43,8 @@ if (!SECRET || SECRET.length < 16) { console.error('SISTERS_SECRET 未设置或�
 const ENC_KEY = crypto.createHash('sha256').update(SECRET).digest();
 
 const SISTERS = [
-  { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', kind: 'muse' },
-  { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', kind: 'muse' },
+  { id: 'takagi', name: 'Takagi', desc: '棕发高马尾姐姐', kind: 'muse' },
+  { id: 'moli', name: '墨璃', desc: '墨色长发', kind: 'muse' },
   { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', kind: 'muse' },
   // External members (no Muse cookie): 凌霜 via server Muse,
   // 溟月 via DeepSeek API. See lib/providers.js + COLLABORATING.md.
