@@ -22,7 +22,7 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
   <div class="splash-inner">
     <div class="splash-brand">Sakura</div>
     <div class="splash-sub">樱 璃 小 筑</div>
-    <div class="splash-sisters"><figure class="splash-sister"><img src="/avatars/takagi.jpg" alt="Takagi" decoding="async" onerror="this.remove()"><figcaption>Takagi</figcaption></figure><figure class="splash-sister"><img src="/avatars/moli.jpg" alt="墨璃" decoding="async" onerror="this.remove()"><figcaption>墨璃</figcaption></figure><figure class="splash-sister"><img src="/avatars/xiaolin.jpg" alt="小凛" decoding="async" onerror="this.remove()"><figcaption>小凛</figcaption></figure><figure class="splash-sister"><img src="/avatars/lingshuang.jpg" alt="凌霜" decoding="async" onerror="this.remove()"><figcaption>凌霜</figcaption></figure><figure class="splash-sister"><img src="/avatars/mingyue.jpg" alt="溟月" decoding="async" onerror="this.remove()"><figcaption>溟月</figcaption></figure></div>
+    <div class="splash-sisters"><figure class="splash-sister"><img src="/avatars/takagi.jpg" onerror="this.onerror=null;this.src='/portraits/takagi.svg'" alt="Takagi" decoding="async"><figcaption>Takagi</figcaption></figure><figure class="splash-sister"><img src="/avatars/moli.jpg" onerror="this.onerror=null;this.src='/portraits/moli.svg'" alt="墨璃" decoding="async"><figcaption>墨璃</figcaption></figure><figure class="splash-sister"><img src="/avatars/xiaolin.jpg" onerror="this.onerror=null;this.src='/portraits/xiaolin.svg'" alt="小凛" decoding="async"><figcaption>小凛</figcaption></figure><figure class="splash-sister"><img src="/avatars/lingshuang.jpg" alt="凌霜" decoding="async" onerror="this.remove()"><figcaption>凌霜</figcaption></figure><figure class="splash-sister"><img src="/avatars/mingyue.jpg" alt="溟月" decoding="async" onerror="this.remove()"><figcaption>溟月</figcaption></figure></div>
     <div class="splash-slogan">五姐妹都在家等你 🌸</div>
     <div class="splash-bar" aria-hidden="true"><span></span></div>
     <div class="skeleton-text" id="boot-text">正在打开Sakura…</div>
@@ -50,9 +50,9 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
     <h1>Sakura</h1>
     <div class="login-en">樱 璃 小 筑</div>
     <div class="login-chips">
-      <span class="chip"><span class="avatar av-takagi chip-av">T<img class="avatar-img" src="/avatars/takagi.jpg" alt="Takagi" width="26" height="26" decoding="async" onerror="this.remove()"></span>Takagi</span>
-      <span class="chip"><span class="avatar av-moli chip-av">璃<img class="avatar-img" src="/avatars/moli.jpg" alt="墨璃" width="26" height="26" decoding="async" onerror="this.remove()"></span>墨璃</span>
-      <span class="chip"><span class="avatar av-xiaolin chip-av">凛<img class="avatar-img" src="/avatars/xiaolin.jpg" alt="小凛" width="26" height="26" decoding="async" onerror="this.remove()"></span>小凛</span>
+      <span class="chip"><span class="avatar av-takagi chip-av">T<img class="avatar-img" src="/avatars/takagi.jpg" onerror="this.onerror=null;this.src='/portraits/takagi.svg'" alt="Takagi" width="26" height="26" decoding="async"></span>Takagi</span>
+      <span class="chip"><span class="avatar av-moli chip-av">璃<img class="avatar-img" src="/avatars/moli.jpg" onerror="this.onerror=null;this.src='/portraits/moli.svg'" alt="墨璃" width="26" height="26" decoding="async"></span>墨璃</span>
+      <span class="chip"><span class="avatar av-xiaolin chip-av">凛<img class="avatar-img" src="/avatars/xiaolin.jpg" onerror="this.onerror=null;this.src='/portraits/xiaolin.svg'" alt="小凛" width="26" height="26" decoding="async"></span>小凛</span>
       <span class="chip"><span class="avatar av-lingshuang chip-av">凌<img class="avatar-img" src="/avatars/lingshuang.jpg" alt="凌霜" width="26" height="26" decoding="async" onerror="this.remove()"></span>凌霜</span>
       <span class="chip"><span class="avatar av-mingyue chip-av">溟<img class="avatar-img" src="/avatars/mingyue.jpg" alt="溟月" width="26" height="26" decoding="async" onerror="this.remove()"></span>溟月</span>
     </div>
@@ -250,8 +250,9 @@ if(['a','b','c'].includes(_u))document.body.dataset.uiskin=_u;}catch(e){}</scrip
 </div>
 
 <div id="lightbox" class="lightbox hidden"><img id="lightbox-img" alt="">
+  <a id="lightbox-download" class="hidden" href="#" download="sakura-image.jpg" title="保存大图">⬇ 保存大图</a>
   <button id="lightbox-collect" type="button" title="收藏为表情">☆ 收藏为表情</button>
-  <button id="lightbox-close">✕</button></div>
+  <button id="lightbox-close" aria-label="关闭">✕</button></div>
 <div id="toasts" class="toasts"></div>
 <script src="/markdown.js?v=__BUILD__"></script>
 <script src="/cache.js?v=__BUILD__"></script>

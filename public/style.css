@@ -137,9 +137,10 @@ html.dark .login-card h1{background:linear-gradient(120deg,#c7d2fe,#a5b4fc 40%,#
 .av-mingyue{background:linear-gradient(145deg,#0c2d57,#155e9c 55%,#38bdf8 135%)}
 .av-group{background:linear-gradient(145deg,#f472b6,#a855f7)}
 .avatar-img{position:absolute;inset:0;width:100%;height:100%;border-radius:50%;object-fit:cover}
-.avatar-face{background-size:235% auto;background-position:center 6%;background-repeat:no-repeat}
-/* 小凛 override avatar is already a square face crop: show it as-is, no 235% zoom */
-.av-xiaolin .avatar-face,.av-lingshuang .avatar-face,.av-mingyue .avatar-face{background-size:cover;background-position:center 18%}
+/* 头像 img 取景：object-fit cover + 脸在上部（center 18%），真人头像
+   脸完整可见；不再 background 190%/235% 放大裁切（老公：墨璃看不到）。
+   小凛 override 本就是方图，cover 同样完整显示。 */
+.avatar-img{object-position:center 18%}
 .avatar{overflow:visible}
 .head-avatar .avatar{width:52px;height:52px}
 .side-head{gap:12px}
@@ -1997,6 +1998,12 @@ body[data-uiskin="a"] .tag{background:rgba(87,107,149,.12);color:#576b95}
   background:rgba(255,255,255,.16);color:#fff;font-size:15px;cursor:pointer;
   backdrop-filter:blur(10px)}
 #lightbox-collect:disabled{opacity:.6}
+#lightbox-download{position:absolute;left:50%;transform:translateX(-50%);
+  bottom:calc(76px + env(safe-area-inset-bottom,0px));padding:11px 20px;
+  border-radius:99px;border:1px solid rgba(255,255,255,.4);
+  background:rgba(255,255,255,.16);color:#fff;font-size:15px;cursor:pointer;
+  text-decoration:none;backdrop-filter:blur(10px);z-index:2}
+#lightbox-download.hidden{display:none}
 /* 窄屏 320：原型组件不溢出 */
 @media(max-width:360px){
   .grid9{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -2414,4 +2421,22 @@ body[data-uiskin] .sticker-avatar .avatar,body[data-uiskin] .sticker-avatar .ava
 body[data-uiskin] .avatar,body[data-uiskin] .avatar-img,
 body[data-uiskin] .moment-av,body[data-uiskin] .moment-av .avatar-img,
 body[data-uiskin] .wx-sk-av{border-radius:50%}
-.avatar-img{object-position:center 8%}
+.avatar-img{object-position:center 18%}
+
+/* 上传取景裁切：头像圆框 / 背景矩形框，拖动+缩放，三皮肤共用变量 */
+.crop-stage{position:relative;margin:14px auto 6px;overflow:hidden;
+  background:#fff;border:1px solid var(--border);touch-action:none;
+  cursor:grab;user-select:none;-webkit-user-select:none}
+.crop-stage:active{cursor:grabbing}
+.crop-round{width:min(300px,78vw);height:min(300px,78vw);border-radius:50%}
+.crop-wide{width:min(440px,86vw);aspect-ratio:16/9;border-radius:14px}
+.crop-stage canvas{position:absolute;inset:0;width:100%;height:100%}
+.crop-frame{position:absolute;inset:0;pointer-events:none;
+  box-shadow:inset 0 0 0 2px rgba(255,255,255,.85),inset 0 0 0 3px rgba(0,0,0,.18)}
+.crop-round .crop-frame{border-radius:50%}
+.crop-wide .crop-frame{border-radius:14px}
+.crop-zoom{display:flex;align-items:center;gap:10px;margin:10px auto 2px;
+  max-width:440px;color:var(--muted);font-size:13px}
+.crop-zoom input{flex:1;accent-color:var(--accent)}
+body[data-uiskin="b"] .crop-wide{border-radius:20px}
+body[data-uiskin="c"] .crop-stage{background:#111}

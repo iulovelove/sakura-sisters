@@ -45,11 +45,11 @@ const ENC_KEY = crypto.createHash('sha256').update(SECRET).digest();
 const SISTERS = [
   { id: 'takagi', name: 'Takagi', desc: '银白发姐姐', kind: 'muse' },
   { id: 'moli', name: '墨璃', desc: '墨色长发 · 琥珀眼', kind: 'muse' },
-  { id: 'xiaolin', name: '小凛', desc: '黑长发侧麻花辫', kind: 'muse' },
+  { id: 'xiaolin', name: '小凛', desc: '深蓝中发 · 黄蝴蝶结', kind: 'muse' },
   // External members (no Muse cookie): 凌霜 via server Muse,
   // 溟月 via DeepSeek API. See lib/providers.js + COLLABORATING.md.
-  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 棕长发', kind: 'codex' },
-  { id: 'mingyue', name: '溟月', desc: 'DeepSeek · 短发波波头', kind: 'deepseek' },
+  { id: 'lingshuang', name: '凌霜', desc: 'Codex 前辈 · 银蓝长发黑西装', kind: 'codex' },
+  { id: 'mingyue', name: '溟月', desc: 'DeepSeek 鲸鱼娘 · 蓝渐变长发', kind: 'deepseek' },
 ];
 const isExternal = id => providers.isExternal(id);
 // A sister can receive messages when she has a Muse cookie OR is an
@@ -1283,9 +1283,9 @@ const AVATAR_TTL = 24 * 3600e3;
 function avatarFile(id) { return path.join(AVATAR_DIR, id + '.img'); }
 // Manual design override: public/avatars/<id>.override.jpg wins over the
 // dynamic muse.ai profile cache and is never refreshed over (小凛 new
-// design, 2026-12-26). Delete the override file to return to dynamic.
-// NOTE: the override jpeg binary lives on the server/local only (the
-// GitHub connector is text-only); it is intentionally not in the repo.
+// design, 2026-12-26, Takagi). Delete the override file to return to
+// dynamic. NOTE: the override jpeg binary lives on the server/local only
+// (the GitHub connector is text-only); it is intentionally not in the repo.
 function avatarOverrideFile(id) {
   return path.join(__dirname, 'public', 'avatars', id + '.override.jpg');
 }

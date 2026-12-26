@@ -9,6 +9,7 @@ assert.strictEqual(out['Takagi'], 'https://cdn.example/b.jpg');
 assert.deepStrictEqual(parseMuseProfiles('<html>no profiles</html>'), {});
 console.log('avatar test OK');
 
+
 // 小凛 design override: server prefers public/avatars/<id>.override.jpg
 // and refresh skips overridden sisters. The override jpeg binary lives
 // on the server/local only (not in the repo), so the binary checks run

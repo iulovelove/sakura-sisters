@@ -864,30 +864,74 @@ async function refreshCustomAvatars() {
   let changed = false;
   for (const [id, v] of got)
     if ((v || '') !== (customAvatars[id] || '')) { noteCustomAvatar(id, v); changed = true; }
-  if (changed) { renderRail(); renderSide(); }
+  if (changed) { renderRail(); renderSide(); refreshMsgAvatars(); }
 }
 function sister(id) { return SISTERS.find(s => s.id === id); }
+// 头像回退链（老公 15:15：墨璃头像看不到）：单层 background-image 一旦
+// 自定义版本失效/接口 404 就整张空白且无从补救。改 <img> + onerror 逐级
+// 回退：自定义头像 → 账号真头像接口 → 静态图 → 首字渐变底，任一层挂了
+// 自动下一层，全站（聊天/成员/通讯录/资料/朋友圈/群聊）共用这一条链。
+function avatarChainFor(id) {
+  const chain = [customAvatarSrc(id)];
+  if (id === 'me') {
+    chain.push('/api/moments/profiles/me/avatar', '/portraits/me.svg');
+  } else {
+    const sis = sister(id);
+    const v = accounts[id]?.avatarVersion;
+    chain.push(`/api/accounts/${id}/avatar${v ? '?v=' + v : ''}`);
+    if (sis?.img) chain.push(sis.img);
+    if (['takagi', 'moli', 'xiaolin'].includes(id))
+      chain.push('/portraits/' + id + '.svg');
+  }
+  return [...new Set(chain.filter(Boolean))];
+}
+function avatarImgHtml(id, name) {
+  const chain = avatarChainFor(id);
+  const rest = chain.slice(1).join('|');
+  return `<img class="avatar-img" src="${escapeHtml(chain[0])}" alt="${escapeHtml(name)}" loading="lazy" decoding="async" data-avatar-fallbacks="${escapeHtml(rest)}" onerror="avatarImgError(this)">`;
+}
+// inline onerror 入口：逐级换下一层，全挂才移除露首字（绝不空白一片）
+window.avatarImgError = function (img) {
+  const rest = (img.dataset.avatarFallbacks || '').split('|').filter(Boolean);
+  if (!rest.length) { if (img.id === 'lightbox-img') { img.onerror = null; img.removeAttribute('src'); } else img.remove(); return; }
+  img.dataset.avatarFallbacks = rest.slice(1).join('|');
+  img.src = rest[0];
+  const dl = document.getElementById('lightbox-download');
+  if (dl && img.id === 'lightbox-img') dl.href = rest[0];
+};
+// 微信式点头像放大：资料页/朋友圈封面头像单击全屏看大图（黑底，
+// 点任意处或 × 关闭，可保存大图）；聊天头像仍是单击进资料、双击拍一拍。
+function openAvatarZoom(id) {
+  const a = id === 'me' ? { name: '老公' } : (sister(id) || { name: id });
+  const chain = avatarChainFor(id);
+  openLightbox(chain[0], { fallbacks: chain.slice(1),
+    downloadName: a.name + '的头像.jpg', alt: a.name + '的头像' });
+}
 function avatarHtml(s, extra = '') {
-  // Current Muse avatar via authenticated endpoint; static image as fallback.
-  const v = accounts[s.id]?.avatarVersion;
-  const src = customAvatarSrc(s.id) ||
-    `/api/accounts/${s.id}/avatar${v ? '?v=' + v : ''}`;
-  // Full-body avatar: zoom background to face/upper body in the circle.
-  // The static /avatars/<id>.jpg rides underneath as a fallback layer
-  // (external members may have no live avatar endpoint yet); if both
-  // fail, the initial letter on the av-* gradient still shows.
-  const bg = s.img ? `url('${src}'),url('${s.img}')` : `url('${src}')`;
   const pendant = pendantOf(s.id);
-  return `<span class="avatar ${s.av}">${s.initial}<span class="avatar-img avatar-face" role="img" aria-label="${s.name}" style="background-image:${bg}"></span>${pendant ? `<span class="avatar-pendant" aria-hidden="true">${escapeHtml(pendant)}</span>` : ''}${extra}</span>`;
+  return `<span class="avatar ${s.av}">${s.initial}${avatarImgHtml(s.id, s.name)}${pendant ? `<span class="avatar-pendant" aria-hidden="true">${escapeHtml(pendant)}</span>` : ''}${extra}</span>`;
+}
+// 头像版本变化后，聊天里已渲染的气泡头像同步换新图（不用刷新页面）。
+// 按 wrap 的 data-who 找对应成员重建头像节点，并恢复单击/双击绑定。
+function refreshMsgAvatars() {
+  document.querySelectorAll('.msg[data-who] > .avatar').forEach(av => {
+    const who = av.parentElement?.dataset.who;
+    const html = who === 'me' ? myAvatarHtml()
+      : sister(who) ? avatarHtml(sister(who)) : '';
+    if (!html) return;
+    const t = document.createElement('template'); t.innerHTML = html;
+    const fresh = t.content.firstElementChild;
+    av.replaceWith(fresh);
+    if (who === 'me') { fresh.title = '我的资料'; fresh.onclick = () => openProfile('me'); }
+    else bindAvatarTap(fresh, who, sister(who).name);
+  });
 }
 function myAvatarHtml() {
-  // 老公自己的头像：自定义优先，默认 me.svg；聊天右侧气泡旁显示
-  const src = customAvatarSrc('me') || '/portraits/me.svg';
   const pendant = pendantOf('me');
-  return `<span class="avatar av-group my-avatar">公<img class="avatar-img" src="${src}" alt="老公" onerror="this.remove()">${pendant ? `<span class="avatar-pendant" aria-hidden="true">${escapeHtml(pendant)}</span>` : ''}</span>`;
+  return `<span class="avatar av-group my-avatar">公${avatarImgHtml('me', '老公')}${pendant ? `<span class="avatar-pendant" aria-hidden="true">${escapeHtml(pendant)}</span>` : ''}</span>`;
 }
 function groupAvatarHtml(extra = '') {
-  return `<span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" loading="lazy" onerror="this.remove()">${extra}</span>`;
+  return `<span class="avatar av-group">群<img class="avatar-img" src="/avatars/group.jpg" alt="Sakura群聊" loading="lazy" data-avatar-fallbacks="/portraits/me.svg" onerror="avatarImgError(this)">${extra}</span>`;
 }
 
 
@@ -2976,8 +3020,122 @@ async function prepareImageBlob(file, maxSide = 1600) {
   if (okType && file.size <= (10 << 20)) return file;
   throw new Error('这张图片读不出来（可能是 HEIC 在这个浏览器解不开），换一张 JPG/PNG 再试');
 }
+// 上传取景裁切（老公要求自己取景）：头像圆形预览框、背景矩形框，
+// 拖动挪位置、双指捏合或滑杆缩放，确认后按取景裁切成 JPEG 再上传。
+// 返回 Blob；用户取消返回 null；解码失败抛错走原友好提示。
+async function decodeForCrop(file) {
+  try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch { /* 老浏览器不支持 options，走下面 */ }
+  try { return await createImageBitmap(file); } catch { /* 走 img */ }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = url; });
+    return img;
+  } finally { setTimeout(() => URL.revokeObjectURL(url), 4000); }
+}
+function openCropper(file, kind, who) {
+  const isAvatar = kind === 'avatar';
+  const label = isAvatar ? '头像' : '背景';
+  return (async () => {
+    const bmp = await decodeForCrop(file);
+    const iw = bmp.width, ih = bmp.height;
+    if (!iw || !ih) throw new Error('这张图片读不出来，换一张 JPG/PNG 再试');
+    return await new Promise(resolve => {
+      openModal(`<h2>取景 · ${escapeHtml(who)}的${label}</h2>
+        <p class="meta">拖动图片挪位置，双指捏合或拉滑杆缩放，框里看到的就是保存的样子。</p>
+        <div class="crop-stage ${isAvatar ? 'crop-round' : 'crop-wide'}" id="crop-stage">
+          <canvas id="crop-canvas"></canvas>
+          <div class="crop-frame" aria-hidden="true"></div>
+        </div>
+        <div class="crop-zoom"><span>小</span>
+          <input type="range" id="crop-zoom" min="100" max="400" value="100" aria-label="缩放">
+          <span>大</span></div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="crop-cancel">取消</button>
+          <button class="btn btn-primary" id="crop-ok">就这样保存</button></div>`);
+      const stage = $('crop-stage'), canvas = $('crop-canvas'), slider = $('crop-zoom');
+      const W = stage.clientWidth, H = stage.clientHeight;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = W * dpr; canvas.height = H * dpr;
+      const ctx = canvas.getContext('2d');
+      const base = Math.max(W / iw, H / ih);
+      let zoom = 1, x = 0, y = 0;
+      const clamp = () => {
+        const dw = iw * base * zoom, dh = ih * base * zoom;
+        x = Math.min(0, Math.max(W - dw, x));
+        y = Math.min(0, Math.max(H - dh, y));
+      };
+      // 初始取景：横向居中；头像纵向偏上（脸在上部），背景居中
+      x = (W - iw * base) / 2;
+      y = -(ih * base - H) * (isAvatar ? 0.16 : 0.5);
+      clamp();
+      const draw = () => {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+        ctx.drawImage(bmp, x, y, iw * base * zoom, ih * base * zoom);
+      };
+      draw();
+      const setZoom = (z, cx = W / 2, cy = H / 2) => {
+        z = Math.min(4, Math.max(1, z));
+        const k = z / zoom;
+        x = cx - (cx - x) * k; y = cy - (cy - y) * k;
+        zoom = z; clamp(); draw();
+        slider.value = String(Math.round(zoom * 100));
+      };
+      slider.oninput = () => setZoom(Number(slider.value) / 100);
+      const pointers = new Map();
+      let pinchDist = 0;
+      stage.addEventListener('pointerdown', e => {
+        stage.setPointerCapture(e.pointerId);
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        }
+      });
+      stage.addEventListener('pointermove', e => {
+        const prev = pointers.get(e.pointerId);
+        if (!prev) return;
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          if (pinchDist > 0) setZoom(zoom * d / pinchDist);
+          pinchDist = d;
+        } else {
+          x += e.clientX - prev.x; y += e.clientY - prev.y;
+          clamp(); draw();
+        }
+      });
+      const endPointer = e => { pointers.delete(e.pointerId); pinchDist = 0; };
+      stage.addEventListener('pointerup', endPointer);
+      stage.addEventListener('pointercancel', endPointer);
+      stage.addEventListener('wheel', e => {
+        e.preventDefault();
+        setZoom(zoom * (e.deltaY < 0 ? 1.08 : 0.93));
+      }, { passive: false });
+      $('crop-cancel').onclick = () => { closeModal(); bmp.close?.(); resolve(null); };
+      $('crop-ok').onclick = async () => {
+        const outW = isAvatar ? 800 : 1600, outH = isAvatar ? 800 : 900;
+        const out = document.createElement('canvas');
+        out.width = outW; out.height = outH;
+        const octx = out.getContext('2d');
+        octx.fillStyle = '#fff'; octx.fillRect(0, 0, outW, outH);
+        const scale = base * zoom;
+        octx.drawImage(bmp, -x / scale, -y / scale, W / scale, H / scale,
+          0, 0, outW, outH);
+        const blob = await new Promise(r => out.toBlob(r, 'image/jpeg', 0.9));
+        closeModal(); bmp.close?.();
+        resolve(blob);
+      };
+    });
+  })();
+}
 async function uploadProfileImage(id, kind, file) {
-  const blob = await prepareImageBlob(file, kind === 'avatar' ? 800 : 1920);
+  // file 已是取景裁切后的 Blob 时直接用；原始 File 才走压缩
+  const blob = file instanceof Blob && file.type === 'image/jpeg' && !file.name
+    ? file : await prepareImageBlob(file, kind === 'avatar' ? 800 : 1920);
   const endpoint = '/api/moments/profiles/' + id + '/' + kind;
   const r = await api(endpoint, { method: 'PUT', body: blob, retries: 3,
     timeoutMs: 60000, headers: { 'content-type': blob.type || 'image/jpeg' } });
@@ -2999,9 +3157,13 @@ function pickProfileImage(id, kind, after) {
   picker.onchange = async () => {
     const file = picker.files[0]; picker.remove();
     if (!file) return;
+    let cropped;
+    try { cropped = await openCropper(file, kind, who); }
+    catch (e) { toast(label + '没换成：' + friendlyError(e)); return; }
+    if (!cropped) return; // 老公取消取景，不上传
     const attempt = async () => {
       toast('正在换' + who + '的' + label + '…');
-      const r = await uploadProfileImage(id, kind, file);
+      const r = await uploadProfileImage(id, kind, cropped);
       if (kind === 'avatar') {
         noteCustomAvatar(id, r.version);
         if (id === 'me') {
@@ -3015,7 +3177,7 @@ function pickProfileImage(id, kind, after) {
             av.replaceWith(fresh);
           });
         }
-        renderRail(); renderSide();
+        renderRail(); renderSide(); refreshMsgAvatars();
       }
       toast('✅ ' + who + '的' + label + '换好啦，已经保存');
       if (after) after(r);
@@ -3084,7 +3246,8 @@ function momentCoverDefault(a) {
   return '/api/accounts/' + a.id + '/avatar' + (version ? '?v=' + version : '');
 }
 function momentAvatar(a, cls = '') {
-  return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}<img class="avatar-img" src="${momentPortrait(a)}" alt="${escapeHtml(a.name)}" onerror="this.remove()"></span>`;
+  // 与聊天头像同一条回退链：自定义→账号真头像→静态图→首字，不单层空白
+  return `<span class="avatar moment-av ${a.av || 'av-group'} ${cls}">${escapeHtml(a.initial || a.name[0])}${avatarImgHtml(a.id, a.name)}</span>`;
 }
 const momentCommentAuthor = 'me'; // viewer
 // 代发身份：在谁的主页就默认以谁发（凌霜主页帮她发=凌霜），可在发表区改选。
@@ -3415,11 +3578,9 @@ function updateMomentCover() {
   cover.querySelector('.wx-cover-name').textContent = coverAuthor.name;
   const avBtn = cover.querySelector('#moment-cover-av');
   avBtn.innerHTML = momentAvatar(coverAuthor, 'wx-cover-av');
-  avBtn.onclick = () => {
-    if (coverAuthor.id === 'me')
-      pickMyAvatar(() => { updateMomentCover(); paintMoments(); });
-    else openProfile(coverAuthor.id);
-  };
+  avBtn.title = '点头像放大看';
+  avBtn.setAttribute('aria-label', '放大看' + coverAuthor.name + '的头像');
+  avBtn.onclick = () => openAvatarZoom(coverAuthor.id);
 }
 function refreshMoments() {
   updateMomentCover();
@@ -3482,8 +3643,8 @@ async function openMoments(personId = '') {
       <span class="wx-cover-user">
         <span class="wx-cover-name">${escapeHtml(coverAuthor.name)}</span>
         <button class="wx-cover-av-btn" id="moment-cover-av"
-          title="${coverAuthor.id === 'me' ? '点头像换头像' : '看资料'}"
-          aria-label="${coverAuthor.id === 'me' ? '换我的头像' : '看资料'}">${momentAvatar(coverAuthor, 'wx-cover-av')}</button>
+          title="点头像放大看"
+          aria-label="放大看${escapeHtml(coverAuthor.name)}的头像">${momentAvatar(coverAuthor, 'wx-cover-av')}</button>
       </span>
     </div>
     <button class="wx-sign" aria-label="编辑签名">${escapeHtml(momentProfileCache[coverAuthor.id]?.signature || profiles[coverAuthor.id][1])}</button>
@@ -4057,8 +4218,21 @@ function toast(msg) {
     setTimeout(() => { if (d.parentElement === box) d.remove(); }, 300);
   }, 2600);
 }
-function openLightbox(src) { $('lightbox-img').src = src; $('lightbox').classList.remove('hidden'); noteOverlayOpened(); }
-$('lightbox').onclick = e => { if (e.target.id !== 'lightbox-collect') closeAllOverlays(); };
+function openLightbox(src, opts = {}) {
+  const img = $('lightbox-img');
+  img.alt = opts.alt || '';
+  img.dataset.avatarFallbacks = (opts.fallbacks || []).join('|');
+  img.onerror = () => avatarImgError(img);
+  img.src = src;
+  const dl = $('lightbox-download');
+  if (dl) { dl.href = src; dl.download = opts.downloadName || 'sakura-image.jpg';
+    dl.classList.toggle('hidden', !opts.downloadName); }
+  $('lightbox').classList.remove('hidden'); noteOverlayOpened();
+}
+$('lightbox').onclick = e => {
+  if (e.target.closest('#lightbox-collect,#lightbox-download')) return;
+  closeAllOverlays();
+};
 // 聊天/朋友圈图片一键收藏为表情（微信式）：同源图取回存进自定义表情。
 $('lightbox-collect').onclick = async e => {
   e.stopPropagation();
@@ -4866,8 +5040,8 @@ async function openProfile(id) {
     <div class="profile-topbar"><button class="profile-back" id="profile-back" aria-label="返回">‹</button></div>
     <div class="profile-head">
       <button class="profile-av-btn" id="profile-av-btn"
-        title="${id === 'me' ? '点头像换头像' : '双击拍一拍'}"
-        aria-label="${id === 'me' ? '换我的头像' : a.name + '的头像，双击拍一拍'}">${id === 'me' ? momentAvatar(a, 'wx profile-av') : avatarHtml(sister(id))}</button>
+        title="${id === 'me' ? '点头像放大看（换头像在下面）' : '点头像放大看，双击拍一拍'}"
+        aria-label="${a.name}的头像，单击放大${id === 'me' ? '' : '，双击拍一拍'}">${id === 'me' ? momentAvatar(a, 'wx profile-av') : avatarHtml(sister(id))}</button>
       <div class="grow"><h2>${escapeHtml(a.name)}${pendantOf(id) ? ' ' + escapeHtml(pendantOf(id)) : ''}</h2>
       <div class="meta">${st ? '状态：' + st.label : 'Sakura 的主人'}${p.status ? ' · ' + escapeHtml(p.status) : ''}</div>
       <div class="meta" id="profile-sign">${escapeHtml(p.signature || profileSignatureDefault(id))}</div>
@@ -4888,8 +5062,16 @@ async function openProfile(id) {
     </div>`);
   $('profile-back').onclick = () => closeModal();
   const avBtn = $('profile-av-btn');
-  if (id === 'me') avBtn.onclick = () => pickMyAvatar(() => openProfile('me'));
-  else avBtn.ondblclick = e => { e.preventDefault(); closeModal(); selectView(id).then(() => pokeSister(id)); };
+  // 微信式：单击头像全屏放大（老公自己也一样，换头像走下面「换头像」行）；
+  // 姐妹双击仍拍一拍——单击延时等双击判定，与聊天头像同一手势。
+  if (id === 'me') avBtn.onclick = () => openAvatarZoom('me');
+  else {
+    let avTimer = 0;
+    avBtn.onclick = () => { clearTimeout(avTimer);
+      avTimer = setTimeout(() => openAvatarZoom(id), 280); };
+    avBtn.ondblclick = e => { e.preventDefault(); clearTimeout(avTimer);
+      closeModal(); selectView(id).then(() => pokeSister(id)); };
+  }
   if ($('profile-msg')) $('profile-msg').onclick = () => { closeModal(); selectView(id); };
   if ($('profile-poke-edit')) $('profile-poke-edit').onclick = async () => {
     const value = await askHouse('拍一拍文案：老公拍了拍' + a.name + '…（留空恢复默认）', pokeSuffix);
