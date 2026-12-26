@@ -46,6 +46,12 @@ for f in server.js package.json Dockerfile; do cp -a "$WS/$f" .; done
 if [ -d "$BACKUP/public/avatars" ]; then
   cp -a "$BACKUP/public/avatars/." public/avatars/
 fi
+# 表情包真图 gitignored 不在仓库，部署必须保留生产真图，
+# 否则 dev 工作区占位图（42B）覆盖后全是灰块（2026-12-26 事故）
+if [ -d "$BACKUP/public/stickers" ]; then
+  mkdir -p public/stickers
+  cp -a "$BACKUP/public/stickers/." public/stickers/
+fi
 chmod -R a+rX public lib scripts
 if [ -f /.dockerenv ]; then
   # Compose 根据工作目录展开 ./data，必须与宿主机绝对路径一致。

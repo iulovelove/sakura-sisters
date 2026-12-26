@@ -185,7 +185,8 @@
   function packUrl(packId) {
     const m = /^([a-z]+)-([1-8])$/.exec(String(packId || ''));
     if (!m || !PACK_SISTERS.includes(m[1])) return '';
-    return '/stickers/' + m[1] + '/' + m[2] + '.webp';
+    // ?v=2: 2026-12-26 生产曾被 42B 占位图覆盖并长缓存，换 URL 绕开灰块缓存
+    return '/stickers/' + m[1] + '/' + m[2] + '.webp?v=2';
   }
   function stickerText({ emoji, label, imageId, avatarId, packId } = {}) {
     const name = String(label || '').trim().slice(0, 30);

@@ -41,7 +41,7 @@ assert.strictEqual(sakura.PACK_LABELS.length, 8);
 assert.strictEqual(sakura.PACK_SISTERS.length, 5);
 for (const sis of sakura.PACK_SISTERS) for (let i = 1; i <= 8; i++) {
   const pid = sis + '-' + i;
-  assert.strictEqual(sakura.packUrl(pid), '/stickers/' + sis + '/' + i + '.webp');
+  assert.strictEqual(sakura.packUrl(pid), '/stickers/' + sis + '/' + i + '.webp?v=2');
   const c = sakura.parseCard(sakura.stickerText(
     { packId: pid, label: sakura.PACK_LABELS[i - 1] }));
   assert.strictEqual(c.packId, pid);
