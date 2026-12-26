@@ -29,6 +29,7 @@ const { createAutoMoments } = require('./lib/automoments');
 const searchLib = require('./lib/search');
 const providers = require('./lib/providers');
 const asrLib = require('./lib/asr');
+const rangeLib = require('./lib/range');
 let docPreview = null;
 try { docPreview = require('./lib/docpreview'); } catch {}
 
@@ -1067,6 +1068,7 @@ const SENT_MEDIA_TTL_MS = 30 * 24 * 3600e3; // sent image/video/audio stays disp
 const UPLOAD_HEADROOM_BYTES = Math.min(MAX_UPLOAD_BYTES,
   Math.ceil(MAX_UPLOAD_TOTAL_BYTES / 4));
 const UPLOADS_FILE = path.join(DATA_DIR, 'uploads.json');
+const mediaBytesCache = new Map(); // Range seeks: avoid re-fetching whole media per probe
 const uploads = new Map(); // id -> {name,mime,size,file,createdAt}
 // Metadata persisted (0600) so a deploy restart no longer orphans a
 // pending attachment the user already uploaded ('附件已过期' on send).
@@ -1663,14 +1665,13 @@ const server = http.createServer(async (req, res) => {
           return json(res, 404, { error: '附件已过期', code: 'ATTACHMENT_EXPIRED' });
         const mime = mediaLib.normalizeMime(u.mime) || 'application/octet-stream';
         const inline = /^(image|video|audio)\//.test(mime);
-        res.writeHead(200, { 'content-type': mime,
-          'content-length': fs.statSync(u.file).size,
-          'content-disposition': (inline ? 'inline' : 'attachment') +
-            `; filename*=UTF-8''${encodeURIComponent(u.name || 'file')}`,
-          'x-content-type-options': 'nosniff',
-          'content-security-policy': "sandbox; default-src 'none'",
-          'cache-control': 'private, max-age=86400' });
-        return fs.createReadStream(u.file).pipe(res);
+        return rangeLib.sendFile(req, res, fs, u.file, fs.statSync(u.file).size,
+          { 'content-type': mime,
+            'content-disposition': (inline ? 'inline' : 'attachment') +
+              `; filename*=UTF-8''${encodeURIComponent(u.name || 'file')}`,
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "sandbox; default-src 'none'",
+            'cache-control': 'private, max-age=86400' });
       }
       const upDel = /^\/api\/uploads\/([0-9a-f-]{36})$/.exec(p);
       if (upDel && req.method === 'GET') { // pre-send liveness check
@@ -1868,11 +1869,14 @@ const server = http.createServer(async (req, res) => {
           const fetchPrimary = () => daemonPath
             ? withConn(id, c => muse.fetchDaemonFile(c, daemonPath, maxBytes), { retry: true })
             : muse.fetchHttpMedia(getCookie(id), httpUrl, maxBytes);
-          let got = null, primaryError = null;
+          const cacheKey = id + '|' + (daemonPath || httpUrl || '');
+          let got = mediaBytesCache.get(cacheKey) || null;
+          if (got && Date.now() - got.at > 10 * 60 * 1000) { mediaBytesCache.delete(cacheKey); got = null; }
+          let primaryError = null;
           if (!daemonPath && !httpUrl) return json(res, 400, { error: '缺少 path 或 url' });
           const mediaDeadline = Date.now() + 60000; // total, incl. fallback
           const mediaTimeout = () => Object.assign(new Error('媒体拉取超时'), { status: 504 });
-          try {
+          if (!got?.bytes?.length) try {
             got = await withDeadline(fetchPrimary(),
               Math.max(1, mediaDeadline - Date.now()), mediaTimeout);
           } catch (e) { primaryError = e; }
@@ -1905,14 +1909,22 @@ const server = http.createServer(async (req, res) => {
           }
           const isSvg = mime === 'image/svg+xml' || /\.svg$/i.test(wantName);
           const inline = INLINE_MIMES.has(mime) && !isSvg;
-          res.writeHead(200, { 'content-type': isSvg ? 'image/svg+xml' : mime,
-            'content-length': got.bytes.length,
+          if (!preview && got.bytes.length <= 200 * 1024 * 1024) {
+            mediaBytesCache.set(cacheKey, { bytes: got.bytes, mime: got.mime, at: Date.now() });
+            let total = 0;
+            for (const v of mediaBytesCache.values()) total += v.bytes.length;
+            for (const [k, v] of mediaBytesCache) {
+              if (total <= 256 * 1024 * 1024) break;
+              total -= v.bytes.length; mediaBytesCache.delete(k);
+            }
+          }
+          return rangeLib.sendBytes(req, res, got.bytes,
+            { 'content-type': isSvg ? 'image/svg+xml' : mime,
             'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff',
             // Every media response is sandboxed: SVG (or a mislabelled
             // payload) must never run script in the site origin.
             'content-security-policy': "sandbox; default-src 'none'",
             'content-disposition': `${inline && !url.searchParams.get('download') ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(wantName)}` });
-          return res.end(got.bytes);
         }
         if (action === 'approvals' && req.method === 'GET') {
           if (!getCookie(id)) return json(res, 200, { approvals: [] });
@@ -2672,13 +2684,12 @@ const server = http.createServer(async (req, res) => {
         const meta = moments.mediaMeta(momentMediaM[1]);
         const file = path.join(moments.mediaDir, momentMediaM[1]);
         if (!meta || !fs.existsSync(file)) return json(res, 404, { error: '图片不存在' });
-        const bytes = fs.readFileSync(file);
-        res.writeHead(200, { 'content-type': meta.mime || 'application/octet-stream',
-          'content-length': bytes.length, 'cache-control': 'private, max-age=31536000, immutable',
-          'x-content-type-options': 'nosniff',
-          'content-security-policy': "sandbox; default-src 'none'",
-          'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(meta.name || 'file')}` });
-        return res.end(bytes);
+        return rangeLib.sendFile(req, res, fs, file, fs.statSync(file).size,
+          { 'content-type': meta.mime || 'application/octet-stream',
+            'cache-control': 'private, max-age=31536000, immutable',
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "sandbox; default-src 'none'",
+            'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(meta.name || 'file')}` });
       }
       const momentLikeM = /^\/api\/moments\/([0-9a-f-]{36})\/like$/.exec(p);
       if (momentLikeM && req.method === 'POST') {

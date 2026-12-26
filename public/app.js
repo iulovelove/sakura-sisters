@@ -4351,8 +4351,15 @@ function renderMedia(m, sisterId) {
         wrap.replaceWith(fresh); };
     };
   } else if (kind === 'video') {
-    wrap.innerHTML = `<video class="media-video" controls preload="metadata" playsinline></video>`;
+    wrap.innerHTML = `<video class="media-video" controls preload="metadata" playsinline webkit-playsinline></video>`;
     const vid = wrap.querySelector('video'); vid.src = url; vid.onloadedmetadata = () => scheduleFollow();
+    vid.onerror = () => {
+      if (wrap.querySelector('.media-video-fallback')) return;
+      const dl = document.createElement('a');
+      dl.className = 'media-video-fallback'; dl.href = url; dl.download = m.name || 'video';
+      dl.textContent = '📥 手机播不了这个视频，点这里下载看';
+      wrap.appendChild(dl); scheduleFollow();
+    };
   } else if (kind === 'audio') {
     wrap.innerHTML = `<div class="voice-player">
       <button class="voice-play" title="播放语音">▶</button>
