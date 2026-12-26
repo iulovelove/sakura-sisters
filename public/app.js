@@ -1762,7 +1762,7 @@ function addMsg(who, text, opts = {}) {
       const b = existing.querySelector('.bubble');
       if ((existing.dataset.pendingReply && !opts.pendingReply && (text || opts.media?.length)) ||
           (text && b.dataset.raw !== text && text.length >= (b.dataset.raw || '').length)) {
-        setBubble(b, text); b.classList.remove('hidden', 'thinking', 'typing');
+        b.classList.remove('thinking', 'typing'); setBubble(b, text);
       }
       appendOptionCard(b, opts.options);
       if (!opts.pendingReply && (text || (opts.media || []).length)) {
@@ -3276,7 +3276,8 @@ function bindMomentCards() {
   });
 }
 const momentProfileCache = (() => { try {
-  return JSON.parse(safeStore.get('sakura-moment-profiles') || '{}');
+  const v = JSON.parse(safeStore.get('sakura-moment-profiles') || '{}');
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 } catch { return {}; } })();
 function momentCoverSrc(a) {
   const c = momentProfileCache[a.id];
@@ -3300,12 +3301,12 @@ function updateMomentCover() {
   const current = () => cover.isConnected && cover.dataset.url === url;
   cover.dataset.url = url;
   let paintedVersion = -1;
-  function paint(profile) {
+  function paint(profile, authoritative = true) {
     if (!current()) return;
     // 旧 profile 响应晚到时不盖掉刚换好的新封面
     const v = typeof profile.version === 'number' ? profile.version : 0;
-    if (v < paintedVersion) return;
-    paintedVersion = v;
+    if (authoritative && v < paintedVersion) return;
+    if (authoritative) paintedVersion = v;
     if ('version' in profile || 'signature' in profile) {
       momentProfileCache[coverAuthor.id] = { ...momentProfileCache[coverAuthor.id], ...profile };
       safeStore.set('sakura-moment-profiles', JSON.stringify(momentProfileCache));
@@ -3315,10 +3316,12 @@ function updateMomentCover() {
       : momentCoverDefault(coverAuthor);
     image.onerror = () => { if (!image.src.endsWith(momentCoverDefault(coverAuthor)))
       image.src = momentCoverDefault(coverAuthor); };
+    image.dataset.wantSrc = nextSrc;
     if (image.getAttribute('src') !== nextSrc) {
       const pre = new Image();
-      pre.onload = () => { if (current()) image.src = nextSrc; };
-      pre.onerror = () => { if (current()) image.src = momentCoverDefault(coverAuthor); };
+      pre.onload = () => { if (current() && image.dataset.wantSrc === nextSrc) image.src = nextSrc; };
+      pre.onerror = () => { if (current() && image.dataset.wantSrc === nextSrc)
+        image.src = momentCoverDefault(coverAuthor); };
       pre.src = nextSrc;
     }
     image.classList.toggle('custom', !!profile.version);
@@ -3334,7 +3337,7 @@ function updateMomentCover() {
       toast('✅ 签名保存好啦');
     } catch (e) { toast('签名没保存成：' + friendlyError(e) + '，再试一次'); }
   }
-  paint(momentProfileCache[coverAuthor.id] || {});
+  paint(momentProfileCache[coverAuthor.id] || {}, false);
   const pending = api(url).then(paint).catch(e => toast(friendlyError(e)));
   sign.onclick = async () => {
     await pending;
@@ -3467,7 +3470,8 @@ async function openMoments(personId = '') {
         SISTERS.map(x => '@' + x.name).join(' ') + ' 来看看';
     const files = [...$('moment-files').files].slice(0, 9);
     if (!text && !files.length) { toast('先写点内容或选图片'); return; }
-    e.currentTarget.disabled = true; $('moment-cancel').disabled = true;
+    const composeEl = $('moments-compose');
+    composeEl?.querySelectorAll('button,input,textarea').forEach(el => { el.disabled = true; });
     const idempotencyKey = crypto.randomUUID();
     try {
       const uploadIds = [];
@@ -3493,9 +3497,10 @@ async function openMoments(personId = '') {
       const { post } = await api('/api/moments', { method: 'POST', retries: 3,
         body: JSON.stringify({ author, text, uploadIds, idempotencyKey }) });
       // 回执可见：切到作者主页、帖子置顶高亮，再报身份。
-      $('moment-text').value = ''; $('moment-files').value = '';
-      $('moment-file-names').textContent = '';
-      $('moments-compose').classList.add('hidden');
+      if ($('moment-text')) $('moment-text').value = '';
+      if ($('moment-files')) $('moment-files').value = '';
+      if ($('moment-file-names')) $('moment-file-names').textContent = '';
+      $('moments-compose')?.classList.add('hidden');
       document.querySelector('.wx-moments')?.classList.remove('composing');
       momentsFilter = author;
       // 自己发的（哪怕代姐妹身份）不提醒自己：只抑制这一条，
@@ -3507,7 +3512,7 @@ async function openMoments(personId = '') {
       toast(`已以${authorName}的身份发到朋友圈 🌸`);
       loadMoments();
     } catch (err) { toast('发动态失败：' + friendlyError(err) + '（内容已保留，可重试）'); }
-    finally { const b = $('moment-send'); if (b) b.disabled = false; const c = $('moment-cancel'); if (c) c.disabled = false; }
+    finally { composeEl?.querySelectorAll('button,input,textarea').forEach(el => { el.disabled = false; }); }
   };
   let momentsScrollTop = 0;
   const focusCompose = () => { momentsScrollTop = $('modal-box').scrollTop; document.querySelector('.wx-moments')?.classList.add('composing'); $('moments-compose')?.classList.remove('hidden'); $('modal-box').scrollTop = 0; $('moment-text')?.focus(); };
