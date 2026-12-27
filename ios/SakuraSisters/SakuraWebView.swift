@@ -1,0 +1,104 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+/// 原生壳：本地加载打包进 App 的 public/iphone/app.html，接口与 SSE 走 NativeBridge。
+struct SakuraWebView: UIViewRepresentable {
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let controller = WKUserContentController()
+        let seed = StorageBridge.shared.seedJSON()
+        let userScript = WKUserScript(
+            source: "window.__SAKURA_STORAGE_SEED__ = \(seed);",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        controller.addUserScript(userScript)
+
+        let bridge = NativeBridge()
+        context.coordinator.bridge = bridge
+        controller.add(bridge, name: "sakura")
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = controller
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.keyboardDismissMode = .interactive
+        webView.isOpaque = false
+        let background = UIColor(red: 0.067, green: 0.067, blue: 0.067, alpha: 1)
+        webView.backgroundColor = background
+        webView.scrollView.backgroundColor = background
+        webView.navigationDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = false
+        bridge.attach(webView: webView)
+        context.coordinator.webView = webView
+
+        if let webDir = Bundle.main.resourceURL?.appendingPathComponent("Web"),
+           let appHTML = Bundle.main.url(forResource: "app", withExtension: "html", subdirectory: "Web") {
+            webView.loadFileURL(appHTML, allowingReadAccessTo: webDir)
+        } else {
+            let html = """
+            <html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+            <body style="margin:0;background:#111;color:#fff;font-family:-apple-system;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center;padding:24px;box-sizing:border-box">
+            <div><h2>樱璃小筑</h2><p style="color:#b5b3bb">页面资源没有打包进 App，请重新构建安装包。</p></div>
+            </body></html>
+            """
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+
+        context.coordinator.observeKeyboard()
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        weak var webView: WKWebView?
+        var bridge: NativeBridge?
+        private var keyboardObservers: [NSObjectProtocol] = []
+        private var lastInset: CGFloat = -1
+
+        func observeKeyboard() {
+            let center = NotificationCenter.default
+            let names: [Notification.Name] = [
+                UIResponder.keyboardWillChangeFrameNotification,
+                UIResponder.keyboardWillHideNotification
+            ]
+            for name in names {
+                let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    self?.handleKeyboard(note)
+                }
+                keyboardObservers.append(token)
+            }
+        }
+
+        /// 把键盘占住的高度告诉网页（原型用 --keyboard-inset 把输入区顶到键盘上方）。
+        private func handleKeyboard(_ note: Notification) {
+            guard let webView = webView, let window = webView.window else { return }
+            var inset: CGFloat = 0
+            if note.name != UIResponder.keyboardWillHideNotification,
+               let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                let keyboardFrame = window.convert(frame, from: nil)
+                let webFrame = webView.convert(webView.bounds, to: window)
+                let overlap = max(0, webFrame.maxY - keyboardFrame.minY)
+                inset = max(0, overlap - webView.safeAreaInsets.bottom)
+            }
+            if abs(inset - lastInset) < 0.5 { return }
+            lastInset = inset
+            let js = "if (window.__iphoneApp && window.__iphoneApp.setKeyboardInset) { window.__iphoneApp.setKeyboardInset(\(Int(inset.rounded()))); }"
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+
+        deinit {
+            for token in keyboardObservers {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+    }
+}

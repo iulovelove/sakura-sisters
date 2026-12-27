@@ -1,0 +1,334 @@
+import Foundation
+import WebKit
+
+/// 群聊本地记录等小数据的原生持久化（网页在 WKWebView 里没有可靠的 localStorage 时使用）。
+final class StorageBridge {
+    static let shared = StorageBridge()
+    private let defaults = UserDefaults.standard
+    private let prefix = "sakura.storage."
+    private let allowedKeys: Set<String> = ["sakura.iphone.group.v1"]
+
+    func seedJSON() -> String {
+        var seed: [String: String] = [:]
+        for key in allowedKeys {
+            if let value = defaults.string(forKey: prefix + key) { seed[key] = value }
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: seed, options: []),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return "{}"
+    }
+
+    func set(_ key: String, _ value: String?) {
+        guard allowedKeys.contains(key) else { return }
+        if let value = value {
+            defaults.set(value, forKey: prefix + key)
+        } else {
+            defaults.removeObject(forKey: prefix + key)
+        }
+    }
+}
+
+/// 会话 Cookie：只保存 sisters_session 的值（不保存登录密码）。
+final class CookieBridge {
+    static let shared = CookieBridge()
+    private let defaults = UserDefaults.standard
+    private let key = "sakura.session.cookie"
+
+    var cookieHeader: String? {
+        guard let token = defaults.string(forKey: key), !token.isEmpty else { return nil }
+        return "sisters_session=\(token)"
+    }
+
+    func update(from response: HTTPURLResponse) {
+        var setCookies: [String] = []
+        for (rawKey, rawValue) in response.allHeaderFields {
+            if String(describing: rawKey).lowercased() == "set-cookie", let value = rawValue as? String {
+                setCookies.append(value)
+            }
+        }
+        for header in setCookies {
+            guard let range = header.range(of: "sisters_session=") else { continue }
+            let rest = header[range.upperBound...]
+            let value = String(rest.prefix { $0 != ";" }).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = header.lowercased()
+            if value.isEmpty || lower.contains("max-age=0") {
+                defaults.removeObject(forKey: key)
+            } else {
+                defaults.set(value, forKey: key)
+            }
+        }
+    }
+
+    func clear() {
+        defaults.removeObject(forKey: key)
+    }
+}
+
+/// 网页 ↔ 原生桥：网页通过 window.webkit.messageHandlers.sakura 发 {type:'http'|'sse'|'sseClose'|'storage'}，
+/// 原生用 URLSession 代发（带 Cookie、不受 CORS/本地文件限制），SSE 逐帧回传给网页。
+final class NativeBridge: NSObject, WKScriptMessageHandler {
+    private weak var webView: WKWebView?
+    private let streamsLock = NSLock()
+    private var streams: [Int: SSEStream] = [:]
+
+    func attach(webView: WKWebView) {
+        self.webView = webView
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+        switch type {
+        case "http":
+            handleHTTP(body)
+        case "sse":
+            handleSSE(body)
+        case "sseClose":
+            if let id = body["id"] as? Int { closeStream(id) }
+        case "storage":
+            if let key = body["key"] as? String { StorageBridge.shared.set(key, body["value"] as? String) }
+        default:
+            break
+        }
+    }
+
+    private func makeRequest(path: String, method: String, body: String?, accept: String, timeout: TimeInterval) -> URLRequest? {
+        guard let url = URL(string: "https://sisters.sssuper.xyz" + path) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let body = body {
+            request.httpBody = body.data(using: .utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        request.setValue("SakuraSisters-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        if let cookie = CookieBridge.shared.cookieHeader {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        return request
+    }
+
+    private func handleHTTP(_ body: [String: Any]) {
+        guard let id = body["id"] as? Int,
+              let method = body["method"] as? String,
+              let path = body["path"] as? String,
+              let request = makeRequest(path: path, method: method, body: body["body"] as? String, accept: "application/json", timeout: 60) else {
+            if let id = body["id"] as? Int { evaluate(jsCall("__sakuraNativeResolve", [id, 0, "", "bad request"])) }
+            return
+        }
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            var status = 0
+            if let http = response as? HTTPURLResponse {
+                status = http.statusCode
+                CookieBridge.shared.update(from: http)
+            }
+            let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            var err = ""
+            if let error = error {
+                err = error.localizedDescription
+            } else if status == 0 {
+                err = "no response"
+            }
+            self.evaluate(self.jsCall("__sakuraNativeResolve", [id, status, text, err]))
+        }.resume()
+    }
+
+    private func handleSSE(_ body: [String: Any]) {
+        guard let id = body["id"] as? Int,
+              let path = body["path"] as? String,
+              let request = makeRequest(path: path, method: "POST", body: (body["body"] as? String) ?? "{}", accept: "text/event-stream", timeout: 900) else {
+            if let id = body["id"] as? Int { evaluate(jsCall("__sakuraNativeSSEEnd", [id, "bad request"])) }
+            return
+        }
+        let stream = SSEStream(id: id, bridge: self)
+        streamsLock.lock()
+        streams[id] = stream
+        streamsLock.unlock()
+        stream.start(request)
+    }
+
+    private func closeStream(_ id: Int) {
+        streamsLock.lock()
+        let stream = streams[id]
+        streams[id] = nil
+        streamsLock.unlock()
+        stream?.cancel()
+    }
+
+    fileprivate func removeStream(_ id: Int) {
+        streamsLock.lock()
+        streams[id] = nil
+        streamsLock.unlock()
+    }
+
+    fileprivate func emitSSE(id: Int, event: String, data: String) {
+        evaluate(jsCall("__sakuraNativeSSE", [id, event, data]))
+    }
+
+    fileprivate func emitSSEHttpError(id: Int, status: Int, body: String) {
+        evaluate(jsCall("__sakuraNativeSSEHttpError", [id, status, body]))
+    }
+
+    fileprivate func streamEnded(id: Int, error: String) {
+        removeStream(id)
+        evaluate(jsCall("__sakuraNativeSSEEnd", [id, error]))
+    }
+
+    private func evaluate(_ javascript: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript(javascript, completionHandler: nil)
+        }
+    }
+
+    private func jsCall(_ function: String, _ args: [Any]) -> String {
+        guard JSONSerialization.isValidJSONObject(args),
+              let data = try? JSONSerialization.data(withJSONObject: args, options: []),
+              let array = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        let inner = String(array.dropFirst().dropLast())
+        return "if (typeof window.\(function) === 'function') { window.\(function)(\(inner)); }"
+    }
+}
+
+/// 单条 SSE 请求：累计字节流，按空行切帧，把 event/data 原样交回网页。
+final class SSEStream: NSObject, URLSessionDataDelegate {
+    private static let separator = Data([0x0A, 0x0A])
+
+    private let id: Int
+    private weak var bridge: NativeBridge?
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var buffer = Data()
+    private var errorBody = Data()
+    private var httpStatus = 0
+    private var isEventStream = false
+    private var finished = false
+    private let stateLock = NSLock()
+
+    init(id: Int, bridge: NativeBridge) {
+        self.id = id
+        self.bridge = bridge
+        super.init()
+    }
+
+    func start(_ request: URLRequest) {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 900
+        config.timeoutIntervalForResource = 3600
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let newSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        session = newSession
+        let newTask = newSession.dataTask(with: request)
+        task = newTask
+        newTask.resume()
+    }
+
+    func cancel() {
+        stateLock.lock()
+        let alreadyFinished = finished
+        finished = true
+        stateLock.unlock()
+        if alreadyFinished { return }
+        task?.cancel()
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse {
+            httpStatus = http.statusCode
+            CookieBridge.shared.update(from: http)
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? http.mimeType ?? "").lowercased()
+            isEventStream = (200..<300).contains(http.statusCode) && contentType.contains("text/event-stream")
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if !isEventStream {
+            if httpStatus > 0 { errorBody.append(data) }
+            return
+        }
+        buffer.append(data)
+        drainFrames()
+    }
+
+    private func drainFrames() {
+        while true {
+            guard let range = buffer.range(of: SSEStream.separator) else { break }
+            let frameData = buffer.subdata(in: buffer.startIndex..<range.lowerBound)
+            buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+            guard !frameData.isEmpty, let frame = String(data: frameData, encoding: .utf8) else { continue }
+            var event = "message"
+            var dataLines: [String] = []
+            for rawLine in frame.components(separatedBy: "\n") {
+                var line = rawLine
+                if line.hasSuffix("\r") { line.removeLast() }
+                if line.hasPrefix("event:") {
+                    event = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                } else if line.hasPrefix("data:") {
+                    dataLines.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
+                }
+            }
+            if dataLines.isEmpty { continue }
+            bridge?.emitSSE(id: id, event: event, data: dataLines.joined(separator: "\n"))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        stateLock.lock()
+        let alreadyFinished = finished
+        stateLock.unlock()
+        if alreadyFinished { return }
+
+        let nsError = error as NSError?
+        let cancelled = nsError?.code == NSURLErrorCancelled
+
+        if httpStatus == 0 {
+            if let error = error, !cancelled {
+                finishSSEEnd(error: error.localizedDescription)
+            } else {
+                finishSSEEnd(error: "")
+            }
+            return
+        }
+        if !isEventStream {
+            finishHTTPError()
+            return
+        }
+        if let error = error, !cancelled {
+            finishSSEEnd(error: error.localizedDescription)
+        } else {
+            finishSSEEnd(error: "")
+        }
+    }
+
+    private func finishSSEEnd(error: String) {
+        stateLock.lock()
+        if finished { stateLock.unlock(); return }
+        finished = true
+        stateLock.unlock()
+        task?.cancel()
+        session?.finishTasksAndInvalidate()
+        session = nil
+        bridge?.streamEnded(id: id, error: error)
+    }
+
+    private func finishHTTPError() {
+        stateLock.lock()
+        if finished { stateLock.unlock(); return }
+        finished = true
+        stateLock.unlock()
+        task?.cancel()
+        session?.finishTasksAndInvalidate()
+        session = nil
+        let body = String(data: errorBody, encoding: .utf8) ?? ""
+        bridge?.emitSSEHttpError(id: id, status: httpStatus, body: body)
+        bridge?.removeStream(id)
+    }
+}

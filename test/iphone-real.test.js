@@ -1,0 +1,309 @@
+// 樱璃小筑 iPhone App · 真实接入层单测（不依赖浏览器/网络）
+// 覆盖：历史映射、SSE 解析、错误映射、去重过滤、send/lookup/sync 与引擎事件对接。
+const assert = require('assert');
+
+const real = require('../public/iphone/real-service.js');
+
+const ALL = ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue'];
+
+function sseResponse(frames, status = 200) {
+  const enc = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const f of frames) controller.enqueue(enc.encode(f));
+      controller.close();
+    }
+  });
+  return new Response(stream, { status, headers: { 'content-type': 'text/event-stream' } });
+}
+
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function waitFor(fn, timeoutMs = 1000) {
+  const start = Date.now();
+  return new Promise((resolve, reject) => {
+    (function loop() {
+      let ok = false;
+      try { ok = fn(); } catch (e) { reject(e); return; }
+      if (ok) { resolve(); return; }
+      if (Date.now() - start > timeoutMs) { reject(new Error('waitFor timeout')); return; }
+      setTimeout(loop, 5);
+    })();
+  });
+}
+
+async function run() {
+  /* ── 1. 历史消息映射 ── */
+  const mUser = real.mapHistoryMessage('moli', { role: 'user', text: '在吗', ts: 1700000000000, seq: 2 }, 0);
+  assert.deepStrictEqual(mUser, { id: 'h:moli:s2:1700000000000', role: 'user', text: '在吗', ts: 1700000000000 });
+  const mAsst = real.mapHistoryMessage('moli', { role: 'assistant', text: '在的', id: 'abc', ts: 1700000001000 }, 1);
+  assert.deepStrictEqual(mAsst, { id: 'h:moli:abc', role: 'assistant', memberId: 'moli', text: '在的', ts: 1700000001000 });
+  assert.strictEqual(real.mapHistoryMessage('moli', { role: 'assistant', text: '', media: [{ kind: 'image' }] }, 2), null);
+  // 无 seq/id 时按位置稳定编号
+  const mA = real.mapHistoryMessage('moli', { role: 'user', text: 'a', ts: 1 }, 0);
+  const mB = real.mapHistoryMessage('moli', { role: 'user', text: 'b', ts: 2 }, 1);
+  assert.strictEqual(mA.id, 'h:moli:i0:1');
+  assert.strictEqual(mB.id, 'h:moli:i1:2');
+  const norm = real.normalizeHistory('moli', [
+    { role: 'assistant', text: '图片', media: [] },
+    { role: 'assistant', text: '' },
+    { role: 'user', text: '你好', ts: 5 }
+  ]);
+  assert.strictEqual(norm.length, 2);
+
+  /* ── 2. pickSession ── */
+  assert.strictEqual(real.pickSession([]), null);
+  assert.strictEqual(real.pickSession([{ id: 'a' }, { id: 'b' }]).id, 'a');
+  assert.strictEqual(real.pickSession([{ id: 'a', archived: true }, { id: 'b' }]).id, 'b');
+  assert.strictEqual(real.pickSession([{ id: 'a' }, { id: 'p', isPrimary: true }, { id: 'b' }]).id, 'p');
+  assert.strictEqual(real.pickSession([{ id: 'a', archived: true }]).id, 'a');
+
+  /* ── 3. SSE 解析（跨分片、多事件、心跳、CRLF） ── */
+  const events = [];
+  const parser = real.createSseParser((ev, data) => events.push([ev, data]));
+  parser.push(': ping\n\nevent: delta\ndata: {"text":"你');
+  parser.push('好"}\n\nevent: done\r\ndata: {"text":"你好呀"}\r\n\r\n');
+  parser.push('event: status\ndata: {"state":"thinking"}\n\n');
+  assert.deepStrictEqual(events, [
+    ['delta', { text: '你好' }],
+    ['done', { text: '你好呀' }],
+    ['status', { state: 'thinking' }]
+  ]);
+
+  /* ── 4. 错误映射 ── */
+  assert.strictEqual(real.mapServerError({ status: 401 }).code, 'auth_expired');
+  assert.strictEqual(real.mapServerError({ code: 'QUEUE_FULL' }).code, 'queue_full');
+  assert.strictEqual(real.mapServerError({ code: 'QUEUE_TIMEOUT' }).code, 'queue_timeout');
+  assert.strictEqual(real.mapServerError({ code: 'REPLY_TIMEOUT' }).code, 'stream_error');
+  assert.strictEqual(real.mapServerError({ error: '尚未导入 Cookie' }).code, 'unavailable');
+  assert.strictEqual(real.mapServerError({ error: '墨璃 尚未导入 Cookie' }).code, 'unavailable');
+  assert.strictEqual(real.mapServerError({ code: 'account_auth' }).code, 'unavailable');
+  assert.strictEqual(real.mapServerError({ code: 'PROVIDER_ERROR', error: 'x' }).code, 'unavailable');
+  assert.strictEqual(real.mapServerError({ status: 429 }).code, 'rate_limited');
+  assert.strictEqual(real.mapServerError({ code: 'rate_limited' }).retryAfterSec, 30);
+  assert.strictEqual(real.mapServerError({ error: '意外错误' }, false).code, 'unavailable');
+  assert.strictEqual(real.mapServerError({ error: '意外错误' }, true).code, 'stream_error');
+  assert.strictEqual(real.mapServerError({ error: '"secret stack trace"' }, false).code, 'unavailable');
+
+  /* ── 5. 去重过滤 ── */
+  const fakeEngine = {
+    conversation(id) {
+      if (id === 'moli') return { messages: [
+        { id: 'u-1', role: 'user', text: '在吗', ts: 1000 },
+        { id: 'a-2', role: 'assistant', memberId: 'moli', text: '在的', ts: 2000 }
+      ] };
+      if (id === 'group') return { messages: [
+        { id: 'u-3', role: 'user', text: '大家好', ts: 3000 },
+        { id: 'a-4', role: 'assistant', memberId: 'takagi', text: '你好', ts: 3500 }
+      ] };
+      return { messages: [] };
+    }
+  };
+  const filtered = real.filterNewMessages('moli', [
+    { id: 'h:moli:1', role: 'user', text: '在吗', ts: 1000 },
+    { id: 'h:moli:2', role: 'assistant', memberId: 'moli', text: '在的', ts: 2000 },
+    { id: 'h:moli:3', role: 'assistant', memberId: 'moli', text: '新消息', ts: 5000 }
+  ], fakeEngine);
+  assert.deepStrictEqual(filtered.map(m => m.text), ['新消息']);
+  // 不同成员的相同文字不算重复
+  const filtered2 = real.filterNewMessages('group', [
+    { id: 'g:1', role: 'assistant', memberId: 'moli', text: '你好', ts: 3500 }
+  ], fakeEngine);
+  assert.strictEqual(filtered2.length, 1);
+  assert.strictEqual(real.filterNewMessages('moli', [], fakeEngine).length, 0);
+  assert.strictEqual(real.filterNewMessages('moli', [{ id: 'x', role: 'user', text: 'z', ts: 1 }], null).length, 1);
+
+  /* ── 6. send：真实 SSE → 引擎事件（群聊 + 本地群记录） ── */
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let routes = {};
+  globalThis.fetch = async function (path, opts) {
+    const url = String(path);
+    const method = (opts && opts.method) || 'GET';
+    calls.push({ url, method, body: opts && opts.body ? JSON.parse(opts.body) : null });
+    const route = routes[method + ' ' + url] || routes[url];
+    if (!route) throw new Error('no route ' + method + ' ' + url);
+    return typeof route === 'function' ? route(opts) : route;
+  };
+
+  try {
+    routes = {
+      'POST /api/accounts/moli/chat': () => sseResponse([
+        'event: status\ndata: {"state":"thinking"}\n\n',
+        'event: delta\ndata: {"text":"你"}\n\n',
+        'event: delta\ndata: {"text":"你好"}\n\n',
+        ': ping\n\n',
+        'event: done\ndata: {"text":"你好呀","incomplete":false}\n\n'
+      ]),
+      'POST /api/accounts/takagi/chat': () => sseResponse([
+        'event: delta\ndata: {"text":"群里好"}\n\n',
+        'event: done\ndata: {"text":"群里好"}\n\n'
+      ]),
+      'POST /api/accounts/mingyue/chat': () => sseResponse([
+        'event: error\ndata: {"error":"排队消息太多","code":"QUEUE_FULL"}\n\n'
+      ]),
+      'POST /api/accounts/xiaolin/chat': () => jsonResponse({ error: '未登录' }, 401),
+      'POST /api/accounts/lingshuang/chat': () => sseResponse([
+        'event: delta\ndata: {"text":"还没说完"}\n\n',
+        'event: error\ndata: {"error":"连接中断"}\n\n'
+      ])
+    };
+    const received = [];
+    const engine = {
+      receive(ev) { received.push(ev); },
+      conversation() { return { messages: [] }; }
+    };
+    const sessionStore = { moli: 'sess-moli', takagi: 'default', mingyue: 'default', xiaolin: 'sess-x', lingshuang: 'default' };
+    const service = real.createRealService({ engine: engine, sessionStore: sessionStore, onAuthExpired: () => { authExpiredCount++; } });
+    let authExpiredCount = 0;
+
+    // 私聊（直接走 /chat，带 sessionId 与 clientMsgId）
+    service.send({ id: 'req-1', conversationId: 'moli', memberId: 'moli', stage: 'reply', text: '在吗', prompt: '在吗' });
+    await waitFor(() => received.some(e => e.type === 'done' && e.requestId === 'req-1'));
+    assert.deepStrictEqual(received.filter(e => e.requestId === 'req-1').map(e => e.type),
+      ['progress', 'chunk', 'chunk', 'done']);
+    assert.strictEqual(received.find(e => e.type === 'done').text, '你好呀');
+    const chatCall = calls.find(c => c.url === '/api/accounts/moli/chat');
+    assert.strictEqual(chatCall.body.sessionId, 'sess-moli');
+    assert.strictEqual(chatCall.body.text, '在吗');
+    assert.ok(chatCall.body.clientMsgId && chatCall.body.clientMsgId.length >= 8);
+
+    // 群聊（引擎编排发出的单个成员请求，发送 prompt 文本，并写入本地群记录）
+    received.length = 0;
+    service.send({
+      id: 'req-2', conversationId: 'group', roundId: 'r-9', memberId: 'takagi', stage: 'reply',
+      mode: 'parallel', text: '大家好', prompt: '大家好', targets: ['takagi', 'moli']
+    });
+    await waitFor(() => received.some(e => e.type === 'done' && e.requestId === 'req-2'));
+    const groupCall = calls.find(c => c.url === '/api/accounts/takagi/chat');
+    assert.strictEqual(groupCall.body.text, '大家好');
+    const stored = real.loadGroupHistory();
+    assert.strictEqual(stored.filter(m => m.role === 'user' && m.text === '大家好').length, 1);
+    const asstEntry = stored.find(m => m.role === 'assistant' && m.memberId === 'takagi' && m.text === '群里好');
+    assert.ok(asstEntry && asstEntry.id.startsWith('ga:'));
+    // 同一轮再次 send 不重复写用户消息
+    service.send({
+      id: 'req-3', conversationId: 'group', roundId: 'r-9', memberId: 'moli', stage: 'reply',
+      mode: 'parallel', text: '大家好', prompt: '大家好', targets: ['takagi', 'moli']
+    });
+    await waitFor(() => received.some(e => e.type === 'done' && e.requestId === 'req-3'));
+    assert.strictEqual(real.loadGroupHistory().filter(m => m.role === 'user' && m.text === '大家好').length, 1);
+
+    // 队列满 → queue_full
+    received.length = 0;
+    service.send({ id: 'req-4', conversationId: 'group', roundId: 'r-10', memberId: 'mingyue', stage: 'reply', mode: 'parallel', text: 'x', prompt: 'x', targets: ['mingyue'] });
+    await waitFor(() => received.some(e => e.type === 'error' && e.requestId === 'req-4'));
+    assert.strictEqual(received.find(e => e.type === 'error').code, 'queue_full');
+
+    // HTTP 401 → auth_expired + 回调
+    received.length = 0;
+    service.send({ id: 'req-5', conversationId: 'xiaolin', memberId: 'xiaolin', stage: 'reply', text: 'hi', prompt: 'hi' });
+    await waitFor(() => received.some(e => e.type === 'error' && e.requestId === 'req-5'));
+    assert.strictEqual(received.find(e => e.type === 'error').code, 'auth_expired');
+    assert.strictEqual(authExpiredCount, 1);
+
+    // 半句后断流 → stream_error（保留半句可查找）
+    received.length = 0;
+    service.send({ id: 'req-6', conversationId: 'lingshuang', memberId: 'lingshuang', stage: 'reply', text: 'hi', prompt: 'hi' });
+    await waitFor(() => received.some(e => e.type === 'error' && e.requestId === 'req-6'));
+    assert.strictEqual(received.find(e => e.type === 'error').code, 'stream_error');
+
+    // 流结束但没有 done/error → stream_error
+    routes['POST /api/accounts/xiaolin/chat'] = () => sseResponse(['event: delta\ndata: {"text":"半句"}\n\n']);
+    received.length = 0;
+    service.send({ id: 'req-7', conversationId: 'xiaolin', memberId: 'xiaolin', stage: 'reply', text: 'hi', prompt: 'hi' });
+    await waitFor(() => received.some(e => e.type === 'error' && e.requestId === 'req-7'));
+    assert.strictEqual(received.find(e => e.type === 'error').code, 'stream_error');
+
+    /* ── 7. lookup：从 history 找新回复 ── */
+    received.length = 0;
+    const lookupEngine = {
+      receive(ev) { received.push(ev); },
+      conversation() { return { messages: [
+        { id: 'a-1', role: 'assistant', memberId: 'moli', text: '半句', ts: Date.now() - 1000, requestId: 'old-req' }
+      ] }; }
+    };
+    routes['GET /api/accounts/moli/sessions'] = jsonResponse({ sessions: [{ id: 'sess-moli', isPrimary: true }] });
+    routes['GET /api/accounts/moli/history?session_id=sess-moli'] = jsonResponse({ messages: [
+      { role: 'assistant', text: '半句', ts: Date.now() - 1000 },
+      { role: 'assistant', text: '半句后面的完整回复', ts: Date.now() }
+    ] });
+    const lookupService = real.createRealService({ engine: lookupEngine, sessionStore: { moli: 'sess-moli' } });
+    // 模拟请求开始时间早于回复
+    lookupService._runtime.requestStart['old-req'] = Date.now() - 5000;
+    lookupService.lookup({ id: 'lk-1', conversationId: 'moli', memberId: 'moli', requestId: 'old-req', text: '半句', kind: 'assistant' });
+    await waitFor(() => received.some(e => e.type === 'lookupResult' && e.lookupId === 'lk-1'));
+    const lk = received.find(e => e.type === 'lookupResult');
+    assert.strictEqual(lk.status, 'found');
+    assert.strictEqual(lk.text, '半句后面的完整回复');
+    // 找不到 / 网络失败
+    received.length = 0;
+    routes['GET /api/accounts/moli/history?session_id=sess-moli'] = jsonResponse({ messages: [
+      { role: 'assistant', text: '半句', ts: Date.now() - 1000 }
+    ] });
+    lookupService.lookup({ id: 'lk-2', conversationId: 'moli', memberId: 'moli', requestId: 'old-req', text: '半句' });
+    await waitFor(() => received.some(e => e.type === 'lookupResult' && e.lookupId === 'lk-2'));
+    assert.strictEqual(received.find(e => e.lookupId === 'lk-2').status, 'not_found');
+    received.length = 0;
+    routes['GET /api/accounts/moli/history?session_id=sess-moli'] = () => Promise.reject(new Error('boom'));
+    lookupService.lookup({ id: 'lk-3', conversationId: 'moli', memberId: 'moli', requestId: 'old-req', text: '半句' });
+    await waitFor(() => received.some(e => e.type === 'lookupResult' && e.lookupId === 'lk-3'));
+    assert.strictEqual(received.find(e => e.lookupId === 'lk-3').status, 'network_error');
+
+    /* ── 8. sync：每位成员 sessions + history，去重并返回新消息 ── */
+    received.length = 0;
+    for (const id of ALL) {
+      routes['GET /api/accounts/' + id + '/sessions'] = () => jsonResponse({ sessions: [{ id: 's-' + id, isPrimary: true }] });
+      routes['GET /api/accounts/' + id + '/history?session_id=s-' + id] = () => jsonResponse({ messages: [
+        { role: 'user', text: '旧问题', ts: 1000 },
+        { role: 'assistant', text: '旧回复', ts: 2000 }
+      ] });
+    }
+    const syncEngine = {
+      conversation(id) {
+        if (id === 'moli') return { messages: [
+          { id: 'u-1', role: 'user', text: '旧问题', ts: 1000 },
+          { id: 'a-1', role: 'assistant', memberId: 'moli', text: '旧回复', ts: 2000 }
+        ] };
+        if (id === 'group') return { messages: [] };
+        return { messages: [] };
+      }
+    };
+    const syncService = real.createRealService({ engine: syncEngine, sessionStore: {} });
+    const result = await syncService.sync();
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.history.moli.length, 0, 'moli 旧消息应被过滤');
+    assert.strictEqual(result.history.takagi.length, 2, 'takagi 无本地消息，保留两条历史');
+    assert.ok(Array.isArray(result.history.group));
+    assert.ok(result.history.group.some(m => m.role === 'assistant' && m.text === '群里好'), '群聊本地记录应进入同步结果');
+    assert.strictEqual(syncService._runtime.sessions.takagi, 's-takagi');
+
+    // 某成员 409（无 Cookie）不影响其他人
+    routes['GET /api/accounts/xiaolin/sessions'] = () => jsonResponse({ error: '尚未导入 Cookie', code: 'account_auth' }, 409);
+    const result2 = await syncService.sync();
+    assert.strictEqual(result2.ok, true);
+    assert.deepStrictEqual(result2.history.xiaolin, []);
+    assert.strictEqual(result2.history.moli.length, 0, 'moli 两条历史都已在本地');
+
+    // 全部网络失败 → ok:false
+    for (const id of ALL) routes['GET /api/accounts/' + id + '/sessions'] = () => Promise.reject(new Error('offline'));
+    const result3 = await syncService.sync();
+    assert.strictEqual(result3.ok, false);
+
+    // 401 → onAuthExpired
+    let expired = 0;
+    const s3 = real.createRealService({ engine: syncEngine, onAuthExpired: () => { expired++; } });
+    for (const id of ALL) routes['GET /api/accounts/' + id + '/sessions'] = () => jsonResponse({ error: '未登录' }, 401);
+    const result4 = await s3.sync();
+    assert.strictEqual(result4.ok, false);
+    assert.strictEqual(expired, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  console.log('iphone-real ok (all scenarios)');
+}
+
+run().catch((e) => { console.error(e); process.exit(1); });

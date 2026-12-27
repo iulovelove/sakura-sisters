@@ -1179,7 +1179,7 @@
 
   root.IphoneApp = { mount: mount, DEMO_AVATARS: DEMO_AVATARS };
 
-  if (typeof document !== 'undefined' && !/[?&]test=1(?:&|$)/.test(root.location.search || '')) {
+  if (typeof document !== 'undefined' && !root.SAKURA_REAL && !/[?&]test=1(?:&|$)/.test(root.location.search || '')) {
     document.addEventListener('DOMContentLoaded', function () {
       var appEl = document.getElementById('app');
       if (!appEl) return;

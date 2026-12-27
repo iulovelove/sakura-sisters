@@ -1472,7 +1472,8 @@ test('P03', '屏幕阅读器选中溟月宣读「溟月，已选」，勾选标�
   await waitFor(ctx.cdp, () => !document.querySelector('[data-testid="locked-notice"]'), [], { timeout: 2000, label: '解锁' });
   await waitFor(ctx.cdp, () => {
     const text = document.body.innerText;
-    return text.includes('周日去哪儿？') && text.includes('私密摘要：八点到');
+    // 群聊摘要是最新一条回复：解锁前测试发的新回复时间晚于 09:38 的种子消息时显示「墨璃：半句」。
+    return text.includes('私密摘要：八点到') && (text.includes('墨璃：半句') || text.includes('周日去哪儿？'));
   }, [], { timeout: 2000, label: '解锁后摘要恢复' });
 });
 

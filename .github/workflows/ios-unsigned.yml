@@ -1,0 +1,100 @@
+# 樱璃小筑原生 iOS App：在 GitHub 的 macOS runner 上无签名构建 → 产出未签名 IPA。
+# IPA 只含未签名的 App，下载后交给手机上的 SideInstaller，用你的免费 Apple ID 签名安装。
+# 不涉及证书/描述文件/Apple 密码；不需要 Mac。
+name: iOS unsigned IPA
+
+on:
+  push:
+    paths:
+      - 'ios/**'
+      - 'public/iphone/**'
+      - '.github/workflows/ios-unsigned.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E 'iphoneos|iphoneos sim' || true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Sync web assets into ios/Web
+        run: |
+          rm -rf ios/Web
+          mkdir -p ios/Web
+          cp -R public/iphone/. ios/Web/
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned archive
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SakuraSisters.xcodeproj \
+            -scheme SakuraSisters \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/SakuraSisters.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            archive 2>&1 | tee xcodebuild.log | tail -n 120
+
+      - name: Upload xcodebuild log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ios/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Package unsigned IPA
+        id: package
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP="build/SakuraSisters.xcarchive/Products/Applications/SakuraSisters.app"
+          test -d "$APP"
+          test -f "$APP/Web/app.html"
+          rm -rf build/Payload build/SakuraSisters-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && zip -qry SakuraSisters-unsigned.ipa Payload)
+          ls -lh build/SakuraSisters-unsigned.ipa
+          SHA=$(shasum -a 256 build/SakuraSisters-unsigned.ipa | awk '{print $1}')
+          SIZE=$(du -h build/SakuraSisters-unsigned.ipa | awk '{print $1}')
+          echo "ipa_sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "ipa_size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "### SakuraSisters 未签名 IPA" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 大小：$SIZE" >> "$GITHUB_STEP_SUMMARY"
+          echo "- SHA-256：\`$SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 安装：下载 artifact 里的 \`SakuraSisters-unsigned.ipa\`，在手机「文件」里用 SideInstaller 安装（保持 WireGuard Loopback 连接）。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SakuraSisters-unsigned-ipa
+          path: ios/build/SakuraSisters-unsigned.ipa
+          retention-days: 14
