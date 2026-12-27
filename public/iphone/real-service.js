@@ -268,7 +268,9 @@
     var source = raw && raw.source;
     if (!source) return '';
     if (source.type === 'data' || source.type === 'local') return source.url || '';
-    var base = nativeChannel ? 'https://sisters.sssuper.xyz' : '';
+    // 原生壳里由 WKURLSchemeHandler（sakura-media://）带 Cookie 转发，
+    // 避免 file:// 页面直接请求 https 媒体时丢 Cookie/被 WebKit 拦截。
+    var base = nativeChannel ? 'sakura-media://sisters.sssuper.xyz' : '';
     if (source.type === 'upload') {
       return source.id ? base + '/api/uploads/' + encodeURIComponent(source.id) + '/content' : '';
     }
@@ -348,7 +350,15 @@
   }
 
   function buildRepresentationIndex(existing) {
-    var users = new Set();
+    function add(map, text, memberId, ts) {
+      var list = map.get(text);
+      if (!list) { list = []; map.set(text, list); }
+      list.push({
+        memberId: memberId || null,
+        ts: typeof ts === 'number' && isFinite(ts) ? ts : null
+      });
+    }
+    var users = new Map();
     var assistants = new Map();
     var list = existing || [];
     for (var i = 0; i < list.length; i++) {
@@ -356,11 +366,8 @@
       if (!m) continue;
       var t = normText(m.text);
       if (!t) continue;
-      if (m.role === 'user') { users.add(t); continue; }
-      var entry = assistants.get(t);
-      if (!entry) { entry = { anyMember: false, members: [] }; assistants.set(t, entry); }
-      if (!m.memberId) entry.anyMember = true;
-      else if (entry.members.indexOf(m.memberId) < 0) entry.members.push(m.memberId);
+      if (m.role === 'user') add(users, t, null, m.ts);
+      else add(assistants, t, m.memberId, m.ts);
     }
     return { users: users, assistants: assistants };
   }
@@ -370,16 +377,25 @@
     var t = normText(candidate.text);
     if (!t) return false;
     var index = existingIndex || buildRepresentationIndex(existing);
-    if (candidate.role === 'user') return index.users.has(t);
-    var entry = index.assistants.get(t);
-    if (!entry) return false;
-    if (!candidate.memberId || entry.anyMember) return true;
-    return entry.members.indexOf(candidate.memberId) >= 0;
+    var entries = (candidate.role === 'user' ? index.users : index.assistants).get(t);
+    if (!entries) return false;
+    var candTs = typeof candidate.ts === 'number' && isFinite(candidate.ts) ? candidate.ts : null;
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      if (candidate.role !== 'user' && candidate.memberId && entry.memberId && candidate.memberId !== entry.memberId) continue;
+      // 同文但时间明显更晚：是之后的新一轮重复发言，不是同步回来的旧副本。
+      if (candTs != null && entry.ts != null && candTs > entry.ts) continue;
+      return true;
+    }
+    return false;
   }
 
   function filterNewMessages(convId, list, engine) {
     if (!Array.isArray(list) || !list.length) return [];
     var existing = existingMessages(engine, convId);
+    // 群聊也走每位成员的 /chat，群聊问答会出现在成员历史里；
+    // 私聊同步时排除已经在群聊里出现过的消息，避免串进私聊。
+    if (convId !== 'group') existing = existing.concat(existingMessages(engine, 'group'));
     if (!existing.length) return list.slice();
     var index = buildRepresentationIndex(existing);
     return list.filter(function (m) { return !isRepresented(m, existing, index); });
@@ -436,6 +452,9 @@
       groupHistory: null,
       aborters: {},
       sessionLists: {},
+      sessionOpenSeq: {},
+      sessionEpoch: {},
+      unread: {},
       freshSessions: options.freshSessions === true
     };
 
@@ -491,6 +510,7 @@
             }
             if (!cur) cur = pickSession(sessions);
             runtime.sessions[memberId] = cur ? cur.id : null;
+            runtime.unread[memberId] = cur ? (Number(cur.unread) || 0) : 0;
             saveSessionStore(runtime.sessions);
             return null;
           }, function (e) {
@@ -622,6 +642,8 @@
       var history = { group: [], unread: {} };
       var skipSessions = runtime.freshSessions;
       runtime.freshSessions = false;
+      var epochAtStart = {};
+      MEMBERS.forEach(function (id) { epochAtStart[id] = runtime.sessionEpoch[id] || 0; });
       return Promise.all(MEMBERS.map(function (id) {
         var forceSessions = !(skipSessions && runtime.sessions[id]);
         return fetchMemberHistory(id, forceSessions).then(function (list) {
@@ -637,12 +659,18 @@
           var r = results[i];
           if (r.unauthorized) { unauthorized = true; continue; }
           if (r.failed) { failed++; history[r.id] = []; continue; }
+          if ((runtime.sessionEpoch[r.id] || 0) !== epochAtStart[r.id]) {
+            history[r.id] = [];
+            continue;
+          }
           history[r.id] = filterNewMessages(r.id, r.list, engine);
         }
         if (unauthorized) { notifyAuthExpired(); return { ok: false }; }
         if (failed === MEMBERS.length) return { ok: false };
         history.group = filterNewMessages('group', groupHistory(), engine);
-        return { ok: true, history: history };
+        var unread = {};
+        MEMBERS.forEach(function (id) { unread[id] = Number(runtime.unread[id]) || 0; });
+        return { ok: true, history: history, unread: unread };
       });
     }
 
@@ -652,6 +680,9 @@
         var sessions = Array.isArray(sr.sessions) ? sr.sessions : [];
         runtime.sessionLists[memberId] = sessions;
         return sessions;
+      }, function (e) {
+        if (e && e.code === 'unauthorized') notifyAuthExpired();
+        throw e;
       });
     }
 
@@ -659,12 +690,43 @@
       return runtime.sessions[memberId] || null;
     }
 
-    function openSession(memberId, sessionId) {
-      runtime.sessions[memberId] = sessionId || null;
-      saveSessionStore(runtime.sessions);
-      runtime.sessionLists[memberId] = null;
+    function conversationBusy(memberId) {
+      if (!engine || typeof engine.conversation !== 'function') return false;
+      try {
+        var snap = engine.conversation(memberId);
+        if (!snap) return false;
+        if (Array.isArray(snap.typing) && snap.typing.length) return true;
+        var messages = Array.isArray(snap.messages) ? snap.messages : [];
+        for (var i = 0; i < messages.length; i++) {
+          var m = messages[i];
+          if (m && m.role === 'assistant' && (m.status === 'pending' || m.status === 'queued')) return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    function openSession(memberId, sessionId, isActive) {
+      var seq = (runtime.sessionOpenSeq[memberId] || 0) + 1;
+      runtime.sessionOpenSeq[memberId] = seq;
+      if (conversationBusy(memberId)) {
+        var busyErr = new Error('正在回复中，请稍后再切换历史对话');
+        busyErr.code = 'busy';
+        return Promise.reject(busyErr);
+      }
       var q = 'limit=200' + (sessionId ? '&session_id=' + encodeURIComponent(sessionId) : '');
       return apiRequest('GET', '/api/accounts/' + memberId + '/history?' + q).then(function (hr) {
+        if (runtime.sessionOpenSeq[memberId] !== seq ||
+            (typeof isActive === 'function' && !isActive()) ||
+            conversationBusy(memberId)) {
+          var stale = new Error('会话切换已取消');
+          stale.code = 'stale';
+          throw stale;
+        }
+        // 只有历史加载成功且仍是最新一次切换时才提交指针，失败/过期不污染当前会话。
+        runtime.sessions[memberId] = sessionId || null;
+        runtime.sessionEpoch[memberId] = (runtime.sessionEpoch[memberId] || 0) + 1;
+        saveSessionStore(runtime.sessions);
+        runtime.sessionLists[memberId] = null;
         return normalizeHistory(memberId, hr.messages);
       }, function (e) {
         if (e && e.code === 'unauthorized') notifyAuthExpired();
@@ -673,7 +735,12 @@
     }
 
     function statusBoard() {
-      return apiRequest('GET', '/api/status-board');
+      return apiRequest('GET', '/api/status-board').then(function (data) {
+        return data;
+      }, function (e) {
+        if (e && e.code === 'unauthorized') notifyAuthExpired();
+        throw e;
+      });
     }
 
     return {
@@ -704,6 +771,7 @@
 
   async function loadAllHistory(sessionStore, stats) {
     var history = {};
+    var unread = {};
     var failed = 0;
     async function loadMember(id) {
       try {
@@ -715,6 +783,7 @@
         }
         if (!cur) cur = pickSession(sessions);
         sessionStore[id] = cur ? cur.id : null;
+        unread[id] = cur ? (Number(cur.unread) || 0) : 0;
         var q = 'limit=200' + (sessionStore[id] ? '&session_id=' + encodeURIComponent(sessionStore[id]) : '');
         var hr = await apiRequest('GET', '/api/accounts/' + id + '/history?' + q);
         return normalizeHistory(id, hr.messages);
@@ -728,16 +797,16 @@
     var results = await Promise.all(MEMBERS.map(loadMember));
     for (var i = 0; i < MEMBERS.length; i++) history[MEMBERS[i]] = results[i];
     saveSessionStore(sessionStore);
-    if (stats) stats.failed = failed;
+    if (stats) { stats.failed = failed; stats.unread = unread; }
     return history;
   }
 
   var OVERLAY_CSS = [
-    '#sakura-login{position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:24px;',
+    '#sakura-login{position:fixed;inset:0;z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;overflow-y:auto;padding:max(24px,env(safe-area-inset-top)) 24px max(24px,env(safe-area-inset-bottom));',
     'background:radial-gradient(circle at 20% 8%,#2b1024 0%,#08080a 58%,#050506 100%);',
     'font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;color:#fff;',
     '-webkit-tap-highlight-color:transparent;}',
-    '#sakura-login .sk-card{width:100%;max-width:340px;display:flex;flex-direction:column;align-items:center;text-align:center;}',
+    '#sakura-login .sk-card{width:100%;max-width:340px;margin:auto 0;display:flex;flex-direction:column;align-items:center;text-align:center;}',
     '#sakura-login .sk-logo{width:76px;height:76px;border-radius:24px;display:grid;place-items:center;font-size:36px;font-weight:800;',
     'background:linear-gradient(106deg,#fe0377 0%,#ff6568 100%);box-shadow:0 14px 40px rgba(254,3,119,.35);margin-bottom:18px;color:#fff;}',
     '#sakura-login h1{font-size:28px;font-weight:800;letter-spacing:.08em;margin:0 0 6px;}',
@@ -880,7 +949,7 @@
     showOverlay('login', '登录已过期，请重新输入密码');
   }
 
-  function mountApp(history, sessionStore, skipInitialSync) {
+  function mountApp(history, sessionStore, skipInitialSync, unread) {
     hideOverlay();
     var clock = {
       now: function () { return Date.now(); },
@@ -897,7 +966,7 @@
     if (!rootEl) return;
     var app = root.IphoneApp.mount({
       root: rootEl,
-      seed: { history: history || {}, unread: {} },
+      seed: { history: history || {}, unread: unread || {} },
       service: service,
       clock: clock,
       avatars: root.IphoneApp.DEMO_AVATARS,
@@ -925,12 +994,13 @@
     var sessionStore = loadSessionStore();
     var stats = { failed: 0 };
     loadAllHistory(sessionStore, stats).then(function (history) {
+      history.group = loadGroupHistory();
       // 刚在启动时完整拉过全部历史，无需挂载后立刻重复请求一遍；
       // 只有部分成员加载失败时才让初始 sync 立即补拉并呈现错误/重试。
-      mountApp(history, sessionStore, stats.failed === 0);
+      mountApp(history, sessionStore, stats.failed === 0, stats.unread || {});
     }, function (err) {
       if (err && err.code === 'unauthorized') { showOverlay('login', ''); return; }
-      mountApp({}, sessionStore, false);
+      mountApp({ group: loadGroupHistory() }, sessionStore, false, {});
     });
   }
 

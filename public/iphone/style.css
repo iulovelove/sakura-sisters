@@ -1210,8 +1210,8 @@ button, [role="button"], .tab, .nav-item, .private-card, .group-entry {
 }
 .sheet-close {
   flex: none;
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.09);
   color: #fff;
@@ -1331,4 +1331,31 @@ button, [role="button"], .tab, .nav-item, .private-card, .group-entry {
   height: 100%;
   border-radius: 4px;
   background: var(--pink);
+}
+
+/* 真机交互修正：输入框 ≥16px 防 iOS 自动缩放；键盘弹出时弹层停在键盘上方；触控区 */
+.composer-input {
+  font-size: max(16px, 1em);
+}
+.tab {
+  min-height: 44px;
+}
+.layout-btn {
+  min-height: 44px;
+}
+.load-earlier {
+  min-height: 44px;
+}
+.new-message-btn {
+  min-height: 44px;
+}
+.brand-avatar {
+  width: 44px;
+  height: 44px;
+}
+.mention-panel {
+  inset: 0 0 var(--keyboard-inset, 0px) 0;
+}
+.app-sheet {
+  bottom: var(--keyboard-inset, 0px);
 }

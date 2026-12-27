@@ -2081,6 +2081,23 @@ test('F01', 'iPhone 17 尺寸：无横向溢出、未读不显示 0、选项卡/
   });
   assert.strictEqual(kb.hasClass, true, '键盘弹出时标记 keyboard-open');
   assert.ok(kb.composer <= 874 - 320 + 0.5, '输入区位于键盘上方');
+  const inputFontSize = await evaluate(ctx.cdp, () =>
+    parseFloat(getComputedStyle(document.querySelector('[data-testid="composer-input"]')).fontSize));
+  assert.ok(inputFontSize >= 16, `输入框字号至少 16px 防 iOS 自动缩放（实际 ${inputFontSize}）`);
+  await evaluate(ctx.cdp, () => window.__iphoneApp.engine.openConversation('group'));
+  await click(ctx, '[data-testid="recipient-button"]');
+  await waitFor(ctx.cdp, () => !!document.querySelector('.mention-panel'), [], { label: '点名面板' });
+  const panelState = await evaluate(ctx.cdp, () => {
+    const panel = document.querySelector('.mention-panel');
+    const r = panel.getBoundingClientRect();
+    return { bottom: r.bottom, cancel: !!panel.querySelector('[data-testid="panel-cancel"]') };
+  });
+  assert.ok(panelState.cancel && panelState.bottom <= 874 - 320 + 0.5, '键盘弹出时点名面板应停在键盘上方');
+  await click(ctx, '[data-testid="panel-cancel"]');
+  await click(ctx, '[data-testid="chat-menu"]');
+  await waitFor(ctx.cdp, () => !!document.querySelector('[data-testid="app-sheet"] .sheet-card'), [], { label: '群聊详情弹层' });
+  const sheetBottom = await evaluate(ctx.cdp, () => document.querySelector('.sheet-card').getBoundingClientRect().bottom);
+  assert.ok(sheetBottom <= 874 - 320 + 0.5, '键盘弹出时底部弹层应停在键盘上方');
 });
 
 /* ───────────────────────── 运行 ───────────────────────── */

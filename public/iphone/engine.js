@@ -1261,7 +1261,8 @@
 
     function markContentUnread(conv, slot) {
       if (!slot || slot.unreadCounted) return;
-      if (!slot.text || slot.text.trim() === '') return;
+      var hasMedia = Array.isArray(slot.media) && slot.media.length > 0;
+      if ((!slot.text || slot.text.trim() === '') && !hasMedia) return;
       slot.unreadCounted = true;
       var viewing = state.view.name === 'conversation' && state.view.conversationId === conv.id;
       if (!viewing) state.unread[conv.id] = (state.unread[conv.id] || 0) + 1;
@@ -2319,6 +2320,10 @@
       replaceMessages: function (convId, list) {
         var conv = convOf(convId);
         if (!conv) return false;
+        for (var j = 0; j < conv.messages.length; j++) {
+          var existing = conv.messages[j];
+          if (existing && existing.role === 'assistant' && isActiveStatus(existing.status)) return false;
+        }
         var messages = [];
         var rawList = Array.isArray(list) ? list : [];
         for (var i = 0; i < rawList.length; i++) {
@@ -2333,6 +2338,7 @@
         conv.notice = null;
         conv.unreadReplyIds = {};
         state.unread[convId] = 0;
+        updateReadAnchor(conv);
         notify();
         return true;
       },

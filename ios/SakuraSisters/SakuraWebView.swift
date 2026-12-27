@@ -26,6 +26,9 @@ struct SakuraWebView: UIViewRepresentable {
         config.userContentController = controller
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let mediaHandler = MediaSchemeHandler()
+        context.coordinator.mediaHandler = mediaHandler
+        config.setURLSchemeHandler(mediaHandler, forURLScheme: "sakura-media")
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -41,6 +44,7 @@ struct SakuraWebView: UIViewRepresentable {
         webView.backgroundColor = background
         webView.scrollView.backgroundColor = background
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = false
         bridge.attach(webView: webView)
         context.coordinator.webView = webView
@@ -65,9 +69,10 @@ struct SakuraWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         weak var webView: WKWebView?
         var bridge: NativeBridge?
+        var mediaHandler: MediaSchemeHandler?
         private var keyboardObservers: [NSObjectProtocol] = []
         private var lastInset: CGFloat = -1
 
@@ -110,6 +115,20 @@ struct SakuraWebView: UIViewRepresentable {
             for token in keyboardObservers {
                 NotificationCenter.default.removeObserver(token)
             }
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                let target = url.scheme == "sakura-media"
+                    ? URL(string: url.absoluteString.replacingOccurrences(of: "sakura-media://", with: "https://"))
+                    : url
+                if let target = target, let scheme = target.scheme,
+                   scheme == "https" || scheme == "http" {
+                    UIApplication.shared.open(target, options: [:], completionHandler: nil)
+                }
+            }
+            return nil
         }
     }
 }

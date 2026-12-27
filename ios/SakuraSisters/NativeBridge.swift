@@ -373,3 +373,81 @@ final class SSEStream: NSObject, URLSessionDataDelegate {
         bridge?.removeStream(id)
     }
 }
+
+/// 自定义 sakura-media:// 协议：由原生 URLSession 带 Cookie 拉取图片/语音/视频，
+/// 避开 file:// 页面直接请求 HTTPS 媒体时的跨站 Cookie 限制，并支持 Range 请求。
+final class MediaSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let lock = NSLock()
+    private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+    private var cancelled = Set<ObjectIdentifier>()
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let key = ObjectIdentifier(urlSchemeTask as AnyObject)
+        guard let original = urlSchemeTask.request.url,
+              var components = URLComponents(url: original, resolvingAgainstBaseURL: false) else {
+            DispatchQueue.main.async { urlSchemeTask.didFailWithError(URLError(.badURL)) }
+            return
+        }
+        components.scheme = "https"
+        if components.host == nil { components.host = "sisters.sssuper.xyz" }
+        guard let remote = components.url else {
+            DispatchQueue.main.async { urlSchemeTask.didFailWithError(URLError(.badURL)) }
+            return
+        }
+        var request = URLRequest(url: remote)
+        request.httpMethod = urlSchemeTask.request.httpMethod ?? "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let range = urlSchemeTask.request.value(forHTTPHeaderField: "Range") {
+            request.setValue(range, forHTTPHeaderField: "Range")
+        }
+        if let cookie = CookieBridge.shared.cookieHeader {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        request.setValue("SakuraSisters-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        let dataTask = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            let wasCancelled: Bool = {
+                guard let self = self else { return true }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                self.tasks.removeValue(forKey: key)
+                return self.cancelled.remove(key) != nil
+            }()
+            if wasCancelled { return }
+            DispatchQueue.main.async {
+                if let error = error {
+                    urlSchemeTask.didFailWithError(error)
+                    return
+                }
+                guard let http = response as? HTTPURLResponse else {
+                    urlSchemeTask.didFailWithError(URLError(.badServerResponse))
+                    return
+                }
+                var headers: [String: String] = [:]
+                for (name, value) in http.allHeaderFields {
+                    headers[String(describing: name)] = String(describing: value)
+                }
+                guard let mapped = HTTPURLResponse(url: original, statusCode: http.statusCode,
+                                                   httpVersion: "HTTP/1.1", headerFields: headers) else {
+                    urlSchemeTask.didFailWithError(URLError(.badServerResponse))
+                    return
+                }
+                urlSchemeTask.didReceive(mapped)
+                if let data = data, !data.isEmpty { urlSchemeTask.didReceive(data) }
+                urlSchemeTask.didFinish()
+            }
+        }
+        lock.lock()
+        tasks[key] = dataTask
+        lock.unlock()
+        dataTask.resume()
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        let key = ObjectIdentifier(urlSchemeTask as AnyObject)
+        lock.lock()
+        let task = tasks.removeValue(forKey: key)
+        if task != nil { cancelled.insert(key) }
+        lock.unlock()
+        task?.cancel()
+    }
+}

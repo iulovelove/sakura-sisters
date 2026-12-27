@@ -371,6 +371,7 @@
       : home.privates;
     var showGroup = filter === 'all' || filter === 'group' || (filter === 'unread' && home.group.unread > 0);
     var showPrivates = filter !== 'group';
+    var unreadAny = home.group.unread > 0 || home.privates.some(function (row) { return row.unread > 0; });
     var cards = privates.map(function (row) {
       var badge = row.unread > 0
         ? '<span class="badge" data-testid="private-unread">' + row.unread + '</span>'
@@ -411,7 +412,8 @@
       '</div>';
     var privatesSection = '';
     if (showPrivates) {
-      privatesSection = '<div class="recent-head">' +
+      if (!(filter === 'unread' && !privates.length)) {
+        privatesSection = '<div class="recent-head">' +
           '<h2>最近私聊</h2>' +
           '<div class="layout-toggle" role="group" aria-label="私聊布局">' +
             '<button type="button" class="layout-btn' + (layout === 'list' ? ' active' : '') + '" data-testid="layout-list" aria-pressed="' + (layout === 'list' ? 'true' : 'false') + '">' + ICONS.list + '列表</button>' +
@@ -421,6 +423,7 @@
         (cards
           ? '<div class="private-grid' + (layout === 'list' ? ' list-layout' : '') + '">' + cards + '</div>'
           : '<div class="home-empty" data-testid="home-empty">' + (filter === 'unread' ? '暂无未读私聊' : '还没有私聊') + '</div>');
+      }
     }
     return '<div class="home-view" data-testid="home" data-layout="' + esc(layout) + '">' +
       '<div class="home-scroll" data-testid="home-scroll">' +
@@ -440,7 +443,7 @@
         '</header>' +
         loadBanner +
         (showGroup ? groupEntry : '') +
-        (!showGroup && filter === 'unread' ? '<div class="home-empty" data-testid="home-empty">暂无未读消息</div>' : '') +
+        (filter === 'unread' && !unreadAny ? '<div class="home-empty" data-testid="home-empty">暂无未读消息</div>' : '') +
         privatesSection +
       '</div>' +
       '<nav class="floating-nav" data-testid="floating-nav" aria-label="主导航">' +
@@ -552,6 +555,14 @@
 
     /* ───────────────────────── 弹层：聊天详情 / 全部会话 / 状态用量 / 我的 ───────────────────────── */
 
+    function blurActiveInput() {
+      var active = document.activeElement;
+      if (active && typeof active.blur === 'function' &&
+          (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) {
+        active.blur();
+      }
+    }
+
     function closeSheet() {
       if (state.sheetEl && state.sheetEl.parentNode) state.sheetEl.parentNode.removeChild(state.sheetEl);
       state.sheetEl = null;
@@ -590,23 +601,29 @@
         var memberId = el.getAttribute('data-member-id');
         var sessionId = el.getAttribute('data-session-id');
         if (!memberId || !sessionId) return;
+        var sheet = state.sheetEl;
         var original = el.innerHTML;
         el.disabled = true;
         el.textContent = '正在加载历史对话…';
-        loadSession(memberId, sessionId).then(function () {
-          closeSheet();
-        }, function () {
-          if (state.sheetEl && el.isConnected) {
+        loadSession(memberId, sessionId, sheet).then(function () {
+          if (state.sheetEl === sheet) closeSheet();
+        }, function (err) {
+          if (err && err.code === 'stale') return;
+          if (state.sheetEl !== sheet) return;
+          if (el.isConnected) {
             el.disabled = false;
             el.innerHTML = original;
           }
-          setSheetBody('<p class="sheet-note">历史对话加载失败，请稍后重试。</p>');
+          setSheetBody('<p class="sheet-note">' +
+            (err && err.code === 'busy' ? '正在回复中，请等回复结束后再切换历史对话。' : '历史对话加载失败，请稍后重试。') +
+          '</p>');
         });
       }
     }
 
     function openSheet(title, bodyHtml) {
       closeSheet();
+      blurActiveInput();
       var wrap = document.createElement('div');
       wrap.className = 'app-sheet';
       wrap.setAttribute('data-testid', 'app-sheet');
@@ -622,13 +639,19 @@
       return wrap;
     }
 
-    function loadSession(memberId, sessionId) {
+    function loadSession(memberId, sessionId, sheet) {
       var service = options.service;
       if (!service || typeof service.openSession !== 'function') {
         return Promise.reject(new Error('unsupported'));
       }
-      return service.openSession(memberId, sessionId).then(function (list) {
-        engine.replaceMessages(memberId, list || []);
+      return service.openSession(memberId, sessionId, function () {
+        return !sheet || state.sheetEl === sheet;
+      }).then(function (list) {
+        if (!engine.replaceMessages(memberId, list || [])) {
+          var busy = new Error('busy');
+          busy.code = 'busy';
+          throw busy;
+        }
         var view = engine.view();
         if (view.name !== 'conversation' || view.conversationId !== memberId) {
           engine.openConversation(memberId);
@@ -670,9 +693,10 @@
         }
         bodyEl.innerHTML = sessions.map(function (s) {
           var active = current && s.id === current;
+          var title = s.title || (s.isPrimary ? '主聊天' : '未命名对话');
           return '<button type="button" class="session-btn' + (active ? ' active' : '') + '" data-sheet-action="switch-session" data-member-id="' + esc(convId) + '" data-session-id="' + esc(s.id) + '">' +
-            '<span class="session-title">' + esc((s.isPrimary ? '主聊天 · ' : '') + (s.title || '未命名对话')) + (active ? ' · 当前' : '') + '</span>' +
-            '<span class="session-meta">' + (s.archived ? '已归档 · ' : '') + esc(formatDateTime(s.updatedAt) || '') + '</span>' +
+            '<span class="session-title">' + esc(title) + (active ? ' · 当前' : '') + '</span>' +
+            '<span class="session-meta">' + (s.isPrimary ? '主聊天 · ' : '') + (s.archived ? '已归档 · ' : '') + esc(formatDateTime(s.updatedAt) || '') + '</span>' +
           '</button>';
         }).join('');
       }, function () {
@@ -708,9 +732,10 @@
           var current = typeof service.currentSession === 'function' ? service.currentSession(r.id) : null;
           var sessions = r.list.map(function (s) {
             var active = current && s.id === current;
+            var title = s.title || (s.isPrimary ? '主聊天' : '未命名对话');
             return '<button type="button" class="session-btn' + (active ? ' active' : '') + '" data-sheet-action="open-session" data-member-id="' + esc(r.id) + '" data-session-id="' + esc(s.id) + '">' +
-              '<span class="session-title">' + esc((s.isPrimary ? '主聊天 · ' : '') + (s.title || '未命名对话')) + (active ? ' · 当前' : '') + '</span>' +
-              '<span class="session-meta">' + (s.archived ? '已归档 · ' : '') + esc(formatDateTime(s.updatedAt) || '') + '</span>' +
+              '<span class="session-title">' + esc(title) + (active ? ' · 当前' : '') + '</span>' +
+              '<span class="session-meta">' + (s.isPrimary ? '主聊天 · ' : '') + (s.archived ? '已归档 · ' : '') + esc(formatDateTime(s.updatedAt) || '') + '</span>' +
             '</button>';
           }).join('');
           html += '<div class="sheet-section"><h3>' + esc(NAME[r.id] || r.id) + (r.failed ? ' · 加载失败' : '') + '</h3>' +
@@ -722,16 +747,16 @@
 
     function openUsageSheet() {
       var service = options.service;
-      openSheet('状态与用量', '<div class="sheet-loading">正在加载状态与 token 用量…</div>');
+      var sheet = openSheet('状态与用量', '<div class="sheet-loading">正在加载额度与用量…</div>');
       if (!service || typeof service.statusBoard !== 'function') {
         setSheetBody('<p class="sheet-note">当前模式暂不支持读取用量（需要连接真实后端）。</p>');
         return;
       }
       service.statusBoard().then(function (data) {
-        if (!state.sheetEl) return;
+        if (!state.sheetEl || state.sheetEl !== sheet) return;
         data = data || {};
         var board = Array.isArray(data.board) ? data.board : [];
-        var html = '<div class="sheet-section"><h3>账号额度与 token 用量</h3>';
+        var html = '<div class="sheet-section"><h3>账号额度与回复用量</h3>';
         html += board.map(function (b) {
           var name = b.name || NAME[b.id] || b.id || '';
           var q = b.quota;
@@ -740,25 +765,40 @@
           var bar = used != null && isFinite(used)
             ? '<div class="quota-bar"><i style="width:' + Math.max(0, Math.min(100, 100 - used)) + '%"></i></div>'
             : '';
+          var statusLine;
+          if (b.kind === 'external' || b.provider) {
+            var ps = b.providerStatus;
+            statusLine = ps === 'ready' ? '外部服务已连接'
+              : ps === 'not-configured' ? '外部服务未配置'
+              : ps === 'not-logged-in' ? '外部服务未登录'
+              : '外部服务';
+          } else if (b.hasCookie === false) {
+            statusLine = '未导入 Cookie';
+          } else {
+            statusLine = b.recent && b.recent.title ? b.recent.title : '已连接';
+          }
           return '<div class="usage-row">' +
-            '<div class="usage-head"><b>' + esc(name) + '</b><span>' + esc(b.hasCookie === false ? '未导入 Cookie' : (b.recent && b.recent.title ? b.recent.title : '已连接')) + '</span></div>' +
+            '<div class="usage-head"><b>' + esc(name) + '</b><span>' + esc(statusLine) + '</span></div>' +
             '<div class="usage-quota">' + esc(quotaLine) + (b.sessionCount != null ? ' · ' + esc(String(b.sessionCount)) + ' 个对话' : '') + '</div>' + bar +
           '</div>';
         }).join('') || '<p class="sheet-note">暂无状态数据</p>';
         html += '</div>';
         var days = Array.isArray(data.usage) ? data.usage : [];
         var totalSends = 0;
+        var totalChars = 0;
         var byMember = {};
         days.forEach(function (day) {
           ORDER.forEach(function (id) {
             var entry = day && day[id];
             var sends = entry && Number(entry.sends) || 0;
+            var chars = entry && Number(entry.chars) || 0;
             totalSends += sends;
+            totalChars += chars;
             byMember[id] = (byMember[id] || 0) + sends;
           });
         });
         html += '<div class="sheet-section"><h3>近 14 天发送量</h3>' +
-          '<div class="usage-quota">共 ' + totalSends + ' 条回复</div>' +
+          '<div class="usage-quota">共 ' + totalSends + ' 条回复 · ' + totalChars + ' 字</div>' +
           '<div class="sheet-sessions">' +
           ORDER.map(function (id) {
             return '<div class="usage-quota">' + esc(NAME[id]) + '：' + (byMember[id] || 0) + ' 条</div>';
@@ -775,7 +815,7 @@
           ' 条 · 定时消息 ' + esc(String(scheduled)) + ' 条</p></div>';
         setSheetBody(html);
       }, function () {
-        if (state.sheetEl) setSheetBody('<p class="sheet-note">状态与用量加载失败，请检查网络或登录状态后重试。</p>');
+        if (state.sheetEl === sheet) setSheetBody('<p class="sheet-note">状态与用量加载失败，请检查网络或登录状态后重试。</p>');
       });
     }
 
@@ -1210,6 +1250,7 @@
       if (action === 'nav-grid') { openHistorySheet(); return; }
       if (action === 'nav-plus') {
         closeSheet();
+        blurActiveInput();
         var currentView = engine.view();
         if (currentView.name !== 'conversation' || currentView.conversationId !== 'group') {
           engine.openConversation('group');
@@ -1236,7 +1277,10 @@
       if (testid === 'send-button') { engine.send(); return; }
       if (testid === 'recipient-button') {
         var view = engine.view();
-        if (view.name === 'conversation' && view.conversationId === 'group') engine.openPanel();
+        if (view.name === 'conversation' && view.conversationId === 'group') {
+          blurActiveInput();
+          engine.openPanel();
+        }
         return;
       }
       if (testid === 'load-earlier') {

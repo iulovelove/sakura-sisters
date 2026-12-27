@@ -161,6 +161,18 @@ async function run() {
   const bigFiltered = real.filterNewMessages('moli', bigCandidates, { conversation() { return { messages: bigExisting }; } });
   assert.strictEqual(bigFiltered.length, 100);
   assert.strictEqual(bigFiltered[0].id, 'bc500');
+  // 同文但时间更晚的新一轮对话不能被当成旧副本吞掉
+  const repeatedLater = real.filterNewMessages('moli', [
+    { id: 'later-u', role: 'user', text: '在吗', ts: 90000 },
+    { id: 'later-a', role: 'assistant', memberId: 'moli', text: '在的', ts: 91000 }
+  ], { conversation(id) {
+    if (id === 'moli') return { messages: [
+      { id: 'old-u', role: 'user', text: '在吗', ts: 1000 },
+      { id: 'old-a', role: 'assistant', memberId: 'moli', text: '在的', ts: 2000 }
+    ] };
+    return { messages: [] };
+  } });
+  assert.deepStrictEqual(repeatedLater.map(m => m.id), ['later-u', 'later-a']);
 
   /* ── 6. send：真实 SSE → 引擎事件（群聊 + 本地群记录） ── */
   const originalFetch = globalThis.fetch;
@@ -383,6 +395,18 @@ async function run() {
     const board = await sessionSvc.statusBoard();
     assert.strictEqual(board.memoryCards, 1);
     assert.strictEqual(board.board[0].quota.usedPercent, 20);
+    // 切换失败不提交新会话；正在回复时拒绝切换
+    routes['GET /api/accounts/takagi/history?limit=200&session_id=bad'] = () => jsonResponse({ error: 'boom' }, 500);
+    await assert.rejects(() => sessionSvc.openSession('takagi', 'bad'));
+    assert.strictEqual(sessionSvc.currentSession('takagi'), 'sess-2', '加载失败后当前会话应保持不变');
+    const storedSessions = JSON.parse(real.storage.get('sakura.iphone.sessions'));
+    assert.strictEqual(storedSessions.takagi, 'sess-2', '失败时不能持久化坏会话');
+    const busySvc = real.createRealService({
+      engine: { conversation() { return { messages: [], typing: ['墨璃正在回复'] }; } },
+      sessionStore: { moli: 'sess-m' }
+    });
+    await assert.rejects(() => busySvc.openSession('moli', 'sess-other'), (e) => e && e.code === 'busy');
+    assert.strictEqual(busySvc.currentSession('moli'), 'sess-m');
 
     const engineRequests = [];
     const proto = Engine.createPrototype({
@@ -432,6 +456,19 @@ async function run() {
     assert.strictEqual(last2.status, 'done', '纯媒体回复 done 不应判为空回复');
     assert.strictEqual(last2.notice, null);
     assert.strictEqual(last2.media.length, 1);
+    // 正在回复中的会话不能被 replaceMessages 清空，否则会把成员队列卡死
+    const busyReqs = [];
+    const busyProto = Engine.createPrototype({
+      clock: { now: () => 3000, setTimeout: () => 0, clearTimeout: () => {} },
+      service: { send(req) { busyReqs.push(req); }, lookup() {}, sync() { return { ok: true }; } },
+      seed: { history: { moli: [] } }
+    });
+    busyProto.openConversation('moli');
+    busyProto.setDraft('moli', '等回复');
+    busyProto.send();
+    assert.strictEqual(busyProto.replaceMessages('moli', [{ id: 'x', role: 'assistant', text: '别的会话' }]), false,
+      '回复进行中应拒绝替换消息');
+    assert.strictEqual(busyProto.conversation('moli').messages.length, 2, '拒绝后保留原提问和回复位');
 
     /* ── 9. 启动加载与同步并发、freshSessions 跳过重复 sessions 请求 ── */
     let active = 0;
@@ -483,6 +520,40 @@ async function run() {
     maxActive = 0;
     await concurrentService.sync();
     assert.ok(seen.slice(seenStart + 5).some((u) => u.endsWith('/sessions')), '后续同步必须重新刷新 sessions');
+
+    /* ── 10. 同步隔离：群聊消息不串私聊、同步返回未读 ── */
+    const syncSessions = { takagi: 'st-t', moli: 'st-m', xiaolin: 'st-x', lingshuang: 'st-l', mingyue: 'st-y' };
+    globalThis.fetch = async function (path) {
+      const url = String(path);
+      if (url.endsWith('/sessions')) {
+        const id = url.split('/')[3];
+        return jsonResponse({ sessions: [{ id: syncSessions[id], isPrimary: true, unread: id === 'moli' ? 2 : 0 }] });
+      }
+      if (url.includes('/history')) {
+        const id = url.split('/')[3];
+        if (id === 'moli') return jsonResponse({ messages: [
+          { id: 'grp-u', role: 'user', text: '今晚吃什么', ts: 2000 },
+          { id: 'grp-a', role: 'assistant', text: '群回答', ts: 3000 },
+          { id: 'pri-new', role: 'assistant', text: '新私聊回复', ts: 4000 }
+        ] });
+        return jsonResponse({ messages: [] });
+      }
+      throw new Error('unexpected ' + url);
+    };
+    const isolationEngine = {
+      conversation(id) {
+        if (id === 'moli') return { messages: [{ id: 'p1', role: 'assistant', memberId: 'moli', text: '私聊旧', ts: 1000 }] };
+        if (id === 'group') return { messages: [
+          { id: 'g-u', role: 'user', text: '今晚吃什么', ts: 2000 },
+          { id: 'g-a', role: 'assistant', memberId: 'moli', text: '群回答', ts: 3000 }
+        ] };
+        return { messages: [] };
+      }
+    };
+    const isolationSvc = real.createRealService({ engine: isolationEngine, sessionStore: { ...syncSessions } });
+    const isolationResult = await isolationSvc.sync();
+    assert.deepStrictEqual(isolationResult.history.moli.map(m => m.text), ['新私聊回复'], '群聊消息不能串进私聊');
+    assert.strictEqual(isolationResult.unread.moli, 2, '同步应带回服务端未读数');
   } finally {
     globalThis.fetch = originalFetch;
   }
