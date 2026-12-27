@@ -256,6 +256,31 @@ async function openPage(ctx, opts) {
           lookups: log.lookups,
           send(req) { log.requests.push(JSON.parse(JSON.stringify(req))); },
           lookup(q) { log.lookups.push(JSON.parse(JSON.stringify(q))); },
+          listSessions(id) {
+            log.sessionLists = log.sessionLists || 0;
+            log.sessionLists++;
+            return Promise.resolve([
+              { id: 's-' + id + '-primary', title: '主聊天', isPrimary: true, updatedAt: Date.now() - 60000 },
+              { id: 's-' + id + '-older', title: '旧对话', updatedAt: Date.now() - 3600000 }
+            ]);
+          },
+          currentSession() { return 's-moli-primary'; },
+          openSession(memberId, sessionId) {
+            log.switchSession = { memberId, sessionId };
+            return Promise.resolve([
+              { id: 'h-' + sessionId + '-1', role: 'user', text: '旧对话里的问题', ts: Date.now() - 7200000 },
+              { id: 'h-' + sessionId + '-2', role: 'assistant', memberId, text: '旧对话里的回答', ts: Date.now() - 7100000 }
+            ]);
+          },
+          statusBoard() {
+            return Promise.resolve({
+              board: [{ id: 'takagi', name: 'Takagi', hasCookie: true,
+                quota: { planLabel: 'Pro', value: '80%', subtext: '剩余额度', usedPercent: 20 },
+                sessionCount: 2, recent: { title: '主聊天' } }],
+              usage: [{ day: '2026-12-27', takagi: { sends: 3, chars: 90 } }],
+              memoryCards: 2, openTasks: 1, favorites: 4, scheduled: 5
+            });
+          },
           sync() {
             log.syncCalls++;
             if (config.syncMode === 'pending5s') {
@@ -1946,6 +1971,116 @@ test('P05', '连续 100 个累计文本片段：始终只有一个对应回复�
   assert.strictEqual(finalState.canSend, true, '上一轮结束后恢复发送');
   assert.strictEqual(finalState.sendDisabled, false, '发送键恢复可用');
   assert.strictEqual(finalState.entry, false, '回底后不残留新消息按钮');
+});
+
+test('F01', 'iPhone 17 尺寸：无横向溢出、未读不显示 0、选项卡/导航/三点菜单可点、音视频媒体可见', async (ctx) => {
+  await openPage(ctx, { id: 'F01', width: 402, height: 874 });
+  const seed = {
+    history: {
+      moli: [
+        { id: 'u-m1', role: 'user', text: '给我发个语音和视频', ts: at(10, 1) },
+        { id: 'a-m1', role: 'assistant', memberId: 'moli', text: '', ts: at(10, 2),
+          media: [{ kind: 'audio', mime: 'audio/mp4', name: '语音.m4a', src: 'data:audio/mp4;base64,AAAA' }] },
+        { id: 'a-m2', role: 'assistant', memberId: 'moli', text: '视频在这里', ts: at(10, 3),
+          media: [{ kind: 'video', mime: 'video/mp4', name: 'clip.mp4', src: 'data:video/mp4;base64,AAAA' }] }
+      ]
+    }
+  };
+  await mount(ctx, { seed, avatars: {} });
+  await waitFor(ctx.cdp, () => !!document.querySelector('[data-testid="home"]'), [], { label: '首页' });
+  const homeState = await evaluate(ctx.cdp, () => ({
+    width: window.innerWidth,
+    scrollWidth: document.documentElement.scrollWidth,
+    tabUnreadBadge: document.querySelector('.tabs [data-home-tab="unread"] b') ? document.querySelector('.tabs [data-home-tab="unread"] b').textContent : null,
+    navButtons: document.querySelectorAll('[data-testid="floating-nav"] button').length,
+    navTags: Array.from(document.querySelectorAll('[data-testid="floating-nav"] .nav-item')).map((el) => el.tagName)
+  }));
+  assert.strictEqual(homeState.width, 402);
+  assert.ok(homeState.scrollWidth <= homeState.width + 0.5, '首页不得横向溢出');
+  assert.strictEqual(homeState.tabUnreadBadge, null, '未读为 0 时不渲染数字徽标');
+  assert.strictEqual(homeState.navButtons, 5, '底部五个导航按钮应可点击');
+  assert.ok(homeState.navTags.every((tag) => tag === 'BUTTON'), '底部导航必须是 button');
+
+  // 首页选项卡可筛选
+  await click(ctx, '[data-home-tab="group"]');
+  assert.strictEqual(await countOf(ctx, '[data-testid="private-card"]'), 0, '群聊选项卡隐藏私聊卡片');
+  assert.strictEqual(await countOf(ctx, '[data-testid="group-entry"]'), 1, '群聊选项卡显示群入口');
+  await click(ctx, '[data-home-tab="private"]');
+  assert.strictEqual(await countOf(ctx, '[data-testid="group-entry"]'), 0, '私聊选项卡隐藏群入口');
+  assert.strictEqual(await countOf(ctx, '[data-testid="private-card"][data-member-id="moli"]'), 1);
+  await click(ctx, '[data-home-tab="unread"]');
+  assert.ok(await evaluate(ctx.cdp, () => !!document.querySelector('[data-testid="home-empty"]')), '无未读时显示空态');
+  await click(ctx, '[data-home-tab="all"]');
+  assert.strictEqual(await countOf(ctx, '[data-testid="private-card"]'), 5, '全部选项卡恢复五位成员');
+
+  // 底部导航与三点菜单都能打开弹层
+  await click(ctx, '[data-action="nav-profile"]');
+  await waitFor(ctx.cdp, () => !!document.querySelector('[data-testid="app-sheet"]'), [], { label: '我的弹层' });
+  assert.ok((await textOf(ctx, '[data-testid="app-sheet"]', '我的弹层')).includes('我的'));
+  await click(ctx, '[data-testid="app-sheet"] .sheet-close');
+  await waitFor(ctx.cdp, () => !document.querySelector('[data-testid="app-sheet"]'), [], { label: '关闭弹层' });
+  await click(ctx, '[data-action="nav-compass"]');
+  await waitFor(ctx.cdp, () => !!document.querySelector('[data-testid="app-sheet"]'), [], { label: '状态弹层' });
+  await waitFor(ctx.cdp, () => {
+    const el = document.querySelector('[data-testid="app-sheet"]');
+    return !!el && el.textContent.includes('近 14 天发送量') && el.textContent.includes('Pro · 80%');
+  }, [], { label: '状态与用量数据渲染' });
+  await click(ctx, '[data-testid="app-sheet"] .sheet-close');
+  await click(ctx, '[data-action="nav-grid"]');
+  await waitFor(ctx.cdp, () => {
+    const el = document.querySelector('[data-testid="app-sheet"]');
+    return !!el && el.textContent.includes('会话与历史') && el.textContent.includes('墨璃') &&
+      el.querySelectorAll('[data-sheet-action="open-session"]').length >= 2;
+  }, [], { label: '全部会话弹层' });
+  await click(ctx, '[data-testid="app-sheet"] .sheet-close');
+
+  // 聊天详情三点菜单可用
+  await click(ctx, '[data-testid="private-card"][data-member-id="moli"]');
+  await waitFor(ctx.cdp, () => !!document.querySelector('[data-testid="conversation"]'), [], { label: '进入私聊' });
+  const convOverflow = await evaluate(ctx.cdp, () => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    width: window.innerWidth,
+    rect: (() => { const r = document.querySelector('.conv-view').getBoundingClientRect(); return { left: r.left, right: r.right }; })(),
+    headerMenu: !!document.querySelector('[data-testid="chat-menu"]')
+  }));
+  assert.ok(convOverflow.scrollWidth <= convOverflow.width + 0.5, '会话页不得横向溢出');
+  assert.ok(convOverflow.rect.left >= -0.5 && convOverflow.rect.right <= convOverflow.width + 0.5, '会话页宽度与视口一致');
+  assert.strictEqual(convOverflow.headerMenu, true, '右上角三点应为可点击按钮');
+  await waitFor(ctx.cdp, () => document.querySelectorAll('audio.media-audio, video.media-video').length >= 2, [],
+    { label: '语音/视频媒体渲染' });
+  const mediaState = await evaluate(ctx.cdp, () => ({
+    audioSrc: document.querySelector('audio.media-audio') ? document.querySelector('audio.media-audio').getAttribute('src') : null,
+    videoSrc: document.querySelector('video.media-video') ? document.querySelector('video.media-video').getAttribute('src') : null,
+    audioWidth: document.querySelector('audio.media-audio') ? document.querySelector('audio.media-audio').getBoundingClientRect().width : 0
+  }));
+  assert.ok(mediaState.audioSrc && mediaState.audioSrc.startsWith('data:audio/'), '语音播放器应有可用 src');
+  assert.ok(mediaState.videoSrc && mediaState.videoSrc.startsWith('data:video/'), '视频播放器应有可用 src');
+  assert.ok(mediaState.audioWidth > 0, '语音播放器可见');
+  await click(ctx, '[data-testid="chat-menu"]');
+  await waitFor(ctx.cdp, () => {
+    const el = document.querySelector('[data-testid="app-sheet"]');
+    return !!el && el.textContent.includes('聊天详情');
+  }, [], { label: '聊天详情菜单' });
+  await waitFor(ctx.cdp, () => document.querySelectorAll('[data-sheet-action="switch-session"]').length === 2,
+    [], { label: '历史对话列表' });
+  await click(ctx, '[data-sheet-action="switch-session"][data-session-id="s-moli-older"]');
+  await waitFor(ctx.cdp, () => !document.querySelector('[data-testid="app-sheet"]'), [], { label: '切换历史对话后关闭弹层' });
+  await waitFor(ctx.cdp, () => {
+    const msgs = Array.from(document.querySelectorAll('[data-testid="message-text"]'));
+    return msgs.some((el) => (el.textContent || '').includes('旧对话里的回答'));
+  }, [], { label: '切换到旧对话的历史消息' });
+  const switched = await evaluate(ctx.cdp, () => window.__ui.log.switchSession);
+  assert.deepStrictEqual(switched, { memberId: 'moli', sessionId: 's-moli-older' });
+
+  const kb = await evaluate(ctx.cdp, () => {
+    window.__iphoneApp.setKeyboardInset(320);
+    return {
+      hasClass: document.querySelector('.phone').classList.contains('keyboard-open'),
+      composer: document.querySelector('[data-testid="composer"]').getBoundingClientRect().bottom
+    };
+  });
+  assert.strictEqual(kb.hasClass, true, '键盘弹出时标记 keyboard-open');
+  assert.ok(kb.composer <= 874 - 320 + 0.5, '输入区位于键盘上方');
 });
 
 /* ───────────────────────── 运行 ───────────────────────── */

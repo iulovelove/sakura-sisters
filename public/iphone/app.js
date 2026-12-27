@@ -219,9 +219,27 @@
         var caption = item.caption ? '<figcaption>' + esc(item.caption) + '</figcaption>' : '';
         return '<figure class="media-figure"><img class="media-photo" src="' + esc(src) + '" alt="' + esc(item.caption || item.name || '图片') + '" loading="lazy" draggable="false">' + caption + '</figure>';
       }
-      var label = item.kind === 'image' ? '[图片]' : (item.kind === 'audio' ? '[语音]' : '[附件]');
+      if (item.kind === 'audio' && src) {
+        return '<div class="media-audio-wrap"><audio class="media-audio" controls playsinline preload="metadata" src="' + esc(src) + '"></audio></div>';
+      }
+      if (item.kind === 'video' && src) {
+        return '<video class="media-video" controls playsinline webkit-playsinline preload="metadata" src="' + esc(src) + '"></video>';
+      }
+      if (src && item.kind === 'file') {
+        return '<a class="media-file" href="' + esc(src) + '" target="_blank" rel="noopener">📎 ' + esc(item.name || '附件') + '</a>';
+      }
+      var label = item.kind === 'image' ? '[图片]' : (item.kind === 'audio' ? '[语音]' : (item.kind === 'video' ? '[视频]' : '[附件]'));
       return '<span class="media-chip">' + esc(label) + '</span>';
     }).join('');
+  }
+
+  function formatDateTime(ts) {
+    if (ts == null) return '';
+    var n = typeof ts === 'number' ? ts : Date.parse(ts);
+    if (!isFinite(n)) return '';
+    var d = new Date(n);
+    if (String(d.getFullYear()) !== String(new Date().getFullYear())) return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+    return (d.getMonth() + 1) + '-' + d.getDate() + ' ' + formatTime(n);
   }
 
   function messageBodyHtml(m, isGroup) {
@@ -323,7 +341,7 @@
         '<span class="chat-title" data-testid="chat-title">' + esc(snap.title) + '</span>' +
         '<span class="chat-sub">' + (isGroup ? '五姐妹群聊 · 置顶' : '私聊 · 一对一续聊') + '</span>' +
       '</div>' +
-      '<span class="header-dot" aria-hidden="true">' + (isGroup ? ICONS.users : ICONS.dot) + '</span>' +
+      '<button type="button" class="header-dot" data-testid="chat-menu" data-action="chat-menu" aria-label="聊天详情">' + ICONS.dot + '</button>' +
     '</header>';
   }
 
@@ -344,10 +362,16 @@
     '</div>';
   }
 
-  function homeHtml(home) {
+  function homeHtml(home, filter) {
+    filter = filter || 'all';
     var layout = home.layout;
     var loadState = home.loadState;
-    var cards = home.privates.map(function (row) {
+    var privates = filter === 'unread'
+      ? home.privates.filter(function (row) { return row.unread > 0; })
+      : home.privates;
+    var showGroup = filter === 'all' || filter === 'group' || (filter === 'unread' && home.group.unread > 0);
+    var showPrivates = filter !== 'group';
+    var cards = privates.map(function (row) {
       var badge = row.unread > 0
         ? '<span class="badge" data-testid="private-unread">' + row.unread + '</span>'
         : '';
@@ -370,6 +394,34 @@
       ? '<div class="load-banner" data-testid="load-banner"><span>' + esc(loadState.message || '加载失败') + '</span>' +
         '<button type="button" class="banner-retry" data-testid="load-retry">' + esc(loadState.retryLabel || '重试') + '</button></div>'
       : '';
+    function tabBtn(key, label) {
+      var active = filter === key;
+      return '<button type="button" class="tab' + (active ? ' active' : '') + '" role="tab" aria-selected="' + (active ? 'true' : 'false') + '" data-home-tab="' + key + '">' + label + '</button>';
+    }
+    var unreadLabel = '未读' + (home.unreadTotal > 0 ? ' <b>' + home.unreadTotal + '</b>' : '');
+    var groupEntry = '<div class="group-entry" data-testid="group-entry" role="button" tabindex="0" aria-label="进入置顶群聊 樱璃小筑">' +
+        '<div class="group-copy">' +
+          '<span class="pin-chip">' + ICONS.pin + '置顶群聊</span>' +
+          '<h1 class="group-title">樱璃小筑</h1>' +
+          '<p class="group-summary">' + esc(speaker + home.group.lastText) + '</p>' +
+          '<span class="group-open">进入群聊 ' + ICONS.chevronRight + '</span>' +
+        '</div>' +
+        '<div class="group-cover" data-testid="group-cover">' + cover + '</div>' +
+        (home.group.unread > 0 ? '<span class="badge group-badge" data-testid="group-unread">' + home.group.unread + '</span>' : '') +
+      '</div>';
+    var privatesSection = '';
+    if (showPrivates) {
+      privatesSection = '<div class="recent-head">' +
+          '<h2>最近私聊</h2>' +
+          '<div class="layout-toggle" role="group" aria-label="私聊布局">' +
+            '<button type="button" class="layout-btn' + (layout === 'list' ? ' active' : '') + '" data-testid="layout-list" aria-pressed="' + (layout === 'list' ? 'true' : 'false') + '">' + ICONS.list + '列表</button>' +
+            '<button type="button" class="layout-btn' + (layout === 'cards' ? ' active' : '') + '" data-testid="layout-cards" aria-pressed="' + (layout === 'cards' ? 'true' : 'false') + '">' + ICONS.grid + '卡片</button>' +
+          '</div>' +
+        '</div>' +
+        (cards
+          ? '<div class="private-grid' + (layout === 'list' ? ' list-layout' : '') + '">' + cards + '</div>'
+          : '<div class="home-empty" data-testid="home-empty">' + (filter === 'unread' ? '暂无未读私聊' : '还没有私聊') + '</div>');
+    }
     return '<div class="home-view" data-testid="home" data-layout="' + esc(layout) + '">' +
       '<div class="home-scroll" data-testid="home-scroll">' +
         '<header class="home-head">' +
@@ -377,41 +429,26 @@
             '<span class="brand-mark">' + ICONS.blossom + '</span>' +
             '<span class="brand-name">Sakura</span>' +
             '<span class="brand-sub">樱璃小筑</span>' +
-            '<span class="brand-avatar" aria-hidden="true">' + ICONS.profile + '</span>' +
+            '<button type="button" class="brand-avatar" data-action="profile" aria-label="我的与设置">' + ICONS.profile + '</button>' +
           '</div>' +
-          '<div class="tabs" aria-hidden="true">' +
-            '<span class="tab active">全部</span>' +
-            '<span class="tab">未读 <b>' + home.unreadTotal + '</b></span>' +
-            '<span class="tab">群聊</span>' +
-            '<span class="tab">私聊</span>' +
+          '<div class="tabs" role="tablist" aria-label="聊天筛选">' +
+            tabBtn('all', '全部') +
+            tabBtn('unread', unreadLabel) +
+            tabBtn('group', '群聊') +
+            tabBtn('private', '私聊') +
           '</div>' +
         '</header>' +
         loadBanner +
-        '<div class="group-entry" data-testid="group-entry" role="button" tabindex="0" aria-label="进入置顶群聊 樱璃小筑">' +
-          '<div class="group-copy">' +
-            '<span class="pin-chip">' + ICONS.pin + '置顶群聊</span>' +
-            '<h1 class="group-title">樱璃小筑</h1>' +
-            '<p class="group-summary">' + esc(speaker + home.group.lastText) + '</p>' +
-            '<span class="group-open">进入群聊 ' + ICONS.chevronRight + '</span>' +
-          '</div>' +
-          '<div class="group-cover" data-testid="group-cover">' + cover + '</div>' +
-          (home.group.unread > 0 ? '<span class="badge group-badge" data-testid="group-unread">' + home.group.unread + '</span>' : '') +
-        '</div>' +
-        '<div class="recent-head">' +
-          '<h2>最近私聊</h2>' +
-          '<div class="layout-toggle" role="group" aria-label="私聊布局">' +
-            '<button type="button" class="layout-btn' + (layout === 'list' ? ' active' : '') + '" data-testid="layout-list" aria-pressed="' + (layout === 'list' ? 'true' : 'false') + '">' + ICONS.list + '列表</button>' +
-            '<button type="button" class="layout-btn' + (layout === 'cards' ? ' active' : '') + '" data-testid="layout-cards" aria-pressed="' + (layout === 'cards' ? 'true' : 'false') + '">' + ICONS.grid + '卡片</button>' +
-          '</div>' +
-        '</div>' +
-        '<div class="private-grid' + (layout === 'list' ? ' list-layout' : '') + '">' + cards + '</div>' +
+        (showGroup ? groupEntry : '') +
+        (!showGroup && filter === 'unread' ? '<div class="home-empty" data-testid="home-empty">暂无未读消息</div>' : '') +
+        privatesSection +
       '</div>' +
       '<nav class="floating-nav" data-testid="floating-nav" aria-label="主导航">' +
-        '<span class="nav-item active">' + ICONS.home + '</span>' +
-        '<span class="nav-item">' + ICONS.grid + '</span>' +
-        '<span class="nav-item plus">' + ICONS.plus + '</span>' +
-        '<span class="nav-item">' + ICONS.compass + '</span>' +
-        '<span class="nav-item">' + ICONS.profile + '</span>' +
+        '<button type="button" class="nav-item active" data-action="nav-home" aria-label="首页">' + ICONS.home + '</button>' +
+        '<button type="button" class="nav-item" data-action="nav-grid" aria-label="全部会话">' + ICONS.grid + '</button>' +
+        '<button type="button" class="nav-item plus" data-action="nav-plus" aria-label="新聊天">' + ICONS.plus + '</button>' +
+        '<button type="button" class="nav-item" data-action="nav-compass" aria-label="状态与用量">' + ICONS.compass + '</button>' +
+        '<button type="button" class="nav-item" data-action="nav-profile" aria-label="我的与设置">' + ICONS.profile + '</button>' +
       '</nav>' +
     '</div>';
   }
@@ -474,6 +511,7 @@
       textScale: 1,
       inputGuard: false,
       homeScrollTop: 0,
+      homeFilter: 'all',
       scrollAnchor: null,
       viewType: null,
       convId: null,
@@ -492,6 +530,7 @@
       prevListScrollTop: null,
       focusSnapshot: null,
       pendingFocusTestId: null,
+      sheetEl: null,
       unsub: null
     };
 
@@ -509,6 +548,246 @@
       state.composer = null;
       state.recipientHtml = null;
       state.prevListScrollTop = null;
+    }
+
+    /* ───────────────────────── 弹层：聊天详情 / 全部会话 / 状态用量 / 我的 ───────────────────────── */
+
+    function closeSheet() {
+      if (state.sheetEl && state.sheetEl.parentNode) state.sheetEl.parentNode.removeChild(state.sheetEl);
+      state.sheetEl = null;
+    }
+
+    function setSheetBody(html) {
+      if (!state.sheetEl) return;
+      var body = state.sheetEl.querySelector('.sheet-body');
+      if (body) body.innerHTML = html;
+    }
+
+    function handleSheetClick(event) {
+      var node = event.target;
+      if (!node || !node.closest) return;
+      var el = node.closest('[data-sheet-action]');
+      if (!el) return;
+      var action = el.getAttribute('data-sheet-action');
+      if (action === 'close') { closeSheet(); return; }
+      if (action === 'refresh') {
+        closeSheet();
+        try {
+          var promise = engine.sync();
+          if (promise && typeof promise.catch === 'function') promise.catch(function () {});
+        } catch (e) { /* 同步失败由引擎提示 */ }
+        return;
+      }
+      if (action === 'usage') { openUsageSheet(); return; }
+      if (action === 'all-sessions') { openHistorySheet(); return; }
+      if (action === 'open-conversation') {
+        var convId = el.getAttribute('data-conv-id');
+        closeSheet();
+        if (convId) engine.openConversation(convId);
+        return;
+      }
+      if (action === 'switch-session' || action === 'open-session') {
+        var memberId = el.getAttribute('data-member-id');
+        var sessionId = el.getAttribute('data-session-id');
+        if (!memberId || !sessionId) return;
+        var original = el.innerHTML;
+        el.disabled = true;
+        el.textContent = '正在加载历史对话…';
+        loadSession(memberId, sessionId).then(function () {
+          closeSheet();
+        }, function () {
+          if (state.sheetEl && el.isConnected) {
+            el.disabled = false;
+            el.innerHTML = original;
+          }
+          setSheetBody('<p class="sheet-note">历史对话加载失败，请稍后重试。</p>');
+        });
+      }
+    }
+
+    function openSheet(title, bodyHtml) {
+      closeSheet();
+      var wrap = document.createElement('div');
+      wrap.className = 'app-sheet';
+      wrap.setAttribute('data-testid', 'app-sheet');
+      wrap.innerHTML = '<div class="sheet-scrim" data-sheet-action="close"></div>' +
+        '<div class="sheet-card" role="dialog" aria-modal="true" aria-label="' + esc(title) + '">' +
+          '<div class="sheet-head"><h2>' + esc(title) + '</h2>' +
+            '<button type="button" class="sheet-close" data-sheet-action="close" aria-label="关闭">×</button></div>' +
+          '<div class="sheet-body">' + bodyHtml + '</div>' +
+        '</div>';
+      wrap.addEventListener('click', handleSheetClick);
+      shell.appendChild(wrap);
+      state.sheetEl = wrap;
+      return wrap;
+    }
+
+    function loadSession(memberId, sessionId) {
+      var service = options.service;
+      if (!service || typeof service.openSession !== 'function') {
+        return Promise.reject(new Error('unsupported'));
+      }
+      return service.openSession(memberId, sessionId).then(function (list) {
+        engine.replaceMessages(memberId, list || []);
+        var view = engine.view();
+        if (view.name !== 'conversation' || view.conversationId !== memberId) {
+          engine.openConversation(memberId);
+        }
+      });
+    }
+
+    function openChatMenu() {
+      var view = engine.view();
+      if (!view || view.name !== 'conversation') return;
+      var convId = view.conversationId;
+      var service = options.service;
+      var actions = '<div class="sheet-actions">' +
+        '<button type="button" class="sheet-btn" data-sheet-action="refresh">刷新聊天</button>' +
+        '<button type="button" class="sheet-btn" data-sheet-action="usage">状态与用量</button>' +
+        '<button type="button" class="sheet-btn" data-sheet-action="all-sessions">全部会话</button>' +
+      '</div>';
+      if (convId === 'group') {
+        openSheet('樱璃小筑 · 群聊详情',
+          '<div class="sheet-section"><h3>群聊</h3><p class="sheet-note">五姐妹群聊；本地记录最多保留 300 条。</p></div>' +
+          '<div class="sheet-section"><h3>操作</h3>' + actions + '</div>');
+        return;
+      }
+      openSheet((NAME[convId] || convId) + ' · 聊天详情',
+        '<div class="sheet-section"><h3>历史对话</h3><div class="sheet-sessions" data-testid="chat-sessions"><p class="sheet-note">加载中…</p></div></div>' +
+        '<div class="sheet-section"><h3>操作</h3>' + actions + '</div>');
+      var bodyEl = state.sheetEl && state.sheetEl.querySelector('[data-testid="chat-sessions"]');
+      if (!bodyEl) return;
+      if (!service || typeof service.listSessions !== 'function') {
+        bodyEl.innerHTML = '<p class="sheet-note">演示模式不支持切换历史对话</p>';
+        return;
+      }
+      service.listSessions(convId).then(function (sessions) {
+        if (!state.sheetEl || !bodyEl.isConnected) return;
+        var current = typeof service.currentSession === 'function' ? service.currentSession(convId) : null;
+        if (!sessions.length) {
+          bodyEl.innerHTML = '<p class="sheet-note">还没有历史对话</p>';
+          return;
+        }
+        bodyEl.innerHTML = sessions.map(function (s) {
+          var active = current && s.id === current;
+          return '<button type="button" class="session-btn' + (active ? ' active' : '') + '" data-sheet-action="switch-session" data-member-id="' + esc(convId) + '" data-session-id="' + esc(s.id) + '">' +
+            '<span class="session-title">' + esc((s.isPrimary ? '主聊天 · ' : '') + (s.title || '未命名对话')) + (active ? ' · 当前' : '') + '</span>' +
+            '<span class="session-meta">' + (s.archived ? '已归档 · ' : '') + esc(formatDateTime(s.updatedAt) || '') + '</span>' +
+          '</button>';
+        }).join('');
+      }, function () {
+        if (state.sheetEl && bodyEl.isConnected) bodyEl.innerHTML = '<p class="sheet-note">历史对话加载失败，请稍后重试</p>';
+      });
+    }
+
+    function openHistorySheet() {
+      var service = options.service;
+      openSheet('会话与历史', '<div class="sheet-loading">正在读取全部会话…</div>');
+      var bodyEl = state.sheetEl && state.sheetEl.querySelector('.sheet-body');
+      if (!bodyEl) return;
+      var groupBtn = '<div class="sheet-section"><h3>群聊</h3><button type="button" class="session-btn" data-sheet-action="open-conversation" data-conv-id="group">' +
+        '<span class="session-title">樱璃小筑 · 五姐妹群聊</span><span class="session-meta">进入群聊</span></button></div>';
+      if (!service || typeof service.listSessions !== 'function') {
+        var fallback = ORDER.map(function (id) {
+          return '<button type="button" class="session-btn" data-sheet-action="open-conversation" data-conv-id="' + esc(id) + '">' +
+            '<span class="session-title">' + esc(NAME[id]) + '</span><span class="session-meta">进入私聊</span></button>';
+        }).join('');
+        bodyEl.innerHTML = groupBtn + '<div class="sheet-section"><h3>成员</h3><div class="sheet-sessions">' + fallback + '</div></div>';
+        return;
+      }
+      Promise.all(ORDER.map(function (id) {
+        return service.listSessions(id).then(function (list) {
+          return { id: id, list: list || [] };
+        }, function () {
+          return { id: id, list: [], failed: true };
+        });
+      })).then(function (results) {
+        if (!state.sheetEl || !bodyEl.isConnected) return;
+        var html = groupBtn;
+        results.forEach(function (r) {
+          var current = typeof service.currentSession === 'function' ? service.currentSession(r.id) : null;
+          var sessions = r.list.map(function (s) {
+            var active = current && s.id === current;
+            return '<button type="button" class="session-btn' + (active ? ' active' : '') + '" data-sheet-action="open-session" data-member-id="' + esc(r.id) + '" data-session-id="' + esc(s.id) + '">' +
+              '<span class="session-title">' + esc((s.isPrimary ? '主聊天 · ' : '') + (s.title || '未命名对话')) + (active ? ' · 当前' : '') + '</span>' +
+              '<span class="session-meta">' + (s.archived ? '已归档 · ' : '') + esc(formatDateTime(s.updatedAt) || '') + '</span>' +
+            '</button>';
+          }).join('');
+          html += '<div class="sheet-section"><h3>' + esc(NAME[r.id] || r.id) + (r.failed ? ' · 加载失败' : '') + '</h3>' +
+            '<div class="sheet-sessions">' + (sessions || '<p class="sheet-note">还没有历史对话</p>') + '</div></div>';
+        });
+        bodyEl.innerHTML = html;
+      });
+    }
+
+    function openUsageSheet() {
+      var service = options.service;
+      openSheet('状态与用量', '<div class="sheet-loading">正在加载状态与 token 用量…</div>');
+      if (!service || typeof service.statusBoard !== 'function') {
+        setSheetBody('<p class="sheet-note">当前模式暂不支持读取用量（需要连接真实后端）。</p>');
+        return;
+      }
+      service.statusBoard().then(function (data) {
+        if (!state.sheetEl) return;
+        data = data || {};
+        var board = Array.isArray(data.board) ? data.board : [];
+        var html = '<div class="sheet-section"><h3>账号额度与 token 用量</h3>';
+        html += board.map(function (b) {
+          var name = b.name || NAME[b.id] || b.id || '';
+          var q = b.quota;
+          var quotaLine = q ? [q.planLabel, q.value, q.subtext].filter(Boolean).join(' · ') : '暂无额度数据';
+          var used = q && q.usedPercent != null ? Number(q.usedPercent) : null;
+          var bar = used != null && isFinite(used)
+            ? '<div class="quota-bar"><i style="width:' + Math.max(0, Math.min(100, 100 - used)) + '%"></i></div>'
+            : '';
+          return '<div class="usage-row">' +
+            '<div class="usage-head"><b>' + esc(name) + '</b><span>' + esc(b.hasCookie === false ? '未导入 Cookie' : (b.recent && b.recent.title ? b.recent.title : '已连接')) + '</span></div>' +
+            '<div class="usage-quota">' + esc(quotaLine) + (b.sessionCount != null ? ' · ' + esc(String(b.sessionCount)) + ' 个对话' : '') + '</div>' + bar +
+          '</div>';
+        }).join('') || '<p class="sheet-note">暂无状态数据</p>';
+        html += '</div>';
+        var days = Array.isArray(data.usage) ? data.usage : [];
+        var totalSends = 0;
+        var byMember = {};
+        days.forEach(function (day) {
+          ORDER.forEach(function (id) {
+            var entry = day && day[id];
+            var sends = entry && Number(entry.sends) || 0;
+            totalSends += sends;
+            byMember[id] = (byMember[id] || 0) + sends;
+          });
+        });
+        html += '<div class="sheet-section"><h3>近 14 天发送量</h3>' +
+          '<div class="usage-quota">共 ' + totalSends + ' 条回复</div>' +
+          '<div class="sheet-sessions">' +
+          ORDER.map(function (id) {
+            return '<div class="usage-quota">' + esc(NAME[id]) + '：' + (byMember[id] || 0) + ' 条</div>';
+          }).join('') +
+          '</div>' +
+          (days.length ? '<p class="sheet-note">最近记录：' + esc(days.slice(-7).map(function (d) { return d.day || ''; }).join('、')) + '</p>' : '') +
+        '</div>';
+        var memoryCards = data.memoryCards == null ? 0 : data.memoryCards;
+        var openTasks = data.openTasks == null ? 0 : data.openTasks;
+        var favorites = data.favorites == null ? 0 : data.favorites;
+        var scheduled = data.scheduled == null ? 0 : data.scheduled;
+        html += '<div class="sheet-section"><h3>其他</h3><p class="sheet-note">记忆卡 ' + esc(String(memoryCards)) +
+          ' 张 · 未完成任务 ' + esc(String(openTasks)) + ' 张 · 收藏 ' + esc(String(favorites)) +
+          ' 条 · 定时消息 ' + esc(String(scheduled)) + ' 条</p></div>';
+        setSheetBody(html);
+      }, function () {
+        if (state.sheetEl) setSheetBody('<p class="sheet-note">状态与用量加载失败，请检查网络或登录状态后重试。</p>');
+      });
+    }
+
+    function openProfileSheet() {
+      openSheet('我的',
+        '<div class="sheet-section"><h3>樱璃小筑 · iPhone</h3><p class="sheet-note">原生 iOS 壳 · 当前会话与群聊记录保存在本机。</p></div>' +
+        '<div class="sheet-section"><h3>操作</h3><div class="sheet-actions">' +
+          '<button type="button" class="sheet-btn" data-sheet-action="refresh">刷新全部会话</button>' +
+          '<button type="button" class="sheet-btn" data-sheet-action="all-sessions">全部会话</button>' +
+          '<button type="button" class="sheet-btn" data-sheet-action="usage">状态与用量</button>' +
+          '<button type="button" class="sheet-btn" data-sheet-action="close">关闭</button>' +
+        '</div></div>');
     }
 
     /* ───────────────────────── 焦点与滚动 ───────────────────────── */
@@ -561,7 +840,7 @@
         screen.innerHTML = lockedHomeHtml(home.layout);
         return;
       }
-      screen.innerHTML = homeHtml(home);
+      screen.innerHTML = homeHtml(home, state.homeFilter);
       state.avatarStore.fillAll();
       var scroller = screen.querySelector('[data-testid="home-scroll"]');
       if (scroller) scroller.scrollTop = state.homeScrollTop || 0;
@@ -649,7 +928,7 @@
     }
 
     function updateMessageNode(entry, m, isGroup) {
-      var mediaKey = m.media ? JSON.stringify(m.media) : '';
+      var mediaRef = m.media || null;
       var namesKey = m.recipientNames && m.recipientNames.length
         ? m.recipientNames.join('\u0001') : '';
       var v = entry.view;
@@ -672,7 +951,7 @@
           v.isGroup === !!isGroup &&
           v.recipientNamesKey === namesKey &&
           v.mode === (m.mode || null) &&
-          v.mediaKey === mediaKey &&
+          v.mediaRef === mediaRef &&
           v.id === (m.id || null)) return;
       entry.el.setAttribute('data-role', m.role);
       entry.el.setAttribute('data-member-id', m.role === 'assistant' ? (m.memberId || '') : '');
@@ -702,7 +981,7 @@
         isGroup: !!isGroup,
         recipientNamesKey: namesKey,
         mode: m.mode || null,
-        mediaKey: mediaKey,
+        mediaRef: mediaRef,
         id: m.id || null
       };
     }
@@ -921,6 +1200,25 @@
       var testid = el.getAttribute('data-testid') || '';
       var action = el.getAttribute('data-action') || '';
 
+      if (el.hasAttribute && el.hasAttribute('data-home-tab')) {
+        state.homeFilter = el.getAttribute('data-home-tab') || 'all';
+        if (engine.view().name === 'home') updateHomeDom();
+        return;
+      }
+      if (action === 'chat-menu') { openChatMenu(); return; }
+      if (action === 'nav-home') { closeSheet(); engine.goHome(); return; }
+      if (action === 'nav-grid') { openHistorySheet(); return; }
+      if (action === 'nav-plus') {
+        closeSheet();
+        var currentView = engine.view();
+        if (currentView.name !== 'conversation' || currentView.conversationId !== 'group') {
+          engine.openConversation('group');
+        }
+        engine.openPanel();
+        return;
+      }
+      if (action === 'nav-compass') { openUsageSheet(); return; }
+      if (action === 'nav-profile' || action === 'profile') { openProfileSheet(); return; }
       if (action === 'lookup') { engine.lookup(el.getAttribute('data-id')); return; }
       if (action === 'retry') { engine.retry(el.getAttribute('data-id')); return; }
       if (action === 'unlock') { engine.unlock(); return; }
@@ -934,7 +1232,7 @@
         if (promise && typeof promise.catch === 'function') promise.catch(function () {});
         return;
       }
-      if (testid === 'chat-back') { engine.goHome(); return; }
+      if (testid === 'chat-back') { closeSheet(); engine.goHome(); return; }
       if (testid === 'send-button') { engine.send(); return; }
       if (testid === 'recipient-button') {
         var view = engine.view();
@@ -1056,6 +1354,7 @@
       if (!isFinite(value) || value < 0) value = 0;
       state.keyboardInset = value;
       shell.style.setProperty('--keyboard-inset', value + 'px');
+      shell.classList.toggle('keyboard-open', value > 0);
       if (state.viewType === 'conversation' && state.listEl) {
         var snap = engine.conversation(state.convId);
         if (snap && snap.atBottom) state.listEl.scrollTop = state.listEl.scrollHeight;

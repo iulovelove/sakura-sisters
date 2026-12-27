@@ -6,7 +6,7 @@ final class StorageBridge {
     static let shared = StorageBridge()
     private let defaults = UserDefaults.standard
     private let prefix = "sakura.storage."
-    private let allowedKeys: Set<String> = ["sakura.iphone.group.v1"]
+    private let allowedKeys: Set<String> = ["sakura.iphone.group.v1", "sakura.iphone.sessions"]
 
     func seedJSON() -> String {
         var seed: [String: String] = [:]
@@ -59,10 +59,41 @@ final class CookieBridge {
                 defaults.set(value, forKey: key)
             }
         }
+        syncWebCookie()
     }
 
     func clear() {
         defaults.removeObject(forKey: key)
+        syncWebCookie()
+    }
+
+    /// 把登录 Cookie 同步到 WKWebView 的 Cookie Store，让页面里的
+    /// <img>/<audio>/<video> 直接请求同域媒体接口时也能带上登录态。
+    func syncWebCookie() {
+        guard let token = defaults.string(forKey: key), !token.isEmpty else {
+            DispatchQueue.main.async {
+                let store = WKWebsiteDataStore.default().httpCookieStore
+                store.getAllCookies { cookies in
+                    for cookie in cookies where cookie.name == "sisters_session" &&
+                        cookie.domain.contains("sisters.sssuper.xyz") {
+                        store.delete(cookie, completionHandler: nil)
+                    }
+                }
+            }
+            return
+        }
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .name: "sisters_session",
+            .value: token,
+            .domain: "sisters.sssuper.xyz",
+            .path: "/",
+            .secure: "TRUE"
+        ]
+        props[HTTPCookiePropertyKey(rawValue: "SameSite")] = "None"
+        guard let cookie = HTTPCookie(properties: props) else { return }
+        DispatchQueue.main.async {
+            WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie, completionHandler: nil)
+        }
     }
 }
 
@@ -275,7 +306,14 @@ final class SSEStream: NSObject, URLSessionDataDelegate {
                     dataLines.append(String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces))
                 }
             }
-            if dataLines.isEmpty { continue }
+            if dataLines.isEmpty {
+                if frame.hasPrefix(":") {
+                    // 服务端每 15 秒发 : ping；转成心跳让网页重置“无进度”计时，
+                    // 避免长工具任务超过 60 秒被误判为“尚未确认送达”。
+                    bridge?.emitSSE(id: id, event: "heartbeat", data: "{}")
+                }
+                continue
+            }
             bridge?.emitSSE(id: id, event: event, data: dataLines.joined(separator: "\n"))
         }
         if start > buffer.startIndex {

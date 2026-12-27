@@ -30,6 +30,12 @@ struct SakuraWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.keyboardDismissMode = .interactive
+        // 页面内部自己滚动（home-scroll / message-list）；禁用外层 WKWebView 滚动，
+        // 避免 iOS 在键盘弹出时自动滚动/偏移整页，导致输入框跑到顶部、页面错位。
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.scrollView.alwaysBounceVertical = false
+        webView.scrollView.showsVerticalScrollIndicator = false
         webView.isOpaque = false
         let background = UIColor(red: 0.067, green: 0.067, blue: 0.067, alpha: 1)
         webView.backgroundColor = background
@@ -38,6 +44,7 @@ struct SakuraWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = false
         bridge.attach(webView: webView)
         context.coordinator.webView = webView
+        CookieBridge.shared.syncWebCookie()
 
         if let webDir = Bundle.main.resourceURL?.appendingPathComponent("Web"),
            let appHTML = Bundle.main.url(forResource: "app", withExtension: "html", subdirectory: "Web") {
@@ -68,6 +75,7 @@ struct SakuraWebView: UIViewRepresentable {
             let center = NotificationCenter.default
             let names: [Notification.Name] = [
                 UIResponder.keyboardWillChangeFrameNotification,
+                UIResponder.keyboardDidChangeFrameNotification,
                 UIResponder.keyboardWillHideNotification
             ]
             for name in names {
@@ -89,6 +97,9 @@ struct SakuraWebView: UIViewRepresentable {
                 let overlap = max(0, webFrame.maxY - keyboardFrame.minY)
                 inset = max(0, overlap - webView.safeAreaInsets.bottom)
             }
+            webView.scrollView.contentInset = .zero
+            webView.scrollView.scrollIndicatorInsets = .zero
+            webView.scrollView.setContentOffset(.zero, animated: false)
             if abs(inset - lastInset) < 0.5 { return }
             lastInset = inset
             let js = "if (window.__iphoneApp && window.__iphoneApp.setKeyboardInset) { window.__iphoneApp.setKeyboardInset(\(Int(inset.rounded()))); }"

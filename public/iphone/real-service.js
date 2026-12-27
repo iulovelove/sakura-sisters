@@ -18,6 +18,7 @@
   var MEMBERS = ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue'];
   var NAMES = { takagi: 'Takagi', moli: '墨璃', xiaolin: '小凛', lingshuang: '凌霜', mingyue: '溟月' };
   var GROUP_KEY = 'sakura.iphone.group.v1';
+  var SESSION_KEY = 'sakura.iphone.sessions';
 
   /* ───────────────────────── 存储（localStorage / 原生 UserDefaults） ───────────────────────── */
 
@@ -48,6 +49,19 @@
     if (nativeChannel) {
       try { nativeChannel.postMessage({ type: 'storage', key: key, value: value }); } catch (e) {}
     }
+  }
+
+  function loadSessionStore() {
+    var raw = storageGet(SESSION_KEY);
+    if (!raw) return {};
+    try {
+      var obj = JSON.parse(raw);
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+    } catch (e) { return {}; }
+  }
+
+  function saveSessionStore(store) {
+    try { storageSet(SESSION_KEY, JSON.stringify(store || {})); } catch (e) {}
   }
 
   /* ───────────────────────── 原生桥回调 ───────────────────────── */
@@ -250,17 +264,69 @@
       sessions.find(function (s) { return !s.archived; }) || sessions[0];
   }
 
+  function mediaUrlFor(memberId, raw) {
+    var source = raw && raw.source;
+    if (!source) return '';
+    if (source.type === 'data' || source.type === 'local') return source.url || '';
+    var base = nativeChannel ? 'https://sisters.sssuper.xyz' : '';
+    if (source.type === 'upload') {
+      return source.id ? base + '/api/uploads/' + encodeURIComponent(source.id) + '/content' : '';
+    }
+    var q = 'name=' + encodeURIComponent(raw.name || 'file');
+    if (source.type === 'daemon') q += '&path=' + encodeURIComponent(source.path || '');
+    else if (source.url) q += '&url=' + encodeURIComponent(source.url);
+    else return '';
+    if (raw.fallbackUrl) q += '&fallback=' + encodeURIComponent(raw.fallbackUrl);
+    return base + '/api/accounts/' + encodeURIComponent(memberId) + '/media?' + q;
+  }
+
+  function normalizeMediaItem(memberId, raw) {
+    if (!raw || typeof raw !== 'object' || !raw.source) return null;
+    var mime = raw.mime || '';
+    var name = raw.name || '文件';
+    var kind = raw.kind || '';
+    if (!kind || kind === 'file') {
+      if (/^image\//.test(mime) || /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)$/i.test(name)) kind = 'image';
+      else if (/^video\//.test(mime) || /\.(mp4|m4v|webm|mov|mkv)$/i.test(name)) kind = 'video';
+      else if (/^audio\//.test(mime) || /\.(mp3|wav|ogg|m4a|aac|flac|opus|weba|webm)$/i.test(name)) kind = 'audio';
+      else kind = 'file';
+    }
+    var source = raw.source.type === 'data' ? { type: 'data', url: raw.source.url }
+      : raw.source.type === 'daemon' ? { type: 'daemon', path: raw.source.path }
+      : raw.source.type === 'upload' ? { type: 'upload', id: raw.source.id }
+      : { type: raw.source.type || 'http', url: raw.source.url };
+    var item = {
+      kind: kind, mime: mime, name: name, size: raw.size || null,
+      key: raw.key || null, source: source, fallbackUrl: raw.fallbackUrl || null
+    };
+    item.src = mediaUrlFor(memberId, item);
+    return item;
+  }
+
+  function normalizeMediaList(memberId, rawMedia) {
+    var out = [];
+    if (!Array.isArray(rawMedia)) return out;
+    for (var i = 0; i < rawMedia.length; i++) {
+      var item = normalizeMediaItem(memberId, rawMedia[i]);
+      if (item && item.src) out.push(item);
+    }
+    return out;
+  }
+
   function mapHistoryMessage(memberId, raw, index) {
     if (!raw) return null;
     var isUser = raw.role === 'user';
     var text = typeof raw.text === 'string' ? raw.text : '';
-    if (!text.trim()) return null; // v1 只同步文字消息（媒体/附件暂不显示）
+    var media = normalizeMediaList(memberId, raw.media);
+    if (!text.trim() && !media.length) return null;
     var id;
     if (raw.id != null) id = 'h:' + memberId + ':' + raw.id;
     else id = 'h:' + memberId + ':' + (raw.seq != null ? ('s' + raw.seq) : ('i' + index)) + ':' + (raw.ts || 0);
     var ts = typeof raw.ts === 'number' && isFinite(raw.ts) ? raw.ts : null;
-    if (isUser) return { id: id, role: 'user', text: text, ts: ts };
-    return { id: id, role: 'assistant', memberId: memberId, text: text, ts: ts };
+    var mapped = isUser ? { id: id, role: 'user', text: text, ts: ts }
+      : { id: id, role: 'assistant', memberId: memberId, text: text, ts: ts };
+    if (media.length) mapped.media = media;
+    return mapped;
   }
 
   function normalizeHistory(memberId, rawMessages) {
@@ -369,6 +435,7 @@
       roundRecorded: {},
       groupHistory: null,
       aborters: {},
+      sessionLists: {},
       freshSessions: options.freshSessions === true
     };
 
@@ -394,15 +461,18 @@
       saveGroupHistory(list);
     }
 
-    function recordGroupAssistant(req, text, ts) {
+    function recordGroupAssistant(req, text, ts, mediaList) {
       if (req.conversationId !== 'group') return;
-      if (typeof text !== 'string' || !text.trim()) return;
+      var hasMedia = Array.isArray(mediaList) && mediaList.length > 0;
+      if (typeof text !== 'string') text = '';
+      if (!text.trim() && !hasMedia) return;
       var list = groupHistory();
       var id = 'ga:' + ts + ':' + req.memberId + ':' + (req.stage || 'reply');
       var entry = {
         id: id, role: 'assistant', memberId: req.memberId, stage: req.stage || 'reply',
         text: text, ts: Date.now()
       };
+      if (Array.isArray(mediaList) && mediaList.length) entry.media = mediaList.slice();
       var idx = -1;
       for (var i = 0; i < list.length; i++) { if (list[i].id === id) { idx = i; break; } }
       if (idx >= 0) list[idx] = entry; else list.push(entry);
@@ -414,12 +484,14 @@
         if (forceSessions || !Object.prototype.hasOwnProperty.call(runtime.sessions, memberId)) {
           return apiRequest('GET', '/api/accounts/' + memberId + '/sessions').then(function (sr) {
             var sessions = Array.isArray(sr.sessions) ? sr.sessions : [];
+            runtime.sessionLists[memberId] = sessions;
             var cur = null;
             if (runtime.sessions[memberId]) {
               cur = sessions.find(function (s) { return s.id === runtime.sessions[memberId]; }) || null;
             }
             if (!cur) cur = pickSession(sessions);
             runtime.sessions[memberId] = cur ? cur.id : null;
+            saveSessionStore(runtime.sessions);
             return null;
           }, function (e) {
             if (e && e.code === 'unauthorized') throw e;
@@ -429,8 +501,8 @@
         return null;
       }).then(function () {
         var sid = runtime.sessions[memberId];
-        var q = sid ? ('?session_id=' + encodeURIComponent(sid)) : '';
-        return apiRequest('GET', '/api/accounts/' + memberId + '/history' + q).then(function (hr) {
+        var q = 'limit=200' + (sid ? '&session_id=' + encodeURIComponent(sid) : '');
+        return apiRequest('GET', '/api/accounts/' + memberId + '/history?' + q).then(function (hr) {
           return normalizeHistory(memberId, hr.messages);
         }, function (e) {
           if (e && e.code === 'unauthorized') throw e;
@@ -452,6 +524,7 @@
         clientMsgId: uuid()
       };
       var partial = '';
+      var mediaList = [];
       var closed = false;
       function emit(ev) {
         if (!engine || closed) return;
@@ -463,6 +536,14 @@
           d = d || {};
           if (ev === 'status') {
             emit({ type: 'progress', requestId: req.id });
+          } else if (ev === 'heartbeat') {
+            if (!closed) emit({ type: 'progress', requestId: req.id });
+          } else if (ev === 'media') {
+            var media = normalizeMediaList(req.memberId, [d.media])[0];
+            if (media) {
+              mediaList.push(media);
+              emit({ type: 'media', requestId: req.id, media: media });
+            }
           } else if (ev === 'delta') {
             if (typeof d.text === 'string') {
               partial = d.text;
@@ -470,7 +551,7 @@
             }
           } else if (ev === 'done') {
             var finalText = typeof d.text === 'string' ? d.text : partial;
-            if (isGroup) recordGroupAssistant(req, finalText, ts);
+            if (isGroup) recordGroupAssistant(req, finalText, ts, mediaList);
             emit({ type: 'done', requestId: req.id, text: finalText });
           } else if (ev === 'error') {
             var mapped = mapServerError(d, partial.trim().length > 0);
@@ -480,7 +561,7 @@
               message: mapped.message, retryAfterSec: mapped.retryAfterSec, delivered: mapped.delivered
             });
           }
-          // media / approval 事件暂不在 v1 处理（文本优先；历史里的媒体也暂不展示）
+          // approval 事件暂不在 v1 处理
         },
         onHttpError: function (status, bodyText) {
           var data = {};
@@ -565,11 +646,45 @@
       });
     }
 
+    function listSessions(memberId, force) {
+      if (!force && runtime.sessionLists[memberId]) return Promise.resolve(runtime.sessionLists[memberId]);
+      return apiRequest('GET', '/api/accounts/' + memberId + '/sessions').then(function (sr) {
+        var sessions = Array.isArray(sr.sessions) ? sr.sessions : [];
+        runtime.sessionLists[memberId] = sessions;
+        return sessions;
+      });
+    }
+
+    function currentSession(memberId) {
+      return runtime.sessions[memberId] || null;
+    }
+
+    function openSession(memberId, sessionId) {
+      runtime.sessions[memberId] = sessionId || null;
+      saveSessionStore(runtime.sessions);
+      runtime.sessionLists[memberId] = null;
+      var q = 'limit=200' + (sessionId ? '&session_id=' + encodeURIComponent(sessionId) : '');
+      return apiRequest('GET', '/api/accounts/' + memberId + '/history?' + q).then(function (hr) {
+        return normalizeHistory(memberId, hr.messages);
+      }, function (e) {
+        if (e && e.code === 'unauthorized') notifyAuthExpired();
+        throw e;
+      });
+    }
+
+    function statusBoard() {
+      return apiRequest('GET', '/api/status-board');
+    }
+
     return {
       attach: attach,
       send: send,
       lookup: lookup,
       sync: sync,
+      listSessions: listSessions,
+      currentSession: currentSession,
+      openSession: openSession,
+      statusBoard: statusBoard,
       _runtime: runtime
     };
   }
@@ -600,8 +715,8 @@
         }
         if (!cur) cur = pickSession(sessions);
         sessionStore[id] = cur ? cur.id : null;
-        var q = sessionStore[id] ? ('?session_id=' + encodeURIComponent(sessionStore[id])) : '';
-        var hr = await apiRequest('GET', '/api/accounts/' + id + '/history' + q);
+        var q = 'limit=200' + (sessionStore[id] ? '&session_id=' + encodeURIComponent(sessionStore[id]) : '');
+        var hr = await apiRequest('GET', '/api/accounts/' + id + '/history?' + q);
         return normalizeHistory(id, hr.messages);
       } catch (e) {
         if (e && e.code === 'unauthorized') throw e;
@@ -612,6 +727,7 @@
     }
     var results = await Promise.all(MEMBERS.map(loadMember));
     for (var i = 0; i < MEMBERS.length; i++) history[MEMBERS[i]] = results[i];
+    saveSessionStore(sessionStore);
     if (stats) stats.failed = failed;
     return history;
   }
@@ -806,7 +922,7 @@
   }
 
   function startApp() {
-    var sessionStore = {};
+    var sessionStore = loadSessionStore();
     var stats = { failed: 0 };
     loadAllHistory(sessionStore, stats).then(function (history) {
       // 刚在启动时完整拉过全部历史，无需挂载后立刻重复请求一遍；

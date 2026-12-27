@@ -134,6 +134,18 @@
     if (value == null) return value;
     return JSON.parse(JSON.stringify(value));
   }
+  var mediaSnapshotCache = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+  function snapshotMedia(media) {
+    if (!Array.isArray(media)) return null;
+    if (mediaSnapshotCache) {
+      var cached = mediaSnapshotCache.get(media);
+      if (cached) return cached;
+      var copy = clone(media);
+      mediaSnapshotCache.set(media, copy);
+      return copy;
+    }
+    return clone(media);
+  }
 
   function isActiveStatus(status) {
     return status === 'pending' || status === 'queued';
@@ -157,6 +169,9 @@
     }
     for (var j = 0; j < media.length; j++) {
       if (media[j] && media[j].kind === 'audio') return '[语音]';
+    }
+    for (var k = 0; k < media.length; k++) {
+      if (media[k] && media[k].kind === 'video') return '[视频]';
     }
     return '[附件]';
   }
@@ -471,7 +486,7 @@
           role: 'user',
           text: m.text,
           ts: m.ts,
-          media: m.media ? clone(m.media) : null,
+          media: m.media ? snapshotMedia(m.media) : null,
           targets: m.targets ? m.targets.slice() : null,
           recipientNames: m.recipientNames ? m.recipientNames.slice() : null,
           status: m.status,
@@ -494,7 +509,7 @@
         name: m.name || nameOf(m.memberId),
         text: m.text,
         ts: m.ts,
-        media: m.media ? clone(m.media) : null,
+        media: m.media ? snapshotMedia(m.media) : null,
         stage: m.stage,
         stageLabel: STAGE_LABELS[m.stage] || '回复',
         status: m.status,
@@ -1519,6 +1534,22 @@
             }
           }
         }
+      } else if (type === 'media') {
+        var locM = locateRequest(event.requestId);
+        if (locM && isActiveStatus(locM.slot.status)) {
+          if (event.media && typeof event.media === 'object') {
+            if (!Array.isArray(locM.slot.media)) locM.slot.media = [];
+            locM.slot.media = locM.slot.media.concat([clone(event.media)]);
+            locM.slot.ts = clock.now();
+            locM.slot.act = ++state.actSeq;
+            markContentUnread(locM.conv, locM.slot);
+            if (locM.conv.atBottom === false) locM.conv.newMessageEntry = '新消息';
+            noteLiveContent(locM.conv);
+            resetTimer(locM.conv, locM.slot);
+          } else {
+            markAbnormal(locM.conv, locM.slot);
+          }
+        }
       } else if (type === 'progress') {
         var locP = locateRequest(event.requestId);
         if (locP && locP.slot.status === 'pending') resetTimer(locP.conv, locP.slot);
@@ -1534,7 +1565,8 @@
           } else {
             clearSlotTimer(slotD);
             var finalText = rawDoneText !== undefined && rawDoneText !== null && rawDoneText.trim() !== '' ? rawDoneText : slotD.text;
-            if (typeof finalText === 'string' && finalText.trim() !== '') {
+            var doneHasMedia = Array.isArray(slotD.media) && slotD.media.length > 0;
+            if (typeof finalText === 'string' && (finalText.trim() !== '' || doneHasMedia)) {
               slotD.text = finalText;
               slotD.ts = clock.now();
               slotD.act = ++state.actSeq;
@@ -2283,6 +2315,26 @@
         if (!conv) return false;
         normalizeWindow(conv);
         return conv.windowStart > 0;
+      },
+      replaceMessages: function (convId, list) {
+        var conv = convOf(convId);
+        if (!conv) return false;
+        var messages = [];
+        var rawList = Array.isArray(list) ? list : [];
+        for (var i = 0; i < rawList.length; i++) {
+          var m = normalizeSeedMessage(convId, conv.isGroup, rawList[i]);
+          if (m) messages.push(m);
+        }
+        conv.messages = messages;
+        conv.windowStart = null;
+        conv.windowCount = null;
+        conv.atBottom = true;
+        conv.newMessageEntry = null;
+        conv.notice = null;
+        conv.unreadReplyIds = {};
+        state.unread[convId] = 0;
+        notify();
+        return true;
       },
       sync: function () { return runSync(); },
       onForeground: function () { return runSync(); },

@@ -3,6 +3,7 @@
 const assert = require('assert');
 
 const real = require('../public/iphone/real-service.js');
+const Engine = require('../public/iphone/engine');
 
 const ALL = ['takagi', 'moli', 'xiaolin', 'lingshuang', 'mingyue'];
 
@@ -46,6 +47,21 @@ async function run() {
   const mB = real.mapHistoryMessage('moli', { role: 'user', text: 'b', ts: 2 }, 1);
   assert.strictEqual(mA.id, 'h:moli:i0:1');
   assert.strictEqual(mB.id, 'h:moli:i1:2');
+  // 图片/语音/视频媒体消息不再被丢弃，并生成可请求的媒体地址
+  const mMedia = real.mapHistoryMessage('moli', {
+    role: 'assistant', text: '', ts: 1700000002000,
+    media: [{ kind: 'video', mime: 'video/mp4', name: 'clip.mp4',
+      source: { type: 'daemon', path: 'workspace/clip.mp4' }, key: 'k-video' }]
+  }, 2);
+  assert.ok(mMedia && mMedia.media && mMedia.media.length === 1, '纯媒体回复应保留');
+  assert.strictEqual(mMedia.media[0].kind, 'video');
+  assert.ok(mMedia.media[0].src.includes('/api/accounts/moli/media?'), '媒体应生成媒体代理 URL');
+  const mAudio = real.mapHistoryMessage('moli', {
+    role: 'assistant', text: '', ts: 1700000003000,
+    media: [{ kind: 'audio', mime: 'audio/mp4', name: 'voice.m4a',
+      source: { type: 'daemon', path: 'workspace/voice.m4a' } }]
+  }, 3);
+  assert.ok(mAudio && mAudio.media[0].kind === 'audio');
   const norm = real.normalizeHistory('moli', [
     { role: 'assistant', text: '图片', media: [] },
     { role: 'assistant', text: '' },
@@ -165,6 +181,7 @@ async function run() {
         'event: status\ndata: {"state":"thinking"}\n\n',
         'event: delta\ndata: {"text":"你"}\n\n',
         'event: delta\ndata: {"text":"你好"}\n\n',
+        'event: media\ndata: {"media":{"kind":"audio","mime":"audio/mp4","name":"voice.m4a","source":{"type":"daemon","path":"workspace/voice.m4a"}}}\n\n',
         ': ping\n\n',
         'event: done\ndata: {"text":"你好呀","incomplete":false}\n\n'
       ]),
@@ -194,8 +211,11 @@ async function run() {
     service.send({ id: 'req-1', conversationId: 'moli', memberId: 'moli', stage: 'reply', text: '在吗', prompt: '在吗' });
     await waitFor(() => received.some(e => e.type === 'done' && e.requestId === 'req-1'));
     assert.deepStrictEqual(received.filter(e => e.requestId === 'req-1').map(e => e.type),
-      ['progress', 'chunk', 'chunk', 'done']);
+      ['progress', 'chunk', 'chunk', 'media', 'done']);
     assert.strictEqual(received.find(e => e.type === 'done').text, '你好呀');
+    const mediaEv = received.find(e => e.type === 'media' && e.requestId === 'req-1');
+    assert.ok(mediaEv && mediaEv.media.kind === 'audio' && mediaEv.media.src.includes('/api/accounts/moli/media?'),
+      'SSE media 事件应映射为可播放媒体');
     const chatCall = calls.find(c => c.url === '/api/accounts/moli/chat');
     assert.strictEqual(chatCall.body.sessionId, 'sess-moli');
     assert.strictEqual(chatCall.body.text, '在吗');
@@ -257,7 +277,7 @@ async function run() {
       ] }; }
     };
     routes['GET /api/accounts/moli/sessions'] = jsonResponse({ sessions: [{ id: 'sess-moli', isPrimary: true }] });
-    routes['GET /api/accounts/moli/history?session_id=sess-moli'] = jsonResponse({ messages: [
+    routes['GET /api/accounts/moli/history?limit=200&session_id=sess-moli'] = jsonResponse({ messages: [
       { role: 'assistant', text: '半句', ts: Date.now() - 1000 },
       { role: 'assistant', text: '半句后面的完整回复', ts: Date.now() }
     ] });
@@ -271,14 +291,14 @@ async function run() {
     assert.strictEqual(lk.text, '半句后面的完整回复');
     // 找不到 / 网络失败
     received.length = 0;
-    routes['GET /api/accounts/moli/history?session_id=sess-moli'] = jsonResponse({ messages: [
+    routes['GET /api/accounts/moli/history?limit=200&session_id=sess-moli'] = jsonResponse({ messages: [
       { role: 'assistant', text: '半句', ts: Date.now() - 1000 }
     ] });
     lookupService.lookup({ id: 'lk-2', conversationId: 'moli', memberId: 'moli', requestId: 'old-req', text: '半句' });
     await waitFor(() => received.some(e => e.type === 'lookupResult' && e.lookupId === 'lk-2'));
     assert.strictEqual(received.find(e => e.lookupId === 'lk-2').status, 'not_found');
     received.length = 0;
-    routes['GET /api/accounts/moli/history?session_id=sess-moli'] = () => Promise.reject(new Error('boom'));
+    routes['GET /api/accounts/moli/history?limit=200&session_id=sess-moli'] = () => Promise.reject(new Error('boom'));
     lookupService.lookup({ id: 'lk-3', conversationId: 'moli', memberId: 'moli', requestId: 'old-req', text: '半句' });
     await waitFor(() => received.some(e => e.type === 'lookupResult' && e.lookupId === 'lk-3'));
     assert.strictEqual(received.find(e => e.lookupId === 'lk-3').status, 'network_error');
@@ -287,7 +307,7 @@ async function run() {
     received.length = 0;
     for (const id of ALL) {
       routes['GET /api/accounts/' + id + '/sessions'] = () => jsonResponse({ sessions: [{ id: 's-' + id, isPrimary: true }] });
-      routes['GET /api/accounts/' + id + '/history?session_id=s-' + id] = () => jsonResponse({ messages: [
+      routes['GET /api/accounts/' + id + '/history?limit=200&session_id=s-' + id] = () => jsonResponse({ messages: [
         { role: 'user', text: '旧问题', ts: 1000 },
         { role: 'assistant', text: '旧回复', ts: 2000 }
       ] });
@@ -330,6 +350,88 @@ async function run() {
     const result4 = await s3.sync();
     assert.strictEqual(result4.ok, false);
     assert.strictEqual(expired, 1);
+
+    /* ── 8.5 多会话切换、状态用量与引擎媒体/换会话 ── */
+    routes['GET /api/accounts/takagi/sessions'] = jsonResponse({ sessions: [
+      { id: 'sess-1', title: '主聊天', isPrimary: true, updatedAt: 1700000000000 },
+      { id: 'sess-2', title: '旁聊', updatedAt: 1700000001000 }
+    ] });
+    routes['GET /api/accounts/takagi/history?limit=200&session_id=sess-1'] = jsonResponse({ messages: [
+      { role: 'user', text: '主聊天问题' }
+    ] });
+    routes['GET /api/accounts/takagi/history?limit=200&session_id=sess-2'] = jsonResponse({ messages: [
+      { role: 'user', text: '旁聊问题' },
+      { role: 'assistant', text: '旁聊回答' }
+    ] });
+    routes['GET /api/status-board'] = jsonResponse({
+      board: [{ id: 'takagi', name: 'Takagi', hasCookie: true,
+        quota: { planLabel: 'Pro', value: '80%', subtext: '额度', usedPercent: 20 },
+        sessionCount: 2, recent: { title: '主聊天' } }],
+      usage: [{ day: '2026-12-27', takagi: { sends: 3, chars: 100 } }],
+      memoryCards: 1, openTasks: 2, favorites: 0, scheduled: 1
+    });
+    const sessionSvc = real.createRealService({
+      engine: { conversation() { return { messages: [] }; } },
+      sessionStore: { takagi: 'sess-1' }
+    });
+    const sessions = await sessionSvc.listSessions('takagi');
+    assert.strictEqual(sessions.length, 2);
+    assert.strictEqual(sessionSvc.currentSession('takagi'), 'sess-1');
+    const switched = await sessionSvc.openSession('takagi', 'sess-2');
+    assert.deepStrictEqual(switched.map(m => m.text), ['旁聊问题', '旁聊回答']);
+    assert.strictEqual(sessionSvc.currentSession('takagi'), 'sess-2');
+    const board = await sessionSvc.statusBoard();
+    assert.strictEqual(board.memoryCards, 1);
+    assert.strictEqual(board.board[0].quota.usedPercent, 20);
+
+    const engineRequests = [];
+    const proto = Engine.createPrototype({
+      clock: { now: () => 1000, setTimeout: () => 0, clearTimeout: () => {} },
+      service: {
+        send(req) { engineRequests.push(req); },
+        lookup() {},
+        sync() { return { ok: true }; }
+      },
+      seed: { history: { moli: [{ id: 'u1', role: 'user', text: '在吗', ts: 900 }] } }
+    });
+    proto.openConversation('moli');
+    proto.setDraft('moli', '在吗');
+    proto.send();
+    const req = engineRequests[engineRequests.length - 1];
+    proto.receive({ type: 'chunk', requestId: req.id, text: '半句' });
+    proto.receive({ type: 'media', requestId: req.id,
+      media: { kind: 'audio', mime: 'audio/mp4', name: 'v.m4a', src: '/voice.m4a' } });
+    proto.receive({ type: 'done', requestId: req.id, text: '半句' });
+    let snap = proto.conversation('moli');
+    let last = snap.messages[snap.messages.length - 1];
+    assert.strictEqual(last.text, '半句');
+    assert.strictEqual(last.media.length, 1, '流式 media 事件应挂到当前回复气泡');
+    proto.replaceMessages('moli', [
+      { id: 'h1', role: 'assistant', memberId: 'moli', text: '旧会话', ts: 1000 },
+      { id: 'h2', role: 'assistant', memberId: 'moli', text: '', ts: 1100,
+        media: [{ kind: 'video', name: 'v.mp4', src: '/v.mp4' }] }
+    ]);
+    snap = proto.conversation('moli');
+    assert.deepStrictEqual(snap.messages.map(m => m.text), ['旧会话', '']);
+    assert.strictEqual(snap.messages[1].media[0].kind, 'video');
+    const mediaReqs = [];
+    const proto2 = Engine.createPrototype({
+      clock: { now: () => 2000, setTimeout: () => 0, clearTimeout: () => {} },
+      service: { send(req) { mediaReqs.push(req); }, lookup() {}, sync() { return { ok: true }; } },
+      seed: { history: { moli: [] } }
+    });
+    proto2.openConversation('moli');
+    proto2.setDraft('moli', '发个语音');
+    proto2.send();
+    const req2 = mediaReqs[0];
+    proto2.receive({ type: 'media', requestId: req2.id,
+      media: { kind: 'audio', mime: 'audio/mp4', name: 'v.m4a', src: '/v.m4a' } });
+    proto2.receive({ type: 'done', requestId: req2.id, text: '' });
+    const snap2 = proto2.conversation('moli');
+    const last2 = snap2.messages[snap2.messages.length - 1];
+    assert.strictEqual(last2.status, 'done', '纯媒体回复 done 不应判为空回复');
+    assert.strictEqual(last2.notice, null);
+    assert.strictEqual(last2.media.length, 1);
 
     /* ── 9. 启动加载与同步并发、freshSessions 跳过重复 sessions 请求 ── */
     let active = 0;
