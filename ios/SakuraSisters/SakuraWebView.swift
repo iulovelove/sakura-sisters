@@ -32,7 +32,7 @@ struct SakuraWebView: UIViewRepresentable {
         config.setURLSchemeHandler(mediaHandler, forURLScheme: "sakura-media")
 
         let webView = WKWebView(frame: .zero, configuration: config)
-        KeyboardAccessoryHider.install()
+        _ = KeyboardAccessoryHider.install
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.keyboardDismissMode = .interactive
         // 页面内部自己滚动（home-scroll / message-list）；禁用外层 WKWebView 滚动，
