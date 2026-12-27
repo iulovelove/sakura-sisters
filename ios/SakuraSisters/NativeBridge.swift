@@ -259,10 +259,10 @@ final class SSEStream: NSObject, URLSessionDataDelegate {
     }
 
     private func drainFrames() {
-        while true {
-            guard let range = buffer.range(of: SSEStream.separator) else { break }
-            let frameData = buffer.subdata(in: buffer.startIndex..<range.lowerBound)
-            buffer.removeSubrange(buffer.startIndex..<range.upperBound)
+        var start = buffer.startIndex
+        while let range = buffer.range(of: SSEStream.separator, options: [], in: start..<buffer.endIndex) {
+            let frameData = buffer.subdata(in: start..<range.lowerBound)
+            start = range.upperBound
             guard !frameData.isEmpty, let frame = String(data: frameData, encoding: .utf8) else { continue }
             var event = "message"
             var dataLines: [String] = []
@@ -277,6 +277,9 @@ final class SSEStream: NSObject, URLSessionDataDelegate {
             }
             if dataLines.isEmpty { continue }
             bridge?.emitSSE(id: id, event: event, data: dataLines.joined(separator: "\n"))
+        }
+        if start > buffer.startIndex {
+            buffer.removeSubrange(buffer.startIndex..<start)
         }
     }
 

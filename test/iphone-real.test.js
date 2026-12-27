@@ -71,6 +71,15 @@ async function run() {
     ['done', { text: '你好呀' }],
     ['status', { state: 'thinking' }]
   ]);
+  // CRLF 跨分片、残留帧不会丢失
+  const splitEvents = [];
+  const splitParser = real.createSseParser((ev, data) => splitEvents.push([ev, data]));
+  splitParser.push('event: delta\r');
+  splitParser.push('\ndata: {"text":"跨片"}\r\n\r\nevent: done\ndata: {"text":"完"}\n\n');
+  assert.deepStrictEqual(splitEvents, [
+    ['delta', { text: '跨片' }],
+    ['done', { text: '完' }]
+  ]);
 
   /* ── 4. 错误映射 ── */
   assert.strictEqual(real.mapServerError({ status: 401 }).code, 'auth_expired');
@@ -114,6 +123,28 @@ async function run() {
   assert.strictEqual(filtered2.length, 1);
   assert.strictEqual(real.filterNewMessages('moli', [], fakeEngine).length, 0);
   assert.strictEqual(real.filterNewMessages('moli', [{ id: 'x', role: 'user', text: 'z', ts: 1 }], null).length, 1);
+  // 索引化去重必须保留 memberId 通配与角色隔离语义
+  assert.strictEqual(real.isRepresented(
+    { role: 'assistant', memberId: 'moli', text: '同文' },
+    [{ role: 'assistant', text: '同文' }]), true, '已有消息缺 memberId 时应匹配任一成员');
+  assert.strictEqual(real.isRepresented(
+    { role: 'assistant', memberId: 'moli', text: '同文' },
+    [{ role: 'assistant', memberId: 'takagi', text: '同文' }]), false, '不同成员同文不算重复');
+  assert.strictEqual(real.isRepresented(
+    { role: 'user', text: '同文' },
+    [{ role: 'assistant', memberId: 'moli', text: '同文' }]), false, '用户与助手同文不算重复');
+  assert.strictEqual(real.isRepresented(
+    { role: 'assistant', memberId: 'moli', text: '  a   b  ' },
+    [{ role: 'assistant', memberId: 'moli', text: 'a b' }]), true, '空白归一化后相同算重复');
+  const bigExisting = [];
+  const bigCandidates = [];
+  for (let i = 0; i < 600; i++) {
+    bigExisting.push({ id: 'be' + i, role: i % 2 ? 'assistant' : 'user', memberId: i % 2 ? 'moli' : undefined, text: '历史 ' + i });
+    bigCandidates.push({ id: 'bc' + i, role: i % 2 ? 'assistant' : 'user', memberId: i % 2 ? 'moli' : undefined, text: i < 500 ? '历史 ' + i : '新消息 ' + i });
+  }
+  const bigFiltered = real.filterNewMessages('moli', bigCandidates, { conversation() { return { messages: bigExisting }; } });
+  assert.strictEqual(bigFiltered.length, 100);
+  assert.strictEqual(bigFiltered[0].id, 'bc500');
 
   /* ── 6. send：真实 SSE → 引擎事件（群聊 + 本地群记录） ── */
   const originalFetch = globalThis.fetch;
@@ -299,6 +330,57 @@ async function run() {
     const result4 = await s3.sync();
     assert.strictEqual(result4.ok, false);
     assert.strictEqual(expired, 1);
+
+    /* ── 9. 启动加载与同步并发、freshSessions 跳过重复 sessions 请求 ── */
+    let active = 0;
+    let maxActive = 0;
+    const seen = [];
+    globalThis.fetch = async function (path) {
+      const url = String(path);
+      seen.push(url);
+      active++;
+      maxActive = Math.max(maxActive, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (url.endsWith('/sessions')) {
+          const id = url.split('/')[3];
+          return jsonResponse({ sessions: [{ id: 's-' + id, isPrimary: true }] });
+        }
+        if (url.includes('/history')) {
+          return jsonResponse({ messages: [
+            { role: 'user', text: '旧问题', ts: 1000 },
+            { role: 'assistant', text: '旧回复', ts: 2000 }
+          ] });
+        }
+        throw new Error('unexpected ' + url);
+      } finally {
+        active--;
+      }
+    };
+    const store = {};
+    const loadStats = {};
+    const history = await real.loadAllHistory(store, loadStats);
+    assert.deepStrictEqual(Object.keys(history), ALL);
+    assert.ok(maxActive >= 2, 'loadAllHistory 应并发请求各成员');
+    assert.deepStrictEqual(Object.keys(store), ALL);
+    assert.strictEqual(loadStats.failed, 0);
+    const seenStart = seen.length;
+    const concurrentService = real.createRealService({
+      engine: { conversation() { return { messages: [] }; } },
+      sessionStore: store,
+      freshSessions: true
+    });
+    maxActive = 0;
+    const concurrentResult = await concurrentService.sync();
+    assert.strictEqual(concurrentResult.ok, true);
+    assert.strictEqual(concurrentResult.history.moli.length, 2);
+    assert.ok(maxActive >= 2, 'sync 应并发请求各成员');
+    const firstSyncCalls = seen.slice(seenStart);
+    assert.strictEqual(firstSyncCalls.length, 5, '刚加载完 sessions 的首次同步只拉 history');
+    assert.ok(firstSyncCalls.every((u) => u.includes('/history')), '首次同步不应重复拉 sessions');
+    maxActive = 0;
+    await concurrentService.sync();
+    assert.ok(seen.slice(seenStart + 5).some((u) => u.endsWith('/sessions')), '后续同步必须重新刷新 sessions');
   } finally {
     globalThis.fetch = originalFetch;
   }

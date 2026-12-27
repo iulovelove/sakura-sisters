@@ -153,11 +153,16 @@
         if (typeof text !== 'string' || !text) return;
         buf += text;
         if (buf.indexOf('\r') >= 0) buf = buf.replace(/\r\n/g, '\n');
+        var start = 0;
         var idx;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          var frame = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          if (frame) parseFrame(frame, onEvent);
+        try {
+          while ((idx = buf.indexOf('\n\n', start)) >= 0) {
+            var frame = buf.slice(start, idx);
+            start = idx + 2;
+            if (frame) parseFrame(frame, onEvent);
+          }
+        } finally {
+          if (start > 0) buf = buf.slice(start);
         }
       }
     };
@@ -276,24 +281,42 @@
     } catch (e) { return []; }
   }
 
-  function isRepresented(candidate, existing) {
+  function buildRepresentationIndex(existing) {
+    var users = new Set();
+    var assistants = new Map();
+    var list = existing || [];
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (!m) continue;
+      var t = normText(m.text);
+      if (!t) continue;
+      if (m.role === 'user') { users.add(t); continue; }
+      var entry = assistants.get(t);
+      if (!entry) { entry = { anyMember: false, members: [] }; assistants.set(t, entry); }
+      if (!m.memberId) entry.anyMember = true;
+      else if (entry.members.indexOf(m.memberId) < 0) entry.members.push(m.memberId);
+    }
+    return { users: users, assistants: assistants };
+  }
+
+  function isRepresented(candidate, existing, existingIndex) {
+    if (!candidate) return false;
     var t = normText(candidate.text);
     if (!t) return false;
-    for (var i = 0; i < existing.length; i++) {
-      var m = existing[i];
-      if (!m) continue;
-      if ((m.role === 'user') !== (candidate.role === 'user')) continue;
-      if (candidate.role !== 'user' && candidate.memberId && m.memberId && candidate.memberId !== m.memberId) continue;
-      if (normText(m.text) === t) return true;
-    }
-    return false;
+    var index = existingIndex || buildRepresentationIndex(existing);
+    if (candidate.role === 'user') return index.users.has(t);
+    var entry = index.assistants.get(t);
+    if (!entry) return false;
+    if (!candidate.memberId || entry.anyMember) return true;
+    return entry.members.indexOf(candidate.memberId) >= 0;
   }
 
   function filterNewMessages(convId, list, engine) {
     if (!Array.isArray(list) || !list.length) return [];
     var existing = existingMessages(engine, convId);
     if (!existing.length) return list.slice();
-    return list.filter(function (m) { return !isRepresented(m, existing); });
+    var index = buildRepresentationIndex(existing);
+    return list.filter(function (m) { return !isRepresented(m, existing, index); });
   }
 
   function mapServerError(d, hasPartial) {
@@ -345,7 +368,8 @@
       requestStart: {},
       roundRecorded: {},
       groupHistory: null,
-      aborters: {}
+      aborters: {},
+      freshSessions: options.freshSessions === true
     };
 
     function attach(e) { engine = e; }
@@ -493,6 +517,7 @@
       fetchMemberHistory(query.memberId, false).then(function (list) {
         var existing = existingMessages(engine, query.conversationId);
         var others = existing.filter(function (m) { return m && m.requestId !== query.requestId; });
+        var otherIndex = buildRepresentationIndex(others);
         var startTs = runtime.requestStart[query.requestId] || 0;
         var slotText = normText(query.text || '');
         var candidates = list.filter(function (m) {
@@ -500,7 +525,7 @@
           if (!m.text || !m.text.trim()) return false;
           if (normText(m.text) === slotText) return false;
           if (startTs && typeof m.ts === 'number' && m.ts < startTs - 10 * 60000) return false;
-          if (isRepresented(m, others)) return false;
+          if (isRepresented(m, others, otherIndex)) return false;
           return true;
         });
         var found = candidates.length ? candidates[candidates.length - 1] : null;
@@ -513,24 +538,31 @@
     }
 
     function sync() {
-      return (async function () {
-        var history = { group: [], unread: {} };
+      var history = { group: [], unread: {} };
+      var skipSessions = runtime.freshSessions;
+      runtime.freshSessions = false;
+      return Promise.all(MEMBERS.map(function (id) {
+        var forceSessions = !(skipSessions && runtime.sessions[id]);
+        return fetchMemberHistory(id, forceSessions).then(function (list) {
+          return { id: id, list: list };
+        }, function (e) {
+          if (e && e.code === 'unauthorized') return { unauthorized: true };
+          return { id: id, failed: true };
+        });
+      })).then(function (results) {
         var failed = 0;
-        for (var i = 0; i < MEMBERS.length; i++) {
-          var id = MEMBERS[i];
-          try {
-            var list = await fetchMemberHistory(id, true);
-            history[id] = filterNewMessages(id, list, engine);
-          } catch (e) {
-            if (e && e.code === 'unauthorized') { notifyAuthExpired(); return { ok: false }; }
-            failed++;
-            history[id] = [];
-          }
+        var unauthorized = false;
+        for (var i = 0; i < results.length; i++) {
+          var r = results[i];
+          if (r.unauthorized) { unauthorized = true; continue; }
+          if (r.failed) { failed++; history[r.id] = []; continue; }
+          history[r.id] = filterNewMessages(r.id, r.list, engine);
         }
+        if (unauthorized) { notifyAuthExpired(); return { ok: false }; }
         if (failed === MEMBERS.length) return { ok: false };
         history.group = filterNewMessages('group', groupHistory(), engine);
         return { ok: true, history: history };
-      })();
+      });
     }
 
     return {
@@ -555,11 +587,10 @@
 
   /* ───────────────────────── 启动与登录界面 ───────────────────────── */
 
-  async function loadAllHistory(sessionStore) {
+  async function loadAllHistory(sessionStore, stats) {
     var history = {};
-    for (var i = 0; i < MEMBERS.length; i++) {
-      var id = MEMBERS[i];
-      history[id] = [];
+    var failed = 0;
+    async function loadMember(id) {
       try {
         var sr = await apiRequest('GET', '/api/accounts/' + id + '/sessions');
         var sessions = Array.isArray(sr.sessions) ? sr.sessions : [];
@@ -571,13 +602,17 @@
         sessionStore[id] = cur ? cur.id : null;
         var q = sessionStore[id] ? ('?session_id=' + encodeURIComponent(sessionStore[id])) : '';
         var hr = await apiRequest('GET', '/api/accounts/' + id + '/history' + q);
-        history[id] = normalizeHistory(id, hr.messages);
+        return normalizeHistory(id, hr.messages);
       } catch (e) {
         if (e && e.code === 'unauthorized') throw e;
+        failed++;
         sessionStore[id] = sessionStore[id] || null;
-        history[id] = [];
+        return [];
       }
     }
+    var results = await Promise.all(MEMBERS.map(loadMember));
+    for (var i = 0; i < MEMBERS.length; i++) history[MEMBERS[i]] = results[i];
+    if (stats) stats.failed = failed;
     return history;
   }
 
@@ -729,7 +764,7 @@
     showOverlay('login', '登录已过期，请重新输入密码');
   }
 
-  function mountApp(history, sessionStore) {
+  function mountApp(history, sessionStore, skipInitialSync) {
     hideOverlay();
     var clock = {
       now: function () { return Date.now(); },
@@ -739,7 +774,8 @@
     var service = createRealService({
       sessionStore: sessionStore,
       engine: null,
-      onAuthExpired: handleAuthExpired
+      onAuthExpired: handleAuthExpired,
+      freshSessions: !skipInitialSync
     });
     var rootEl = document.getElementById('app');
     if (!rootEl) return;
@@ -748,7 +784,8 @@
       seed: { history: history || {}, unread: {} },
       service: service,
       clock: clock,
-      avatars: root.IphoneApp.DEMO_AVATARS
+      avatars: root.IphoneApp.DEMO_AVATARS,
+      syncOnMount: !skipInitialSync
     });
     service.attach(app.engine);
     currentApp = app;
@@ -770,11 +807,14 @@
 
   function startApp() {
     var sessionStore = {};
-    loadAllHistory(sessionStore).then(function (history) {
-      mountApp(history, sessionStore);
+    var stats = { failed: 0 };
+    loadAllHistory(sessionStore, stats).then(function (history) {
+      // 刚在启动时完整拉过全部历史，无需挂载后立刻重复请求一遍；
+      // 只有部分成员加载失败时才让初始 sync 立即补拉并呈现错误/重试。
+      mountApp(history, sessionStore, stats.failed === 0);
     }, function (err) {
       if (err && err.code === 'unauthorized') { showOverlay('login', ''); return; }
-      mountApp({}, sessionStore);
+      mountApp({}, sessionStore, false);
     });
   }
 

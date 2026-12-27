@@ -632,7 +632,7 @@
       var el = document.createElement('div');
       el.className = 'msg-row' + (m.role === 'user' ? ' me' : '');
       el.setAttribute('data-testid', 'message');
-      var entry = { el: el, body: null, html: null, slot: null };
+      var entry = { el: el, body: null, html: null, slot: null, view: null };
       if (m.role === 'assistant') {
         var slot = document.createElement('span');
         slot.className = 'avatar-slot msg-avatar';
@@ -649,6 +649,31 @@
     }
 
     function updateMessageNode(entry, m, isGroup) {
+      var mediaKey = m.media ? JSON.stringify(m.media) : '';
+      var namesKey = m.recipientNames && m.recipientNames.length
+        ? m.recipientNames.join('\u0001') : '';
+      var v = entry.view;
+      if (v &&
+          v.role === m.role &&
+          v.memberId === (m.memberId || null) &&
+          v.name === (m.name || null) &&
+          v.text === m.text &&
+          v.stage === (m.stage || null) &&
+          v.stageLabel === (m.stageLabel || null) &&
+          v.ts === (m.ts == null ? null : m.ts) &&
+          v.status === m.status &&
+          v.notice === (m.notice || null) &&
+          v.annotation === (m.annotation || null) &&
+          v.canLookup === !!m.canLookup &&
+          v.lookupLabel === (m.lookupLabel || null) &&
+          v.lookupPending === !!m.lookupPending &&
+          v.canRetry === !!m.canRetry &&
+          v.retryLabel === (m.retryLabel || null) &&
+          v.isGroup === !!isGroup &&
+          v.recipientNamesKey === namesKey &&
+          v.mode === (m.mode || null) &&
+          v.mediaKey === mediaKey &&
+          v.id === (m.id || null)) return;
       entry.el.setAttribute('data-role', m.role);
       entry.el.setAttribute('data-member-id', m.role === 'assistant' ? (m.memberId || '') : '');
       entry.el.setAttribute('data-status', m.status || (m.role === 'assistant' ? 'done' : 'sent'));
@@ -658,6 +683,28 @@
         entry.body.innerHTML = html;
         entry.html = html;
       }
+      entry.view = {
+        role: m.role,
+        memberId: m.memberId || null,
+        name: m.name || null,
+        text: m.text,
+        stage: m.stage || null,
+        stageLabel: m.stageLabel || null,
+        ts: m.ts == null ? null : m.ts,
+        status: m.status,
+        notice: m.notice || null,
+        annotation: m.annotation || null,
+        canLookup: !!m.canLookup,
+        lookupLabel: m.lookupLabel || null,
+        lookupPending: !!m.lookupPending,
+        canRetry: !!m.canRetry,
+        retryLabel: m.retryLabel || null,
+        isGroup: !!isGroup,
+        recipientNamesKey: namesKey,
+        mode: m.mode || null,
+        mediaKey: mediaKey,
+        id: m.id || null
+      };
     }
 
     function reconcileMessages(snap, isGroup) {
@@ -986,10 +1033,12 @@
 
     update();
 
-    try {
-      var syncPromise = engine.sync();
-      if (syncPromise && typeof syncPromise.catch === 'function') syncPromise.catch(function () {});
-    } catch (e) { /* 同步失败由引擎状态呈现 */ }
+    if (options.syncOnMount !== false) {
+      try {
+        var syncPromise = engine.sync();
+        if (syncPromise && typeof syncPromise.catch === 'function') syncPromise.catch(function () {});
+      } catch (e) { /* 同步失败由引擎状态呈现 */ }
+    }
 
     function unmount() {
       if (state.destroyed) return;

@@ -404,7 +404,7 @@
 
     function findMessage(conv, id) {
       if (!conv || id == null) return null;
-      for (var i = 0; i < conv.messages.length; i++) {
+      for (var i = conv.messages.length - 1; i >= 0; i--) {
         if (conv.messages[i].id === id) return conv.messages[i];
       }
       return null;
