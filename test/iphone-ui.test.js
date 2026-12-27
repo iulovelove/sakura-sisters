@@ -281,6 +281,23 @@ async function openPage(ctx, opts) {
               memoryCards: 2, openTasks: 1, favorites: 4, scheduled: 5
             });
           },
+          stickers() {
+            return Promise.resolve([
+              { id: 'stk-1', label: '收藏表情', src: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' }
+            ]);
+          },
+          moments() {
+            return Promise.resolve({ posts: [{
+              id: 'moment-1', author: 'moli', text: '今天喝茶', createdAt: Date.now() - 60000,
+              media: [{ id: 'mm-1', kind: 'image', name: '茶.jpg', src: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' }],
+              likes: ['takagi'], comments: [{ author: 'takagi', text: '好喝' }]
+            }] });
+          },
+          likeMoment(id, liked) {
+            log.likes = (log.likes || []).concat([[id, liked]]);
+            return Promise.resolve({ id: 'moment-1', author: 'moli', text: '今天喝茶', createdAt: Date.now() - 60000,
+              media: [], likes: liked ? ['takagi', 'me'] : ['takagi'], comments: [] });
+          },
           sync() {
             log.syncCalls++;
             if (config.syncMode === 'pending5s') {
@@ -2026,12 +2043,14 @@ test('F01', 'iPhone 17 尺寸：无横向溢出、未读不显示 0、选项卡/
     return !!el && el.textContent.includes('近 14 天发送量') && el.textContent.includes('Pro · 80%');
   }, [], { label: '状态与用量数据渲染' });
   await click(ctx, '[data-testid="app-sheet"] .sheet-close');
-  await click(ctx, '[data-action="nav-grid"]');
+  await click(ctx, '[data-action="nav-moments"]');
   await waitFor(ctx.cdp, () => {
     const el = document.querySelector('[data-testid="app-sheet"]');
-    return !!el && el.textContent.includes('会话与历史') && el.textContent.includes('墨璃') &&
-      el.querySelectorAll('[data-sheet-action="open-session"]').length >= 2;
-  }, [], { label: '全部会话弹层' });
+    return !!el && el.textContent.includes('朋友圈') && el.textContent.includes('今天喝茶') &&
+      el.querySelectorAll('[data-sheet-action="like-moment"]').length === 1;
+  }, [], { label: '朋友圈弹层' });
+  await click(ctx, '[data-sheet-action="like-moment"]');
+  await waitFor(ctx.cdp, () => window.__ui.log.likes && window.__ui.log.likes.length === 1, [], { label: '朋友圈点赞' });
   await click(ctx, '[data-testid="app-sheet"] .sheet-close');
 
   // 聊天详情三点菜单可用
@@ -2046,16 +2065,28 @@ test('F01', 'iPhone 17 尺寸：无横向溢出、未读不显示 0、选项卡/
   assert.ok(convOverflow.scrollWidth <= convOverflow.width + 0.5, '会话页不得横向溢出');
   assert.ok(convOverflow.rect.left >= -0.5 && convOverflow.rect.right <= convOverflow.width + 0.5, '会话页宽度与视口一致');
   assert.strictEqual(convOverflow.headerMenu, true, '右上角三点应为可点击按钮');
-  await waitFor(ctx.cdp, () => document.querySelectorAll('audio.media-audio, video.media-video').length >= 2, [],
+  await waitFor(ctx.cdp, () => document.querySelectorAll('.voice-msg audio, video.media-video').length >= 2, [],
     { label: '语音/视频媒体渲染' });
   const mediaState = await evaluate(ctx.cdp, () => ({
-    audioSrc: document.querySelector('audio.media-audio') ? document.querySelector('audio.media-audio').getAttribute('src') : null,
+    audioSrc: document.querySelector('.voice-msg audio') ? document.querySelector('.voice-msg audio').getAttribute('src') : null,
     videoSrc: document.querySelector('video.media-video') ? document.querySelector('video.media-video').getAttribute('src') : null,
-    audioWidth: document.querySelector('audio.media-audio') ? document.querySelector('audio.media-audio').getBoundingClientRect().width : 0
+    audioWidth: document.querySelector('.voice-msg') ? document.querySelector('.voice-msg').getBoundingClientRect().width : 0
   }));
   assert.ok(mediaState.audioSrc && mediaState.audioSrc.startsWith('data:audio/'), '语音播放器应有可用 src');
   assert.ok(mediaState.videoSrc && mediaState.videoSrc.startsWith('data:video/'), '视频播放器应有可用 src');
   assert.ok(mediaState.audioWidth > 0, '语音播放器可见');
+  // 表情面板与图片预览
+  await click(ctx, '[data-testid="emoji-button"]');
+  await waitFor(ctx.cdp, () => {
+    const el = document.querySelector('[data-testid="app-sheet"]');
+    return !!el && el.textContent.includes('我的表情包') && el.querySelectorAll('.sticker-cell').length === 1;
+  }, [], { label: '表情与自定义表情包' });
+  await click(ctx, '.sticker-cell');
+  await waitFor(ctx.cdp, () => !!document.querySelector('[data-testid="image-lightbox"]'), [], { label: '图片放大预览' });
+  assert.ok(await evaluate(ctx.cdp, () => !!document.querySelector('[data-lightbox-action="save"]')), '图片预览应有保存/分享按钮');
+  await click(ctx, '.lightbox-btn[data-lightbox-action="close"]');
+  await click(ctx, '[data-testid="app-sheet"] .sheet-close');
+  await waitFor(ctx.cdp, () => !document.querySelector('[data-testid="app-sheet"]'), [], { label: '关闭表情面板' });
   await click(ctx, '[data-testid="chat-menu"]');
   await waitFor(ctx.cdp, () => {
     const el = document.querySelector('[data-testid="app-sheet"]');

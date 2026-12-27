@@ -42,6 +42,7 @@
     lingshuang: { designated: './avatars/lingshuang.jpg' },
     mingyue: { designated: './avatars/mingyue.jpg' }
   };
+  var QUICK_EMOJIS = ['😀','😂','🥰','😍','😘','🤔','😭','😡','👍','👏','❤️','💔','🌸','✨','🎉','🙏','😴','🤗','😋','😎','🥺','💕','💗','🌙'];
 
   function svgIcon(body, cls) {
     return '<svg class="ico' + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
@@ -217,10 +218,15 @@
       var src = item.src || item.url;
       if (item.kind === 'image' && src) {
         var caption = item.caption ? '<figcaption>' + esc(item.caption) + '</figcaption>' : '';
-        return '<figure class="media-figure"><img class="media-photo" src="' + esc(src) + '" alt="' + esc(item.caption || item.name || '图片') + '" loading="lazy" draggable="false">' + caption + '</figure>';
+        return '<figure class="media-figure"><img class="media-photo" data-action="open-image" data-src="' + esc(src) + '" data-name="' + esc(item.caption || item.name || '图片') + '" src="' + esc(src) + '" alt="' + esc(item.caption || item.name || '图片') + '" loading="lazy" draggable="false">' + caption + '</figure>';
       }
       if (item.kind === 'audio' && src) {
-        return '<div class="media-audio-wrap"><audio class="media-audio" controls playsinline preload="metadata" src="' + esc(src) + '"></audio></div>';
+        return '<div class="voice-msg" data-src="' + esc(src) + '">' +
+          '<button type="button" class="voice-play-btn" data-action="voice-toggle" aria-label="播放语音">▶</button>' +
+          '<div class="voice-track"><i class="voice-progress"></i></div>' +
+          '<span class="voice-time">语音</span>' +
+          '<audio preload="metadata" src="' + esc(src) + '"></audio>' +
+        '</div>';
       }
       if (item.kind === 'video' && src) {
         return '<video class="media-video" controls playsinline webkit-playsinline preload="metadata" src="' + esc(src) + '"></video>';
@@ -269,8 +275,14 @@
       // 查找与重发互斥：查询未结束时重发按钮保留但禁用（引擎同样拒绝）。
       actions += '<button type="button" class="inline-action" data-action="retry" data-id="' + esc(m.id) + '"' + (m.canRetry ? '' : ' disabled') + '>' + esc(m.retryLabel || '重新发送') + '</button>';
     }
+    var optionHtml = Array.isArray(m.options) && m.options.length
+      ? '<div class="option-card" data-testid="option-card">' + m.options.map(function (o) {
+          return '<button type="button" class="option-btn" data-action="pick-option" data-option="' + esc(o) + '">' + esc(o) + '</button>';
+        }).join('') + '</div>'
+      : '';
     return '<div class="msg-sender"><span class="sender-name">' + esc(name) + '</span>' + stageBadge + timeText + '</div>' +
       '<div class="bubble bot-bubble status-' + esc(m.status || 'done') + '"><span data-testid="message-text">' + esc(m.text || '') + '</span>' + mediaInner(m.media) + dots + '</div>' +
+      optionHtml +
       (m.notice ? '<div class="msg-notice">' + esc(m.notice) + '</div>' : '') +
       (m.annotation ? '<div class="annotation">' + esc(m.annotation) + '</div>' : '') +
       actions;
@@ -347,7 +359,7 @@
 
   function composerSkeletonHtml(snap, isGroup) {
     var comp = snap.composer;
-    var placeholder = isGroup ? '说点什么… 输入 @成员 可点名' : '和' + comp.recipientLabel + '说点什么…';
+    var placeholder = isGroup ? '说点什么… 输入 @成员 可点名' : '说点什么…';
     return '<div class="composer-wrap">' +
       '<div class="composer-meta">' +
         '<button type="button" class="recipient-btn" data-testid="recipient-button" aria-label="选择参与者">' + recipientInner(comp, isGroup) + '</button>' +
@@ -356,6 +368,7 @@
         '<div class="composer-hint" data-testid="composer-hint">' + esc(comp.hint || '') + '</div>' +
         '<div class="composer-row">' +
           '<textarea class="composer-input" data-testid="composer-input" rows="1" placeholder="' + esc(placeholder) + '" aria-label="消息输入"></textarea>' +
+          '<button type="button" class="emoji-btn" data-testid="emoji-button" data-action="open-emojis" aria-label="表情与表情包">😀</button>' +
           '<button type="button" class="send-btn" data-testid="send-button" aria-label="发送"' + (comp.canSend ? '' : ' disabled') + '>' + ICONS.send + '</button>' +
         '</div>' +
       '</div>' +
@@ -432,6 +445,7 @@
             '<span class="brand-mark">' + ICONS.blossom + '</span>' +
             '<span class="brand-name">Sakura</span>' +
             '<span class="brand-sub">樱璃小筑</span>' +
+            '<button type="button" class="brand-link" data-testid="moments-entry" data-action="nav-moments">朋友圈</button>' +
             '<button type="button" class="brand-avatar" data-action="profile" aria-label="我的与设置">' + ICONS.profile + '</button>' +
           '</div>' +
           '<div class="tabs" role="tablist" aria-label="聊天筛选">' +
@@ -448,7 +462,7 @@
       '</div>' +
       '<nav class="floating-nav" data-testid="floating-nav" aria-label="主导航">' +
         '<button type="button" class="nav-item active" data-action="nav-home" aria-label="首页">' + ICONS.home + '</button>' +
-        '<button type="button" class="nav-item" data-action="nav-grid" aria-label="全部会话">' + ICONS.grid + '</button>' +
+        '<button type="button" class="nav-item" data-action="nav-moments" aria-label="朋友圈">' + ICONS.grid + '</button>' +
         '<button type="button" class="nav-item plus" data-action="nav-plus" aria-label="新聊天">' + ICONS.plus + '</button>' +
         '<button type="button" class="nav-item" data-action="nav-compass" aria-label="状态与用量">' + ICONS.compass + '</button>' +
         '<button type="button" class="nav-item" data-action="nav-profile" aria-label="我的与设置">' + ICONS.profile + '</button>' +
@@ -577,10 +591,43 @@
     function handleSheetClick(event) {
       var node = event.target;
       if (!node || !node.closest) return;
+      var imgEl = node.closest('[data-action="open-image"]');
+      if (imgEl) {
+        openImageLightbox(imgEl.getAttribute('data-src') || imgEl.getAttribute('src'),
+          imgEl.getAttribute('data-name') || '');
+        return;
+      }
       var el = node.closest('[data-sheet-action]');
       if (!el) return;
       var action = el.getAttribute('data-sheet-action');
       if (action === 'close') { closeSheet(); return; }
+      if (action === 'insert-emoji') {
+        closeSheet();
+        insertIntoComposer(el.getAttribute('data-emoji') || '');
+        return;
+      }
+      if (action === 'sticker-open') {
+        openImageLightbox(el.getAttribute('data-src'), el.getAttribute('data-name') || '表情');
+        return;
+      }
+      if (action === 'moments') { openMomentsSheet(); return; }
+      if (action === 'moments-refresh') { if (state.momentsLoad) state.momentsLoad(); return; }
+      if (action === 'like-moment') {
+        var mid = el.getAttribute('data-id');
+        var liked = el.getAttribute('data-liked') === '1';
+        var svc = options.service;
+        if (!mid || !svc || typeof svc.likeMoment !== 'function') return;
+        el.disabled = true;
+        svc.likeMoment(mid, !liked).then(function (post) {
+          if (post && Array.isArray(state.momentsPosts)) {
+            for (var i = 0; i < state.momentsPosts.length; i++) {
+              if (state.momentsPosts[i].id === mid) { state.momentsPosts[i] = post; break; }
+            }
+          }
+          if (state.momentsPaint) state.momentsPaint();
+        }, function () { el.disabled = false; });
+        return;
+      }
       if (action === 'refresh') {
         closeSheet();
         try {
@@ -823,11 +870,187 @@
       openSheet('我的',
         '<div class="sheet-section"><h3>樱璃小筑 · iPhone</h3><p class="sheet-note">原生 iOS 壳 · 当前会话与群聊记录保存在本机。</p></div>' +
         '<div class="sheet-section"><h3>操作</h3><div class="sheet-actions">' +
+          '<button type="button" class="sheet-btn" data-sheet-action="moments">朋友圈</button>' +
           '<button type="button" class="sheet-btn" data-sheet-action="refresh">刷新全部会话</button>' +
           '<button type="button" class="sheet-btn" data-sheet-action="all-sessions">全部会话</button>' +
           '<button type="button" class="sheet-btn" data-sheet-action="usage">状态与用量</button>' +
           '<button type="button" class="sheet-btn" data-sheet-action="close">关闭</button>' +
         '</div></div>');
+    }
+
+    function openImageLightbox(src, name) {
+      if (!src) return;
+      if (state.lightboxEl && state.lightboxEl.parentNode) state.lightboxEl.parentNode.removeChild(state.lightboxEl);
+      var wrap = document.createElement('div');
+      wrap.className = 'image-lightbox';
+      wrap.setAttribute('data-testid', 'image-lightbox');
+      wrap.innerHTML = '<div class="lightbox-scrim" data-lightbox-action="close"></div>' +
+        '<img class="lightbox-img" src="' + esc(src) + '" alt="' + esc(name || '图片') + '">' +
+        '<div class="lightbox-bar">' +
+          '<span class="lightbox-name">' + esc(name || '图片') + '</span>' +
+          '<button type="button" class="lightbox-btn" data-lightbox-action="save">保存/分享</button>' +
+          '<button type="button" class="lightbox-btn ghost" data-lightbox-action="close">关闭</button>' +
+        '</div>';
+      wrap.addEventListener('click', function (event) {
+        var node = event.target;
+        if (!node || !node.closest) return;
+        var actEl = node.closest('[data-lightbox-action]');
+        if (actEl) {
+          var act = actEl.getAttribute('data-lightbox-action');
+          if (act === 'close') { if (wrap.parentNode) wrap.parentNode.removeChild(wrap); state.lightboxEl = null; return; }
+          if (act === 'save') {
+            var channel = root.webkit && root.webkit.messageHandlers && root.webkit.messageHandlers.sakura;
+            if (channel) {
+              try { channel.postMessage({ type: 'saveMedia', url: src, name: name || 'image' }); return; } catch (e) {}
+            }
+            var a = document.createElement('a');
+            a.href = src; a.download = name || 'image'; a.target = '_blank'; a.rel = 'noopener';
+            document.body.appendChild(a); a.click(); a.remove();
+            return;
+          }
+        }
+        if (node.classList && node.classList.contains('lightbox-img')) node.classList.toggle('zoomed');
+      });
+      shell.appendChild(wrap);
+      state.lightboxEl = wrap;
+    }
+
+    function insertIntoComposer(text) {
+      if (!text) return;
+      var view = engine.view();
+      if (!view || view.name !== 'conversation') return;
+      var snap = engine.conversation(view.conversationId);
+      var draft = snap ? snap.draft || '' : '';
+      engine.setDraft(view.conversationId, draft + text);
+      refreshComposerOnly();
+      if (state.composer && state.composer.inputEl) {
+        try { state.composer.inputEl.focus({ preventScroll: true }); } catch (e) {}
+      }
+    }
+
+    function openEmojiSheet() {
+      var service = options.service;
+      var sheet = openSheet('表情与表情包',
+        '<div class="sheet-section"><h3>常用表情</h3><div class="emoji-grid">' +
+        QUICK_EMOJIS.map(function (e) {
+          return '<button type="button" class="emoji-cell" data-sheet-action="insert-emoji" data-emoji="' + esc(e) + '">' + esc(e) + '</button>';
+        }).join('') +
+        '</div></div>' +
+        '<div class="sheet-section"><h3>我的表情包</h3><div class="emoji-grid sticker-grid" data-testid="custom-stickers">' +
+        '<p class="sheet-note">加载中…</p></div></div>');
+      var grid = sheet && sheet.querySelector('[data-testid="custom-stickers"]');
+      if (!grid) return;
+      if (!service || typeof service.stickers !== 'function') {
+        grid.innerHTML = '<p class="sheet-note">当前模式暂不支持读取表情包（需要连接真实后端）。</p>';
+        return;
+      }
+      service.stickers().then(function (list) {
+        if (!state.sheetEl || state.sheetEl !== sheet || !grid.isConnected) return;
+        grid.innerHTML = list.length ? list.map(function (s) {
+          return '<button type="button" class="sticker-cell" data-sheet-action="sticker-open" data-src="' + esc(s.src) + '" data-name="' + esc(s.label || '表情') + '">' +
+            '<img src="' + esc(s.src) + '" alt="' + esc(s.label || '表情') + '" loading="lazy"></button>';
+        }).join('') : '<p class="sheet-note">还没有自定义表情包</p>';
+      }, function () {
+        if (state.sheetEl === sheet && grid.isConnected) grid.innerHTML = '<p class="sheet-note">表情包加载失败</p>';
+      });
+    }
+
+    function openMomentsSheet() {
+      var service = options.service;
+      var sheet = openSheet('朋友圈', '<div class="sheet-loading">正在加载朋友圈…</div>');
+      function paint() {
+        if (!state.sheetEl || state.sheetEl !== sheet) return;
+        var posts = state.momentsPosts || [];
+        var html = '<div class="moments-top"><span class="sheet-note">樱璃小筑 · 朋友圈</span>' +
+          '<button type="button" class="sheet-btn" data-sheet-action="moments-refresh">刷新</button></div>';
+        if (!posts.length) html += '<p class="sheet-note">还没有朋友圈动态</p>';
+        posts.forEach(function (p) {
+          var author = p.author === 'me' ? '老公' : (NAME[p.author] || p.author || '');
+          var likes = Array.isArray(p.likes) ? p.likes : [];
+          var liked = likes.indexOf('me') >= 0;
+          var media = (p.media || []).map(function (m) {
+            if (m.kind === 'audio') {
+              return '<div class="moment-audio"><audio class="media-audio" controls playsinline preload="metadata" src="' + esc(m.src) + '"></audio></div>';
+            }
+            return '<img class="moment-img" data-action="open-image" data-src="' + esc(m.src) + '" data-name="' + esc(m.name || '图片') + '" src="' + esc(m.src) + '" alt="' + esc(m.name || '图片') + '" loading="lazy">';
+          }).join('');
+          var comments = (p.comments || []).map(function (c) {
+            var cn = c.author === 'me' ? '老公' : (NAME[c.author] || c.author || '');
+            return '<div class="moment-comment"><b>' + esc(cn) + '</b> ' + esc(c.text || '') + '</div>';
+          }).join('');
+          html += '<div class="moment-card">' +
+            '<div class="moment-head"><b>' + esc(author) + '</b><span>' + esc(formatDateTime(p.createdAt) || '') + '</span></div>' +
+            (p.text ? '<div class="moment-text">' + esc(p.text) + '</div>' : '') + media +
+            '<div class="moment-foot"><button type="button" class="moment-like' + (liked ? ' on' : '') + '" data-sheet-action="like-moment" data-id="' + esc(p.id) + '" data-liked="' + (liked ? '1' : '0') + '">' +
+            (liked ? '♥' : '♡') + ' ' + likes.length + '</button><span>' + (p.comments || []).length + ' 条评论</span></div>' +
+            comments + '</div>';
+        });
+        setSheetBody(html);
+      }
+      function load() {
+        if (!service || typeof service.moments !== 'function') {
+          setSheetBody('<p class="sheet-note">当前模式暂不支持朋友圈（需要连接真实后端）。</p>');
+          return;
+        }
+        service.moments().then(function (data) {
+          if (state.sheetEl !== sheet) return;
+          state.momentsPosts = data && data.posts ? data.posts : [];
+          paint();
+        }, function () {
+          if (state.sheetEl === sheet) setSheetBody('<p class="sheet-note">朋友圈加载失败，请稍后重试</p>');
+        });
+      }
+      state.momentsPaint = paint;
+      state.momentsLoad = load;
+      load();
+    }
+
+    function bindMediaPlayers(scope) {
+      if (!scope) return;
+      var audios = scope.querySelectorAll('audio');
+      for (var i = 0; i < audios.length; i++) {
+        var audio = audios[i];
+        if (audio.dataset.voiceBound) continue;
+        audio.dataset.voiceBound = '1';
+        (function (a) {
+          var msg = a.closest('.voice-msg');
+          if (!msg) return;
+          var btn = msg.querySelector('.voice-play-btn');
+          var fill = msg.querySelector('.voice-progress');
+          var time = msg.querySelector('.voice-time');
+          function fmt(sec) {
+            if (!isFinite(sec) || sec < 0) return '语音';
+            sec = Math.round(sec);
+            return sec >= 60 ? Math.floor(sec / 60) + ':' + (sec % 60 < 10 ? '0' : '') + (sec % 60) : sec + '″';
+          }
+          a.addEventListener('loadedmetadata', function () { if (time) time.textContent = fmt(a.duration); });
+          a.addEventListener('timeupdate', function () {
+            var ratio = a.duration ? a.currentTime / a.duration : 0;
+            if (fill) fill.style.width = Math.round(ratio * 100) + '%';
+            if (time) time.textContent = fmt(Math.max(0, (a.duration || 0) - a.currentTime));
+          });
+          a.addEventListener('play', function () { if (btn) btn.textContent = '❚❚'; });
+          a.addEventListener('pause', function () { if (btn) btn.textContent = '▶'; });
+          a.addEventListener('ended', function () {
+            if (btn) btn.textContent = '▶';
+            if (fill) fill.style.width = '0%';
+            if (time) time.textContent = fmt(a.duration);
+          });
+        })(audio);
+      }
+      var imgs = scope.querySelectorAll('img.media-photo');
+      for (var j = 0; j < imgs.length; j++) {
+        if (imgs[j].dataset.followBound) continue;
+        imgs[j].dataset.followBound = '1';
+        imgs[j].addEventListener('load', keepBottom);
+        imgs[j].addEventListener('error', keepBottom);
+      }
+    }
+
+    function keepBottom() {
+      if (state.destroyed || state.viewType !== 'conversation' || !state.listEl) return;
+      var snap = engine.conversation(state.convId);
+      if (snap && snap.atBottom) state.listEl.scrollTop = state.listEl.scrollHeight;
     }
 
     /* ───────────────────────── 焦点与滚动 ───────────────────────── */
@@ -892,7 +1115,7 @@
       var snap = engine.conversation(convId);
       if (!snap) return;
       var isGroup = convId === 'group';
-      screen.innerHTML = '<div class="conv-view" data-testid="conversation" data-conversation-id="' + esc(convId) + '">' +
+      screen.innerHTML = '<div class="conv-view' + (isGroup ? '' : ' is-private') + '" data-testid="conversation" data-conversation-id="' + esc(convId) + '">' +
         headerHtml(convId, snap) +
         '<div class="message-list" data-testid="message-list"></div>' +
         '<div class="stream-status" data-testid="stream-status"></div>' +
@@ -971,6 +1194,7 @@
       var mediaRef = m.media || null;
       var namesKey = m.recipientNames && m.recipientNames.length
         ? m.recipientNames.join('\u0001') : '';
+      var optionsKey = Array.isArray(m.options) && m.options.length ? m.options.join('\u0001') : '';
       var v = entry.view;
       if (v &&
           v.role === m.role &&
@@ -992,6 +1216,7 @@
           v.recipientNamesKey === namesKey &&
           v.mode === (m.mode || null) &&
           v.mediaRef === mediaRef &&
+          v.optionsKey === optionsKey &&
           v.id === (m.id || null)) return;
       entry.el.setAttribute('data-role', m.role);
       entry.el.setAttribute('data-member-id', m.role === 'assistant' ? (m.memberId || '') : '');
@@ -1001,6 +1226,7 @@
       if (html !== entry.html) {
         entry.body.innerHTML = html;
         entry.html = html;
+        bindMediaPlayers(entry.body);
       }
       entry.view = {
         role: m.role,
@@ -1022,6 +1248,7 @@
         recipientNamesKey: namesKey,
         mode: m.mode || null,
         mediaRef: mediaRef,
+        optionsKey: optionsKey,
         id: m.id || null
       };
     }
@@ -1245,9 +1472,37 @@
         if (engine.view().name === 'home') updateHomeDom();
         return;
       }
+      if (action === 'open-image') {
+        openImageLightbox(el.getAttribute('data-src') || el.getAttribute('src'), el.getAttribute('data-name') || '');
+        return;
+      }
+      if (action === 'voice-toggle') {
+        var vmsg = el.closest('.voice-msg');
+        var audio = vmsg && vmsg.querySelector('audio');
+        if (!audio) return;
+        if (audio.paused) {
+          var all = document.querySelectorAll('audio');
+          for (var ai = 0; ai < all.length; ai++) if (all[ai] !== audio) { try { all[ai].pause(); } catch (e) {} }
+          var playP = audio.play();
+          if (playP && typeof playP.catch === 'function') playP.catch(function () {});
+        } else {
+          audio.pause();
+        }
+        return;
+      }
+      if (action === 'pick-option') {
+        var label = el.getAttribute('data-option') || '';
+        var viewOpt = engine.view();
+        if (label && viewOpt.name === 'conversation') {
+          engine.setDraft(viewOpt.conversationId, label);
+          engine.send();
+        }
+        return;
+      }
+      if (action === 'open-emojis') { openEmojiSheet(); return; }
       if (action === 'chat-menu') { openChatMenu(); return; }
       if (action === 'nav-home') { closeSheet(); engine.goHome(); return; }
-      if (action === 'nav-grid') { openHistorySheet(); return; }
+      if (action === 'nav-grid' || action === 'nav-moments') { openMomentsSheet(); return; }
       if (action === 'nav-plus') {
         closeSheet();
         blurActiveInput();

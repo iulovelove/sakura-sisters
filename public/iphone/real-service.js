@@ -75,7 +75,13 @@
     var p = nativePending[id];
     if (!p) return;
     delete nativePending[id];
-    if (err && !status) { p.reject(new Error(err)); return; }
+    if (err && !status) {
+      var netErr = new Error(err);
+      netErr.status = 0;
+      netErr.network = true;
+      p.reject(netErr);
+      return;
+    }
     p.resolve({ status: status, body: body || '' });
   };
   root.__sakuraNativeSSE = function (id, event, data) {
@@ -127,7 +133,16 @@
   }
 
   function apiRequest(method, path, body) {
-    return http(method, path, body).then(function (r) {
+    function run(tries) {
+      return http(method, path, body).catch(function (e) {
+        if (method === 'GET' && tries > 0) {
+          return new Promise(function (resolve) { setTimeout(resolve, 500); })
+            .then(function () { return run(tries - 1); });
+        }
+        throw e;
+      });
+    }
+    return run(method === 'GET' ? 1 : 0).then(function (r) {
       var data = null;
       if (r.body) { try { data = JSON.parse(r.body); } catch (e) { data = null; } }
       if (r.status === 401) {
@@ -270,7 +285,7 @@
     if (source.type === 'data' || source.type === 'local') return source.url || '';
     // 原生壳里由 WKURLSchemeHandler（sakura-media://）带 Cookie 转发，
     // 避免 file:// 页面直接请求 https 媒体时丢 Cookie/被 WebKit 拦截。
-    var base = nativeChannel ? 'sakura-media://sisters.sssuper.xyz' : '';
+    var base = proxyBase();
     if (source.type === 'upload') {
       return source.id ? base + '/api/uploads/' + encodeURIComponent(source.id) + '/content' : '';
     }
@@ -280,6 +295,86 @@
     else return '';
     if (raw.fallbackUrl) q += '&fallback=' + encodeURIComponent(raw.fallbackUrl);
     return base + '/api/accounts/' + encodeURIComponent(memberId) + '/media?' + q;
+  }
+
+  function proxyBase() {
+    return nativeChannel ? 'sakura-media://sisters.sssuper.xyz' : '';
+  }
+
+  var TOOL_NOISE_RE = /^(?:connect Muse to\b|(?:running|using|calling|executing|starting|launching|delegating to|spawning)\b.*\b(?:tool|command|browser|device|subagent|sub-agent|agent)\b|(?:tool|browser|device|subagent|sub-agent|agent)\b.*\b(?:running|started|working|in progress)\b|(?:generating|creating|rendering|drawing|making)\b.*\b(?:image|picture|photo|video|gif|audio|file|document)\b|(?:image|video|audio) (?:generation|rendering)\b|(?:searching|browsing|reading|writing|editing|uploading|downloading|fetching|checking)\b.*(?:\.\.\.|…|:|：)?$|正在(?:运行|调用|执行|连接|生成|绘制|创建|搜索|浏览|读取|写入|上传|下载).*(?:工具|命令|浏览器|设备|图片|图像|视频|子代理|子任务|文件)?$|(?:图片|图像|视频|音频)?生成(?:中|正在进行)?$|(?:子代理|子任务)(?:运行中|执行中|已启动|工作中)$|browser|computer use|web search|terminal|shell|tool|tools|thinking|working|searching)$/i;
+
+  function isToolNoiseLine(line) {
+    var t = String(line || '').trim();
+    if (!t || t.length > 90 || /[。！？.!?]$/.test(t)) return false;
+    return TOOL_NOISE_RE.test(t);
+  }
+
+  function stripToolNoise(text) {
+    var lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    while (lines.length && isToolNoiseLine(lines[0])) lines.shift();
+    return lines.join('\n').replace(/^\n+/, '');
+  }
+
+  function extractOptionBlock(text) {
+    var labels = [];
+    var out = String(text || '').replace(/【选项】\s*\n([\s\S]*?)\n?\s*【\/选项】/g, function (whole, body) {
+      for (var line of body.split('\n')) {
+        var m = /^\s*(?:[-*•]|\d+[.)、])\s*(.+?)\s*$/.exec(line);
+        if (!m) continue;
+        var label = m[1].replace(/\*\*([^*]+)\*\*/g, '$1').replace(/^「|」$/g, '').trim();
+        if (label && label.length <= 80 && labels.indexOf(label) < 0) labels.push(label);
+        if (labels.length >= 6) break;
+      }
+      return '';
+    });
+    return { text: out, labels: labels };
+  }
+
+  function cleanAssistantText(text) {
+    var s = String(text || '');
+    s = s.replace(/\[\[\s*(?:hatch_[a-z0-9_]+|widget)\s*:[^\]]*\]\]/gi, '')
+      .replace(/\[credential:[^\]]*\]/gi, '「已隐藏的凭证」')
+      .replace(/\[\[\s*(?:hatch_[a-z0-9_]*|widget)\s*:?[^\]\n]*$/i, '')
+      .replace(/\[\[\s*(?:h|ha|hat|hatc|hatch|w|wi|wid|widg|widge)?$/i, '');
+    return s.trim();
+  }
+
+  function deriveOptions(rawText, rawOptions) {
+    if (Array.isArray(rawOptions)) {
+      var clean = rawOptions.map(function (x) { return String(x || '').trim(); })
+        .filter(function (x) { return x && x.length <= 80; });
+      if (clean.length) return clean.slice(0, 6);
+    }
+    var s = String(rawText || '');
+    if (!/\[\[\s*(?:hatch_[a-z0-9_]+|widget)\s*:/i.test(s)) return [];
+    var quoted = [];
+    var re = /[「“]([^」”]{2,40})[」”]/g;
+    var m;
+    while ((m = re.exec(s))) {
+      var q = m[1].trim();
+      if (q && quoted.indexOf(q) < 0) quoted.push(q);
+    }
+    return quoted.slice(0, 6);
+  }
+
+  function prepareReplyContent(rawText, rawOptions) {
+    var raw = String(rawText || '');
+    var block = extractOptionBlock(raw);
+    var options = deriveOptions(raw, rawOptions);
+    if (!options.length && block.labels.length) options = block.labels;
+    if (!options.length) {
+      var lines = raw.replace(/\r\n/g, '\n').split('\n');
+      var best = [], run = [];
+      for (var i = 0; i < lines.length; i++) {
+        var lm = /^\s*(?:[-*•]|\d+[.)、])\s*(.+?)\s*$/.exec(lines[i]);
+        if (lm && lm[1].trim().length <= 60) run.push(lm[1].trim());
+        else { if (run.length > best.length) best = run; run = []; }
+      }
+      if (run.length > best.length) best = run;
+      if (/\[\[\s*(?:hatch_[a-z0-9_]+|widget)\s*:/i.test(raw) && best.length >= 2) options = best.slice(0, 6);
+    }
+    var text = cleanAssistantText(stripToolNoise(block.text));
+    return { text: text, options: options };
   }
 
   function normalizeMediaItem(memberId, raw) {
@@ -318,9 +413,13 @@
   function mapHistoryMessage(memberId, raw, index) {
     if (!raw) return null;
     var isUser = raw.role === 'user';
-    var text = typeof raw.text === 'string' ? raw.text : '';
+    var rawText = typeof raw.text === 'string' ? raw.text : '';
+    var prepared = isUser ? { text: cleanAssistantText(rawText), options: [] }
+      : prepareReplyContent(rawText, raw.options);
+    var text = prepared.text;
+    if (!isUser && isToolNoiseLine(text)) text = '';
     var media = normalizeMediaList(memberId, raw.media);
-    if (!text.trim() && !media.length) return null;
+    if (!text.trim() && !media.length && !prepared.options.length) return null;
     var id;
     if (raw.id != null) id = 'h:' + memberId + ':' + raw.id;
     else id = 'h:' + memberId + ':' + (raw.seq != null ? ('s' + raw.seq) : ('i' + index)) + ':' + (raw.ts || 0);
@@ -328,6 +427,7 @@
     var mapped = isUser ? { id: id, role: 'user', text: text, ts: ts }
       : { id: id, role: 'assistant', memberId: memberId, text: text, ts: ts };
     if (media.length) mapped.media = media;
+    if (!isUser && prepared.options.length) mapped.options = prepared.options;
     return mapped;
   }
 
@@ -480,7 +580,7 @@
       saveGroupHistory(list);
     }
 
-    function recordGroupAssistant(req, text, ts, mediaList) {
+    function recordGroupAssistant(req, text, ts, mediaList, options) {
       if (req.conversationId !== 'group') return;
       var hasMedia = Array.isArray(mediaList) && mediaList.length > 0;
       if (typeof text !== 'string') text = '';
@@ -492,6 +592,7 @@
         text: text, ts: Date.now()
       };
       if (Array.isArray(mediaList) && mediaList.length) entry.media = mediaList.slice();
+      if (Array.isArray(options) && options.length) entry.options = options.slice();
       var idx = -1;
       for (var i = 0; i < list.length; i++) { if (list[i].id === id) { idx = i; break; } }
       if (idx >= 0) list[idx] = entry; else list.push(entry);
@@ -545,6 +646,7 @@
       };
       var partial = '';
       var mediaList = [];
+      var optionList = [];
       var closed = false;
       function emit(ev) {
         if (!engine || closed) return;
@@ -567,12 +669,16 @@
           } else if (ev === 'delta') {
             if (typeof d.text === 'string') {
               partial = d.text;
-              emit({ type: 'chunk', requestId: req.id, text: d.text });
+              emit({ type: 'chunk', requestId: req.id,
+                text: cleanAssistantText(stripToolNoise(d.text)) });
             }
           } else if (ev === 'done') {
-            var finalText = typeof d.text === 'string' ? d.text : partial;
-            if (isGroup) recordGroupAssistant(req, finalText, ts, mediaList);
-            emit({ type: 'done', requestId: req.id, text: finalText });
+            var prepared = prepareReplyContent(typeof d.text === 'string' ? d.text : partial, d.options);
+            var finalText = prepared.text;
+            optionList = prepared.options;
+            if (isGroup) recordGroupAssistant(req, finalText, ts, mediaList, optionList);
+            emit({ type: 'done', requestId: req.id, text: finalText,
+              options: optionList.length ? optionList : undefined });
           } else if (ev === 'error') {
             var mapped = mapServerError(d, partial.trim().length > 0);
             if (mapped.code === 'auth_expired') notifyAuthExpired();
@@ -743,6 +849,54 @@
       });
     }
 
+    function stickers() {
+      return apiRequest('GET', '/api/stickers').then(function (data) {
+        var list = Array.isArray(data.stickers) ? data.stickers : [];
+        return list.map(function (s) {
+          return {
+            id: s.id, label: s.label || '表情',
+            src: proxyBase() + '/api/stickers/' + encodeURIComponent(s.id)
+          };
+        }).filter(function (s) { return s.id; });
+      }, function (e) {
+        if (e && e.code === 'unauthorized') notifyAuthExpired();
+        throw e;
+      });
+    }
+
+    function normalizeMoments(data) {
+      var posts = data && Array.isArray(data.posts) ? data.posts : [];
+      return posts.map(function (p) {
+        var post = Object.assign({}, p);
+        post.media = (Array.isArray(p.media) ? p.media : []).map(function (m) {
+          return Object.assign({}, m, {
+            src: proxyBase() + '/api/moments/media/' + encodeURIComponent(m.id)
+          });
+        });
+        return post;
+      });
+    }
+
+    function moments() {
+      return apiRequest('GET', '/api/moments?viewer=me&limit=30').then(function (data) {
+        return { posts: normalizeMoments(data) };
+      }, function (e) {
+        if (e && e.code === 'unauthorized') notifyAuthExpired();
+        throw e;
+      });
+    }
+
+    function likeMoment(id, liked) {
+      return apiRequest('POST', '/api/moments/' + encodeURIComponent(id) + '/like', {
+        author: 'me', liked: !!liked
+      }).then(function (data) {
+        return data && data.post ? normalizeMoments({ posts: [data.post] })[0] : null;
+      }, function (e) {
+        if (e && e.code === 'unauthorized') notifyAuthExpired();
+        throw e;
+      });
+    }
+
     return {
       attach: attach,
       send: send,
@@ -752,6 +906,9 @@
       currentSession: currentSession,
       openSession: openSession,
       statusBoard: statusBoard,
+      stickers: stickers,
+      moments: moments,
+      likeMoment: likeMoment,
       _runtime: runtime
     };
   }
@@ -803,26 +960,31 @@
 
   var OVERLAY_CSS = [
     '#sakura-login{position:fixed;inset:0;z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;overflow-y:auto;padding:max(24px,env(safe-area-inset-top)) 24px max(24px,env(safe-area-inset-bottom));',
-    'background:radial-gradient(circle at 20% 8%,#2b1024 0%,#08080a 58%,#050506 100%);',
+    'background:radial-gradient(circle at 15% 10%,#3d1735 0%,#160d19 45%,#08070b 100%);',
     'font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;color:#fff;',
     '-webkit-tap-highlight-color:transparent;}',
-    '#sakura-login .sk-card{width:100%;max-width:340px;margin:auto 0;display:flex;flex-direction:column;align-items:center;text-align:center;}',
-    '#sakura-login .sk-logo{width:76px;height:76px;border-radius:24px;display:grid;place-items:center;font-size:36px;font-weight:800;',
-    'background:linear-gradient(106deg,#fe0377 0%,#ff6568 100%);box-shadow:0 14px 40px rgba(254,3,119,.35);margin-bottom:18px;color:#fff;}',
-    '#sakura-login h1{font-size:28px;font-weight:800;letter-spacing:.08em;margin:0 0 6px;}',
-    '#sakura-login .sk-sub{color:#b5b3bb;font-size:14px;margin:0 0 28px;}',
+    '#sakura-login .sk-card{width:100%;max-width:340px;margin:auto 0;padding:28px 22px 22px;border-radius:28px;border:1px solid rgba(255,255,255,.1);',
+    'background:rgba(255,255,255,.065);box-shadow:0 24px 60px rgba(0,0,0,.45);display:flex;flex-direction:column;align-items:center;text-align:center;}',
+    '#sakura-login .sk-logo{width:64px;height:64px;border-radius:20px;display:grid;place-items:center;font-size:30px;font-weight:800;',
+    'background:linear-gradient(135deg,#ff2b89 0%,#ff7a6b 100%);box-shadow:0 12px 30px rgba(254,3,119,.32);margin-bottom:16px;color:#fff;}',
+    '#sakura-login h1{font-size:24px;font-weight:800;letter-spacing:.06em;margin:0 0 6px;}',
+    '#sakura-login .sk-sub{color:#c5bccb;font-size:13px;margin:0 0 22px;}',
     '#sakura-login form{width:100%;display:flex;flex-direction:column;gap:12px;margin:0;}',
-    '#sakura-login input{width:100%;height:52px;border-radius:16px;border:1px solid rgba(255,255,255,.12);',
-    'background:#1d1d21;color:#fff;padding:0 16px;font-size:16px;outline:none;-webkit-appearance:none;appearance:none;}',
-    '#sakura-login input:focus{border-color:rgba(255,101,104,.7);}',
-    '#sakura-login button{width:100%;height:52px;border-radius:16px;border:none;font-size:17px;font-weight:700;color:#fff;',
-    'background:linear-gradient(106deg,#fe0377 0%,#ff6568 100%);box-shadow:0 8px 24px rgba(254,3,119,.3);cursor:pointer;}',
+    '#sakura-login input{width:100%;height:50px;border-radius:15px;border:1px solid rgba(255,255,255,.14);',
+    'background:rgba(18,16,22,.72);color:#fff;padding:0 16px;font-size:16px;outline:none;-webkit-appearance:none;appearance:none;}',
+    '#sakura-login input:focus{border-color:rgba(255,101,104,.8);box-shadow:0 0 0 3px rgba(254,3,119,.16);}',
+    '#sakura-login button{width:100%;height:50px;border-radius:15px;border:none;font-size:16px;font-weight:700;color:#fff;',
+    'background:linear-gradient(106deg,#fe0377 0%,#ff6568 100%);box-shadow:0 8px 22px rgba(254,3,119,.28);cursor:pointer;}',
     '#sakura-login button:disabled{opacity:.6;box-shadow:none;}',
-    '#sakura-login .sk-error{min-height:22px;margin-top:14px;font-size:13px;line-height:1.5;color:#ff9eb5;white-space:pre-wrap;}',
-    '#sakura-login .sk-splash{display:flex;flex-direction:column;align-items:center;gap:16px;color:#b5b3bb;font-size:14px;}',
+    '#sakura-login .sk-error{min-height:20px;margin-top:12px;font-size:13px;line-height:1.5;color:#ff9eb5;white-space:pre-wrap;}',
+    '#sakura-login .sk-splash{display:flex;flex-direction:column;align-items:center;gap:16px;color:#c5bccb;font-size:14px;}',
     '#sakura-login .sk-dot{width:34px;height:34px;border-radius:50%;border:3px solid rgba(255,255,255,.16);border-top-color:#fe0377;animation:sk-spin .9s linear infinite;}',
     '@keyframes sk-spin{to{transform:rotate(360deg)}}',
-    '#sakura-login .sk-hint{margin-top:16px;color:#6f6d79;font-size:12px;line-height:1.6;}'
+    '#sakura-login .sk-hint{margin-top:14px;color:#8a8294;font-size:12px;line-height:1.6;}',
+    '@media (prefers-color-scheme: light){#sakura-login{background:radial-gradient(circle at 15% 10%,#ffe1ef 0%,#f7f4f8 55%,#efeaf3 100%);color:#1d1822;}',
+    '#sakura-login .sk-card{background:rgba(255,255,255,.82);border-color:rgba(0,0,0,.06);box-shadow:0 20px 50px rgba(70,30,80,.12);}',
+    '#sakura-login .sk-sub,#sakura-login .sk-splash{color:#6f6878;}#sakura-login input{background:#fff;color:#1d1822;border-color:rgba(0,0,0,.1);}',
+    '#sakura-login .sk-error{color:#c6284a;}#sakura-login .sk-hint{color:#8b8493;}}'
   ].join('');
 
   function injectOverlayStyles() {
@@ -837,7 +999,8 @@
     if (!err) return '登录失败，请重试';
     if (err.code === 'unauthorized') return '密码不对';
     if (err.status === 429) return err.message || '尝试次数过多，10 分钟后再试';
-    if (err.status === 0 || /network|fetch|load failed|offline|bridge/i.test(String(err.message || ''))) {
+    if (err.status === 0 ||
+        /network|fetch|load failed|offline|bridge|断开|互联网|连接|timed out|超时/i.test(String(err.message || ''))) {
       return '网络连接失败，请检查网络后重试';
     }
     if (err.status >= 500) return '服务器暂时连不上，稍后再试';

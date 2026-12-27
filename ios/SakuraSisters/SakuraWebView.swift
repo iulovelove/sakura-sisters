@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WebKit
+import ObjectiveC.runtime
 
 /// 原生壳：本地加载打包进 App 的 public/iphone/app.html，接口与 SSE 走 NativeBridge。
 struct SakuraWebView: UIViewRepresentable {
@@ -31,6 +32,7 @@ struct SakuraWebView: UIViewRepresentable {
         config.setURLSchemeHandler(mediaHandler, forURLScheme: "sakura-media")
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        KeyboardAccessoryHider.install()
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.keyboardDismissMode = .interactive
         // 页面内部自己滚动（home-scroll / message-list）；禁用外层 WKWebView 滚动，
@@ -40,7 +42,11 @@ struct SakuraWebView: UIViewRepresentable {
         webView.scrollView.alwaysBounceVertical = false
         webView.scrollView.showsVerticalScrollIndicator = false
         webView.isOpaque = false
-        let background = UIColor(red: 0.067, green: 0.067, blue: 0.067, alpha: 1)
+        let background = UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(red: 0.067, green: 0.067, blue: 0.067, alpha: 1)
+                : UIColor(red: 0.969, green: 0.957, blue: 0.973, alpha: 1)
+        }
         webView.backgroundColor = background
         webView.scrollView.backgroundColor = background
         webView.navigationDelegate = context.coordinator
@@ -131,4 +137,24 @@ struct SakuraWebView: UIViewRepresentable {
             return nil
         }
     }
+}
+
+/// 去掉 WKWebView 键盘上方的 ↑ ↓ ✓ 表单辅助条（仅替换 WKContentView 自身实现）。
+private enum KeyboardAccessoryHider {
+    static let install: Void = {
+        guard let cls = NSClassFromString("WKContentView") else { return }
+        let selector = NSSelectorFromString("inputAccessoryView")
+        var count: UInt32 = 0
+        guard let methods = class_copyMethodList(cls, &count) else { return }
+        defer { free(methods) }
+        let block: @convention(block) (AnyObject) -> UIView? = { _ in nil }
+        let imp = imp_implementationWithBlock(block)
+        for i in 0..<Int(count) {
+            let method = methods[i]
+            if method_getName(method) == selector {
+                method_setImplementation(method, imp)
+                break
+            }
+        }
+    }()
 }

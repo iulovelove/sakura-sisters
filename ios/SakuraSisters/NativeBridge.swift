@@ -1,5 +1,6 @@
 import Foundation
 import WebKit
+import UIKit
 
 /// 群聊本地记录等小数据的原生持久化（网页在 WKWebView 里没有可靠的 localStorage 时使用）。
 final class StorageBridge {
@@ -119,9 +120,62 @@ final class NativeBridge: NSObject, WKScriptMessageHandler {
             if let id = body["id"] as? Int { closeStream(id) }
         case "storage":
             if let key = body["key"] as? String { StorageBridge.shared.set(key, body["value"] as? String) }
+        case "saveMedia":
+            if let url = body["url"] as? String {
+                saveMedia(url: url, name: (body["name"] as? String) ?? "image")
+            }
         default:
             break
         }
+    }
+
+    private func saveMedia(url: String, name: String) {
+        let remote = url.hasPrefix("sakura-media://")
+            ? url.replacingOccurrences(of: "sakura-media://", with: "https://")
+            : url
+        guard let target = URL(string: remote), let scheme = target.scheme,
+              scheme == "https" || scheme == "http" else { return }
+        var request = URLRequest(url: target)
+        request.timeoutInterval = 120
+        if let cookie = CookieBridge.shared.cookieHeader {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        request.setValue("SakuraSisters-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        let safeName = name.replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            guard error == nil, let data = data, !data.isEmpty else { return }
+            let ext: String
+            let mime = (response as? HTTPURLResponse)?.mimeType ?? ""
+            if mime.contains("png") { ext = "png" }
+            else if mime.contains("gif") { ext = "gif" }
+            else if mime.contains("webp") { ext = "webp" }
+            else { ext = "jpg" }
+            let base = safeName.isEmpty ? "sakura-\(UUID().uuidString)" : safeName
+            let dir = FileManager.default.temporaryDirectory
+            let file = base.contains(".") ? dir.appendingPathComponent(base)
+                : dir.appendingPathComponent(base).appendingPathExtension(ext)
+            do { try data.write(to: file, options: .atomic) } catch { return }
+            DispatchQueue.main.async {
+                guard let host = Self.topViewController() else { return }
+                let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+                if let pop = sheet.popoverPresentationController {
+                    pop.sourceView = host.view
+                    pop.sourceRect = CGRect(x: host.view.bounds.midX, y: host.view.bounds.maxY, width: 1, height: 1)
+                }
+                host.present(sheet, animated: true)
+            }
+        }.resume()
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first { $0.isKeyWindow }
+        var top = window?.rootViewController
+        while let presented = top?.presentedViewController { top = presented }
+        return top
     }
 
     private func makeRequest(path: String, method: String, body: String?, accept: String, timeout: TimeInterval) -> URLRequest? {

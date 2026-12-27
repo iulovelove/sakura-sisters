@@ -62,6 +62,19 @@ async function run() {
       source: { type: 'daemon', path: 'workspace/voice.m4a' } }]
   }, 3);
   assert.ok(mAudio && mAudio.media[0].kind === 'audio');
+  // 工具状态气泡与内部 widget 标记不能当聊天正文展示；选项卡片保留为可点按钮数据
+  assert.strictEqual(real.mapHistoryMessage('moli', { role: 'assistant', text: 'Browser', ts: 1 }, 4), null);
+  const mWidget = real.mapHistoryMessage('moli', {
+    role: 'assistant', text: '老公确认吗？\n[[hatch_widget:widget-abc]]',
+    options: ['确认', '再改'], ts: 2
+  }, 5);
+  assert.deepStrictEqual(mWidget.options, ['确认', '再改']);
+  assert.ok(!mWidget.text.includes('hatch_widget'), '内部 widget token 不应泄露到正文');
+  const mOptionBlock = real.mapHistoryMessage('moli', {
+    role: 'assistant', text: '选一个\n【选项】\n- 红色\n- 蓝色\n【/选项】', ts: 3
+  }, 6);
+  assert.deepStrictEqual(mOptionBlock.options, ['红色', '蓝色']);
+  assert.ok(!mOptionBlock.text.includes('【选项】'));
   const norm = real.normalizeHistory('moli', [
     { role: 'assistant', text: '图片', media: [] },
     { role: 'assistant', text: '' },
@@ -395,6 +408,23 @@ async function run() {
     const board = await sessionSvc.statusBoard();
     assert.strictEqual(board.memoryCards, 1);
     assert.strictEqual(board.board[0].quota.usedPercent, 20);
+    routes['GET /api/stickers'] = jsonResponse({ stickers: [{ id: 'stk1', label: '开心' }] });
+    routes['GET /api/moments?viewer=me&limit=30'] = jsonResponse({ posts: [{
+      id: 'p1', author: 'moli', text: '喝茶', createdAt: 1000,
+      media: [{ id: 'm1', kind: 'image', name: 'a.jpg' }], likes: ['takagi'], comments: []
+    }] });
+    routes['POST /api/moments/p1/like'] = jsonResponse({ post: {
+      id: 'p1', author: 'moli', text: '喝茶', createdAt: 1000, media: [], likes: ['takagi', 'me'], comments: []
+    } });
+    const featureSvc = real.createRealService({ engine: { conversation() { return { messages: [] }; } } });
+    const stickers = await featureSvc.stickers();
+    assert.strictEqual(stickers.length, 1);
+    assert.ok(stickers[0].src.includes('/api/stickers/stk1'));
+    const moments = await featureSvc.moments();
+    assert.strictEqual(moments.posts[0].text, '喝茶');
+    assert.ok(moments.posts[0].media[0].src.includes('/api/moments/media/m1'));
+    const likedPost = await featureSvc.likeMoment('p1', true);
+    assert.ok(likedPost.likes.includes('me'));
     // 切换失败不提交新会话；正在回复时拒绝切换
     routes['GET /api/accounts/takagi/history?limit=200&session_id=bad'] = () => jsonResponse({ error: 'boom' }, 500);
     await assert.rejects(() => sessionSvc.openSession('takagi', 'bad'));

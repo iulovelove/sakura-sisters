@@ -354,6 +354,7 @@
           mode: m.mode || null,
           hostId: m.hostId || null,
           roundId: m.roundId || null,
+          options: Array.isArray(m.options) && m.options.length ? m.options.slice(0, 6) : null,
           act: ++state.actSeq,
           seed: true
         };
@@ -380,6 +381,7 @@
         lookupPending: false,
         requestId: m.requestId || null,
         roundId: m.roundId || null,
+        options: Array.isArray(m.options) && m.options.length ? m.options.slice(0, 6) : null,
         act: ++state.actSeq,
         seed: true
       };
@@ -495,7 +497,8 @@
           retryLabel: m.canRetry ? (m.retryLabel || '重新发送') : null,
           mode: m.mode || null,
           hostId: m.hostId || null,
-          roundId: m.roundId || null
+          roundId: m.roundId || null,
+          options: m.options && m.options.length ? m.options.slice(0, 6) : null
         };
       }
       var canLookup = !!m.canLookup;
@@ -521,7 +524,8 @@
         retryLabel: retryAllowed ? (m.retryLabel || '重新发送') : null,
         lookupPending: !!m.lookupPending,
         requestId: m.requestId || null,
-        roundId: m.roundId || null
+        roundId: m.roundId || null,
+        options: m.options && m.options.length ? m.options.slice(0, 6) : null
       };
     }
 
@@ -1572,6 +1576,10 @@
               slotD.ts = clock.now();
               slotD.act = ++state.actSeq;
               slotD.status = 'done';
+              if (Array.isArray(event.options) && event.options.length) {
+                slotD.options = event.options.map(function (x) { return String(x || '').trim(); })
+                  .filter(Boolean).slice(0, 6);
+              }
               slotD.notice = null;
               slotD.canLookup = false;
               slotD.lookupLabel = null;
